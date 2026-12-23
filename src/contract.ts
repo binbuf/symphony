@@ -1,7 +1,8 @@
 /* The planning contract in one place: templates and the prose both `brief` and `prepare` hand to an LLM. */
 import { rel, type Paths } from './paths.js';
-import { PROGRESS_HEADER } from './prompt.js';
 import { loadParts, render } from './templates.js';
+
+const PROGRESS_HEADER = '# Progress notes\n\nLegacy progress markdown is superseded by SQLite memory in Symphony v2 (`symphony memory`).';
 
 export const ROADMAP_TEMPLATE = `# Roadmap
 

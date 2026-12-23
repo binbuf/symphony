@@ -45,7 +45,24 @@ export interface Paths {
   /** Legacy sentinel (`.symphony/STOP`) still honoured for backwards compatibility. */
   stopLegacy: string;
   lock: string;
+  /** v2 YAML config in the installed location (`.symphony/symphony.config.yaml`). */
   config: string;
+  /** Alternate YAML extension (`.yml`). */
+  configYml: string;
+  /** Root-level config for the main Symphony repo (`./symphony.config.yaml`). */
+  rootConfig: string;
+  /** Root-level `.yml` alternate. */
+  rootConfigYml: string;
+  /** Legacy v1 JSON config, only read by `symphony migrate`. */
+  configLegacy: string;
+  /** SQLite datastore (`.symphony/symphony.db`). */
+  db: string;
+  /** Atomic single-checkout daemon lock. */
+  daemonLock: string;
+  /** Serialized stale-lock recovery lock. */
+  recoveryLock: string;
+  /** Detached daemon log. */
+  daemonLog: string;
 }
 
 /** Docs dir used when none is configured: `docs/`, unless a legacy `.docs/` already exists. */
@@ -105,7 +122,15 @@ export function resolvePaths(rootOverride?: string, overrides: PathOverrides = {
     stop: abs(root, overrides.stop ?? '.stop'),
     stopLegacy: join(symphony, 'STOP'),
     lock: join(symphony, 'lock'),
-    config: join(symphony, 'symphony.config.json'),
+    config: join(symphony, 'symphony.config.yaml'),
+    configYml: join(symphony, 'symphony.config.yml'),
+    rootConfig: join(root, 'symphony.config.yaml'),
+    rootConfigYml: join(root, 'symphony.config.yml'),
+    configLegacy: join(symphony, 'symphony.config.json'),
+    db: join(symphony, 'symphony.db'),
+    daemonLock: join(symphony, 'daemon.lock'),
+    recoveryLock: join(symphony, 'daemon.recovery.lock'),
+    daemonLog: join(symphony, 'daemon.log'),
   };
 }
 

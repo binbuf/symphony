@@ -1,3 +1,4 @@
+import { confirmTreeExit, terminateWindowsTree } from './process-tree.js';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import type { RunSinks } from './logger.js';
@@ -21,6 +22,10 @@ export interface SessionOpts {
   color: boolean;
   /** Set false to keep stdout quiet (tests). */
   live?: boolean;
+  /** Called for every parsed normalized event (used by the daemon to mirror stream events to SQLite). */
+  onEvent?: (ev: NormalizedEvent) => void;
+  /** Called once when the child process is spawned (records child_pid for crash cleanup). */
+  onSpawn?: (pid: number) => void;
 }
 
 export interface SessionOutcome {
@@ -38,6 +43,7 @@ export interface SessionOutcome {
   stalled: boolean;
   interrupted: boolean;
   spawnError?: string;
+  shutdownError?: string;
   stderrTail: string;
   durationMs: number;
   hints: ClassifyHints;
@@ -106,15 +112,16 @@ export function startSession(o: SessionOpts): Session {
     return { done: Promise.resolve(outcome), kill: () => {} };
   }
   const pid = child.pid;
+  if (pid !== undefined) { try { o.onSpawn?.(pid); } catch { /* observers must not break spawning */ } }
 
+  let windowsTree: ReturnType<typeof terminateWindowsTree> | undefined;
   const signalTree = (sig: NodeJS.Signals) => {
     if (process.platform === 'win32') {
-      // Windows has no process groups; taskkill /T walks the child tree.
-      try {
-        if (sig === 'SIGKILL') spawn('taskkill', ['/pid', String(pid ?? 0), '/T', '/F'], { stdio: 'ignore' }).on('error', () => {});
-        else child.kill();
-      } catch {
-        try { child.kill(); } catch { /* already gone */ }
+      if (pid !== undefined && !windowsTree && child.exitCode === null && child.signalCode === null) {
+        windowsTree = terminateWindowsTree(pid);
+        if (windowsTree.error) {
+          try { child.kill(); } catch { /* report unverified shutdown via the outcome */ }
+        }
       }
       return;
     }
@@ -127,20 +134,23 @@ export function startSession(o: SessionOpts): Session {
   };
 
   let killTimer: NodeJS.Timeout | undefined;
+  let killRequested = false;
   const kill = (reason: KillReason) => {
     if (reason === 'force') {
-      // Second Ctrl-C: kill the whole tree immediately, no grace period. Guard the pid so a late
-      // force after the child already exited cannot signal a reused pid.
-      if (child.exitCode === null && child.signalCode === null) signalTree('SIGKILL');
+      // Second Ctrl-C: kill the whole tree immediately, no grace period. Signal the process group
+      // even if the leader already exited, so descendants cannot survive an interrupted session.
+      killRequested = true;
+      signalTree('SIGKILL');
       return;
     }
     if (reason === 'timeout') flags.timedOut = true;
     else if (reason === 'stall') flags.stalled = true;
     else flags.interrupted = true;
+    killRequested = true;
     signalTree('SIGTERM');
     if (!killTimer) {
       const grace = reason === 'quit' ? QUIT_GRACE_MS : KILL_GRACE_MS;
-      killTimer = setTimeout(() => { if (child.exitCode === null && child.signalCode === null) signalTree('SIGKILL'); }, grace);
+      killTimer = setTimeout(() => { signalTree('SIGKILL'); }, grace);
     }
   };
 
@@ -172,6 +182,7 @@ export function startSession(o: SessionOpts): Session {
     }
     const full = renderEvent(ev, { maxChars: o.logMaxChars, color: false, multiline: true });
     if (full) o.sinks.log.write(`${ts} ${full}\n`);
+    try { o.onEvent?.(ev); } catch { /* observers must not break streaming */ }
   };
 
   child.stdin?.on('error', () => { /* EPIPE when the child does not read stdin */ });
@@ -233,6 +244,18 @@ export function startSession(o: SessionOpts): Session {
     clearTimeout(wall);
     if (idle) clearTimeout(idle);
     if (killTimer) clearTimeout(killTimer);
+    let shutdownError: string | undefined;
+    if (killRequested && pid !== undefined) {
+      if (detached) {
+        try { process.kill(-pid, 'SIGKILL'); } catch { /* confirm absence below */ }
+      }
+      try {
+        if (!detached && !windowsTree) throw new Error('Provider exited before its process tree could be inspected');
+        await confirmTreeExit(pid, windowsTree);
+      } catch (e) {
+        shutdownError = (e as Error).message;
+      }
+    }
     const exitCode = child.exitCode;
     const signal = child.signalCode;
     const hints = parser.hints();
@@ -265,6 +288,7 @@ export function startSession(o: SessionOpts): Session {
       stalled: flags.stalled,
       interrupted: flags.interrupted,
       spawnError,
+      shutdownError,
       stderrTail: stderrTail.trim(),
       durationMs: Date.now() - t0,
       hints,

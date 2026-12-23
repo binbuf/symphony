@@ -13,6 +13,8 @@ export const geminiProvider: Provider = {
   supportsResume: false,
   supportsVariant: false,
   supportsMcp: true,
+  readOnlyEnforcement: 'none',
+  readOnlyNote: 'no verified read-only sandbox flag; auxiliary sessions fail closed',
   buildCommand(o) {
     const args = ['--output-format', 'json'];
     if (o.model) args.push('--model', o.model);

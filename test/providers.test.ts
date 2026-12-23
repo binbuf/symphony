@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
 import { antigravityProvider } from '../src/providers/antigravity.js';
 import { ClaudeParser, claudeProvider } from '../src/providers/claude.js';
@@ -251,19 +252,40 @@ test('codex parser: thread, items, turn.completed → result with last message; 
   assert.ok(q.hints().errorTexts[0].includes('usage limit'));
 });
 
+test('codex CLI accepts the generated read-only, safe, bypass and resume argument ordering', { skip: spawnSync('codex', ['--version'], { encoding: 'utf8', windowsHide: true }).status !== 0 }, () => {
+  const cases: Array<[string, BuildCommandOpts]> = [
+    ['read-only', opts({ readOnly: true, extraArgs: [] })],
+    ['safe', opts({ autoApprove: false, extraArgs: [] })],
+    ['bypass', opts({ extraArgs: [] })],
+    ['safe-resume', opts({ autoApprove: false, resumeId: 'th1', extraArgs: [] })],
+    ['read-only-resume', opts({ readOnly: true, resumeId: 'th1', extraArgs: [] })],
+  ];
+  for (const [name, o] of cases) {
+    const c = codexProvider.buildCommand(o);
+    const args = [...c.args.slice(0, -1), '--help'];
+    const r = spawnSync('codex', args, { encoding: 'utf8', windowsHide: true });
+    assert.equal(r.status, 0, `${name} rejected by installed codex: ${r.stderr}\n${args.join(' ')}`);
+  }
+});
+
 test('codex buildCommand: full bypass by default, sandbox in safe mode, resume subcommand, prompt inline', () => {
   const c = codexProvider.buildCommand(opts({ model: 'o3' }));
-  assert.deepEqual(c.args.slice(0, 2), ['exec', '--json']);
-  assert.ok(c.args.includes('--dangerously-bypass-approvals-and-sandbox'));
+  // Codex CLI requires global flags before the `exec` subcommand.
+  assert.deepEqual(c.args.slice(0, 3), ['--dangerously-bypass-approvals-and-sandbox', 'exec', '--json']);
   assert.ok(c.args.join(' ').includes('--cd /proj'));
   assert.equal(c.args[c.args.length - 1], 'do it');
   assert.equal(c.stdinPayload, undefined);
   const s = codexProvider.buildCommand(opts({ autoApprove: false, resumeId: 'th1' }));
-  assert.deepEqual(s.args.slice(0, 3), ['exec', 'resume', 'th1']);
-  assert.ok(s.args.join(' ').includes('--sandbox workspace-write'));
+  assert.deepEqual(s.args.slice(0, 5), ['--ask-for-approval', 'never', 'exec', 'resume', 'th1']);
+  assert.ok(s.args.join(' ').includes('-c sandbox_mode=workspace-write'));
+  assert.ok(!s.args.includes('--color'), 'resume subcommand rejects --color');
   assert.ok(!s.args.includes('--dangerously-bypass-approvals-and-sandbox'));
+  const safe = codexProvider.buildCommand(opts({ autoApprove: false }));
+  assert.deepEqual(safe.args.slice(0, 3), ['--ask-for-approval', 'never', 'exec']);
+  assert.ok(safe.args.join(' ').includes('--sandbox workspace-write'));
   // A read-only session runs in codex's read-only sandbox, whatever autoApprove says.
   const ro = codexProvider.buildCommand(opts({ readOnly: true }));
+  assert.deepEqual(ro.args.slice(0, 3), ['--ask-for-approval', 'never', 'exec']);
   assert.ok(ro.args.join(' ').includes('--sandbox read-only'));
   assert.ok(!ro.args.join(' ').includes('workspace-write'));
   assert.ok(!ro.args.includes('--dangerously-bypass-approvals-and-sandbox'));

@@ -17,6 +17,9 @@ watch.log
 lock
 STOP
 symphony.config.json
+symphony.config.yaml
+symphony.config.yml
+.symphony/
 fixtures/
 
 # throwaway project created by `npm run mock` (scripts/mock.mjs)

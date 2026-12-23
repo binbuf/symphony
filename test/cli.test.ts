@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { VERSION, main } from '../src/cli.js';
-import { resolvePaths, taskSetOverrides } from '../src/paths.js';
-import { UsageError } from '../src/util.js';
+import { main } from '../src/cli.js';
+import { resolvePaths } from '../src/paths.js';
+import { openStore } from '../src/store/index.js';
+import { writeFakeConfig, writeFakeFixture, writeFakeProject, gitRepo, tempDir, writeRoadmapTask } from './helpers.js';
 
 async function capture(fn: () => Promise<number>): Promise<{ code: number; out: string }> {
   const chunks: string[] = [];
@@ -14,7 +13,7 @@ async function capture(fn: () => Promise<number>): Promise<{ code: number; out: 
   const original = stream.write.bind(process.stdout);
   stream.write = (chunk: string | Uint8Array) => {
     chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
-    return true;
+    return original(chunk as never);
   };
   try {
     const code = await fn();
@@ -24,123 +23,184 @@ async function capture(fn: () => Promise<number>): Promise<{ code: number; out: 
   }
 }
 
-test('brief puts the idea first, then the bootstrap prompt after a --- separator', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'symphony-cli-'));
-  const { code, out } = await capture(() => main(['brief', '--root', dir]));
-  assert.equal(code, 0);
-  const ideaAt = out.indexOf('<paste your idea here');
-  const ruleAt = out.search(/\r?\n---\r?\n/);
-  assert.ok(ideaAt >= 0 && ruleAt > ideaAt, 'the idea placeholder precedes the --- separator');
-  assert.match(out, /symphony planning package/);
-  assert.match(out, /docs\/ROADMAP\.md/);
-  assert.match(out, /taskSets/);
-  assert.match(out, /## Record the foundational decisions as ADRs/);
-  assert.match(out, /## Front-load the precursor work/);
-  assert.doesNotMatch(out, /\{[a-zA-Z_]\w*\}/, 'no unresolved placeholders');
-});
+test('memory CLI: add, FTS5 search, notes, decisions, export', async () => {
+  const dir = tempDir('symphony-mem-');
+  writeFakeConfig(dir);
+  let r = await capture(() => main(['memory', 'add', '--category', 'learning', '--title', 'FTS5 triggers', '--content', 'Trigger synchronized search', '--tags', 'db,sqlite', '--importance', '3', '--task', 'T01', '--root', dir]));
+  assert.equal(r.code, 0);
+  r = await capture(() => main(['memory', 'search', 'synchronized', '--json', '--root', dir]));
+  assert.equal(r.code, 0);
+  const found = JSON.parse(r.out);
+  assert.equal(found.notes.length, 1);
+  assert.equal(found.notes[0].title, 'FTS5 triggers');
 
-test('--version prints the package version without touching a project', async () => {
-  const { code, out } = await capture(() => main(['--version']));
-  assert.equal(code, 0);
-  assert.equal(out.trim(), VERSION);
-});
-
-test('numeric flags and unknown commands fail with a UsageError before anything runs', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'symphony-cli-'));
-  await assert.rejects(main(['run', '--root', dir, '--timeout-min', '0']), (e: unknown) => e instanceof UsageError && /--timeout-min/.test((e as Error).message));
-  await assert.rejects(main(['run', '--root', dir, '--max-cost=-1']), (e: unknown) => e instanceof UsageError && /--max-cost/.test((e as Error).message));
-  await assert.rejects(main(['run', '--root', dir, '--budget', 'abc']), (e: unknown) => e instanceof UsageError && /--budget/.test((e as Error).message));
-  await assert.rejects(main(['frobnicate', '--root', dir]), (e: unknown) => e instanceof UsageError && /unknown command/.test((e as Error).message));
-});
-
-test('logs prints a task log, and lists logs when given no id', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'symphony-cli-'));
-  execFileSync('git', ['-C', dir, 'init', '-q']);
-  execFileSync('git', ['-C', dir, 'config', 'user.email', 't@t']);
-  execFileSync('git', ['-C', dir, 'config', 'user.name', 't']);
   const paths = resolvePaths(dir);
-  mkdirSync(join(paths.docs, 'logs'), { recursive: true });
-  mkdirSync(paths.tasksDir, { recursive: true });
-  writeFileSync(paths.roadmap, '# R\n\n## Phase 1\n\n- [x] T01 — One\n');
-  writeFileSync(paths.progress, '# Progress notes\n');
-  writeFileSync(join(paths.docs, 'logs', 'T01.md'), '# T01 — One\n\nStatus: done\n');
+  const store = openStore(paths);
+  store.addDecision({ kind: 'pivot', taskId: 'T02', summary: 'Reorder T02', rationale: 'Dependency discovered' });
+  store.close();
 
-  const one = await capture(() => main(['logs', 'T01', '--root', dir]));
-  assert.equal(one.code, 0);
-  assert.match(one.out, /--- docs\/logs\/T01\.md ---/);
-  assert.match(one.out, /Status: done/);
-
-  const list = await capture(() => main(['logs', '--root', dir]));
-  assert.equal(list.code, 0);
-  assert.match(list.out, /docs\/logs\/T01\.md/);
-
-  await assert.rejects(main(['logs', 'T99', '--root', dir]), (e: unknown) => e instanceof UsageError && /no such task/.test((e as Error).message));
+  r = await capture(() => main(['memory', 'decisions', '--pivots', '--json', '--root', dir]));
+  assert.equal(JSON.parse(r.out).length, 1);
+  r = await capture(() => main(['memory', 'notes', '--task', 'T01', '--root', dir]));
+  assert.match(r.out, /FTS5 triggers/);
+  r = await capture(() => main(['memory', 'export', '--out', 'docs/SUMMARY.md', '--root', dir]));
+  assert.equal(r.code, 0);
+  assert.match(readFileSync(join(dir, 'docs', 'SUMMARY.md'), 'utf8'), /Reorder T02/);
 });
 
-test('--set selects a declared task set, isolates its state, and rejects an unknown name', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'symphony-cli-set-'));
-  execFileSync('git', ['-C', dir, 'init', '-q']);
-  execFileSync('git', ['-C', dir, 'config', 'user.email', 't@t']);
-  execFileSync('git', ['-C', dir, 'config', 'user.name', 't']);
-  const paths = resolvePaths(dir);
-  mkdirSync(paths.symphony, { recursive: true });
-  writeFileSync(paths.config, JSON.stringify({ taskSets: [{ name: 'phase-2', docs: 'docs/phase-2' }] }));
-
-  await assert.rejects(main(['status', '--set', 'nope', '--root', dir]), (e: unknown) => e instanceof UsageError && /no such task set/.test((e as Error).message));
-
-  // init --set scaffolds the set's package and leaves the base package alone.
-  const init = await capture(() => main(['init', '--set', 'phase-2', '--root', dir]));
-  assert.equal(init.code, 0);
-  assert.ok(existsSync(join(dir, 'docs', 'phase-2', 'ROADMAP.md')));
-  assert.equal(existsSync(join(dir, 'docs', 'ROADMAP.md')), false);
-
-  // status --set reads the set's roadmap and names the set.
-  const setPaths = resolvePaths(dir, taskSetOverrides({}, 'phase-2', { docs: 'docs/phase-2' }));
-  writeFileSync(setPaths.roadmap, '# R\n\n## Phase 1\n\n- [x] T01 — One\n');
-  const st = await capture(() => main(['status', '--set', 'phase-2', '--root', dir]));
-  assert.equal(st.code, 0);
-  assert.match(st.out, /task set phase-2/);
-  assert.match(st.out, /1\/1 done/);
-
-  // The set's state lives under .symphony/sets/<name>/, not the base state file.
-  assert.ok(setPaths.state.includes(join('.symphony', 'sets', 'phase-2', 'state.json')));
-});
-
-test('vision is rejected when disabled or missing a key, before any network call', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'symphony-cli-vision-'));
+test('symphony migrate converts v1 JSON config to YAML and seeds SQLite from state.json + progress notes', async () => {
+  const dir = tempDir('symphony-mig-');
   mkdirSync(join(dir, '.symphony'), { recursive: true });
+  mkdirSync(join(dir, 'docs', 'progress'), { recursive: true });
+  writeFileSync(join(dir, '.symphony', 'symphony.config.json'), JSON.stringify({
+    provider: 'opencode',
+    providers: { opencode: { bin: 'opencode', model: 'deepseek-ai/DeepSeek-V4.1-Flash-1214', modelProvider: 'deepinfra', variant: 'high' } },
+    jev: { enabled: true }, judge: { enabled: true }, autoApprove: true, timeoutMin: 120, maxTasksPerRun: 3,
+  }));
+  writeFileSync(join(dir, '.symphony', 'state.json'), JSON.stringify({ version: 1, tasks: { T01: { title: 'One', status: 'done', attempts: 1, summary: 'ok', logs: [] } } }));
+  writeFileSync(join(dir, 'docs', 'progress', 'T01.md'), 'Learned migration fact');
+  const r = await capture(() => main(['migrate', '--root', dir]));
+  assert.equal(r.code, 0);
+  assert.match(r.out, /jev/);
+  const yaml = readFileSync(join(dir, '.symphony', 'symphony.config.yaml'), 'utf8');
+  assert.match(yaml, /models:/);
+  assert.match(yaml, /deepseek-ai\/DeepSeek-V4\.1-Flash-1214/);
+  const store = openStore(resolvePaths(dir));
+  assert.equal(store.getTask('T01')?.status, 'done');
+  assert.equal(store.listNotes().some((n) => /Learned migration fact/.test(n.content)), true);
+  store.close();
+});
 
-  await assert.rejects(main(['vision', '--root', dir]), (e: unknown) => e instanceof UsageError && /give an image/.test((e as Error).message));
-  await assert.rejects(main(['vision', 'shot.png', '--root', dir]), (e: unknown) => e instanceof UsageError && /unavailable \(disabled\)/.test((e as Error).message));
+test('symphony advise writes --out only on same-draft mutual SATISFIED and exits 5 leaving --out untouched otherwise', async () => {
+  // Converged case in the main-repo root config location, with no ROADMAP.md.
+  const dir = tempDir('symphony-adv-');
+  mkdirSync(join(dir, '.symphony', 'fixtures'), { recursive: true });
+  writeFileSync(join(dir, 'symphony.config.yaml'), `models:
+  workhorse: { provider: fake, model: test }
+  art: { provider: fake, model: test }
+  escalation: { provider: fake, model: test }
+  author: { provider: fake, model: test }
+  advisor: { provider: fake, model: test }
+advisor: { enabled: true, maxPreRounds: 2, maxPostRejections: 1, timeoutMin: 5 }
+watch: { enabled: false }
+timeoutCheck: { enabled: false }
+`);
+  writeFileSync(join(dir, 'input.md'), '# Draft\n\nOld\n');
+  writeFakeFixture(dir, 'advise.advise_cli.advisor.jsonl', 'Looks good.\nADVISOR_STATUS: SATISFIED');
+  writeFakeFixture(dir, 'advise.advise_cli.author.jsonl', '# Draft\n\nImproved content\n\nAUTHOR_STATUS: SATISFIED');
+  const ok = await capture(() => main(['advise', 'input.md', '--out', 'out.md', '--root', dir, '--max-rounds', '2', '--transcript', 'transcript.md']));
+  assert.equal(ok.code, 0);
+  assert.match(readFileSync(join(dir, 'out.md'), 'utf8'), /Improved content/);
+  assert.match(readFileSync(join(dir, 'transcript.md'), 'utf8'), /Round 1/);
 
-  writeFileSync(join(dir, '.symphony', 'symphony.config.json'), JSON.stringify({ vision: { enabled: true } }));
-  const saved = process.env.OPENROUTER_API_KEY;
-  delete process.env.OPENROUTER_API_KEY;
+  // Unconverged case: advisor never agrees; --out stays absent and exit code is 5.
+  const dir2 = tempDir('symphony-adv2-');
+  mkdirSync(join(dir2, '.symphony', 'fixtures'), { recursive: true });
+  writeFileSync(join(dir2, '.symphony', 'symphony.config.yaml'), `models:
+  workhorse: { provider: fake, model: test }
+  art: { provider: fake, model: test }
+  escalation: { provider: fake, model: test }
+  author: { provider: fake, model: test }
+  advisor: { provider: fake, model: test }
+advisor: { enabled: true, timeoutMin: 5 }
+watch: { enabled: false }
+timeoutCheck: { enabled: false }
+`);
+  writeFileSync(join(dir2, 'input.md'), '# Draft\n');
+  writeFakeFixture(dir2, 'advise.advise_cli.advisor.jsonl', 'Still not good.\nADVISOR_STATUS: REVISE');
+  writeFakeFixture(dir2, 'advise.advise_cli.author.jsonl', '# Draft v2\n\nAUTHOR_STATUS: SATISFIED');
+  const bad = await capture(() => main(['advise', 'input.md', '--out', 'out.md', '--root', dir2, '--max-rounds', '2']));
+  assert.equal(bad.code, 5);
+  assert.equal(existsSync(join(dir2, 'out.md')), false);
+  assert.match(bad.out, /unresolved-draft\.md/);
+});
+
+test('symphony run --foreground executes the Ralph lifecycle with fake fixtures and records SQLite memory', async () => {
+  const dir = tempDir('symphony-run-');
+  writeFakeProject(dir);
+  const r = await capture(() => main(['run', '--foreground', '--root', dir]));
+  assert.equal(r.code, 0);
+  const store = openStore(resolvePaths(dir));
   try {
-    await assert.rejects(main(['vision', 'shot.png', '--root', dir]), (e: unknown) => e instanceof UsageError && /OPENROUTER_API_KEY/.test((e as Error).message));
+    assert.equal(store.listTasks()[0].status, 'done');
+    assert.equal(store.listNotes().some((n) => n.title === 'Learned'), true);
+    assert.equal(store.listSessions().map((s) => s.kind).join(','), 'ralph_start,execution,ralph_end');
+    assert.equal(store.latestRun()?.status, 'done');
   } finally {
-    if (saved !== undefined) process.env.OPENROUTER_API_KEY = saved;
+    store.close();
   }
 });
 
-test('vision prints only the image description even when config has warnings', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'symphony-cli-vision-output-'));
-  mkdirSync(join(dir, '.symphony'), { recursive: true });
-  writeFileSync(join(dir, '.symphony', 'symphony.config.json'), JSON.stringify({ vision: { enabled: true }, unexpectedSetting: true }));
-  const originalWrite = process.stdout.write;
-  const originalFetch = globalThis.fetch;
-  const originalKey = process.env.OPENROUTER_API_KEY;
-  const output: string[] = [];
-  process.env.OPENROUTER_API_KEY = 'test-key';
-  process.stdout.write = ((chunk: unknown) => { output.push(String(chunk)); return true; }) as typeof process.stdout.write;
-  globalThis.fetch = (async () => new Response(JSON.stringify({ choices: [{ message: { content: 'A red banner.' } }] }), { status: 200 })) as typeof fetch;
-  try {
-    assert.equal(await main(['vision', 'https://example.com/shot.png', '--root', dir]), 0);
-    assert.equal(output.join(''), 'A red banner.\n');
-  } finally {
-    process.stdout.write = originalWrite;
-    globalThis.fetch = originalFetch;
-    if (originalKey === undefined) delete process.env.OPENROUTER_API_KEY;
-    else process.env.OPENROUTER_API_KEY = originalKey;
-  }
+test('run --foreground returns exit 2 for blocked pre-review and exit 3 when advisor is unavailable', async () => {
+  const dir = tempDir('symphony-block-');
+  writeFakeProject(dir, { extraConfig: '' });
+  // Rewrite config to enable advisor pre-review; author/advisor fixtures disagree.
+  writeFileSync(join(dir, '.symphony', 'symphony.config.yaml'), `models:
+  workhorse: { provider: fake, model: test }
+  art: { provider: fake, model: test }
+  escalation: { provider: fake, model: test }
+  author: { provider: fake, model: test }
+  advisor: { provider: fake, model: test }
+advisor: { enabled: true, preReview: true, postReview: false, maxPreRounds: 1, onPreExhausted: block, timeoutMin: 5 }
+watch: { enabled: false }
+timeoutCheck: { enabled: false }
+verify: { command: "true", infer: false }
+`);
+  writeFakeFixture(dir, 'T01.author_review.jsonl', 'Plan\nAUTHOR_STATUS: SATISFIED');
+  writeFakeFixture(dir, 'T01.advisor_pre.jsonl', 'No\nVERDICT: NEEDS_CHANGES');
+  let r = await capture(() => main(['run', '--foreground', '--root', dir]));
+  assert.equal(r.code, 2);
+  let store = openStore(resolvePaths(dir));
+  assert.equal(store.listTasks()[0].status, 'blocked');
+  store.close();
+
+  const dir2 = tempDir('symphony-halt-');
+  writeFakeProject(dir2);
+  writeFileSync(join(dir2, '.symphony', 'symphony.config.yaml'), `models:
+  workhorse: { provider: fake, model: test }
+  art: { provider: fake, model: test }
+  escalation: { provider: fake, model: test }
+  author: { provider: codex, model: gpt-6-astra }
+  advisor: { provider: codex, model: gpt-6-astra }
+providers:
+  codex: { bin: codex-missing-binary, extraArgs: [] }
+advisor: { enabled: true, preReview: true, postReview: false, maxPreRounds: 1, timeoutMin: 5 }
+watch: { enabled: false }
+timeoutCheck: { enabled: false }
+retry: { maxAttempts: 1 }
+verify: { command: "true", infer: false }
+`);
+  r = await capture(() => main(['run', '--foreground', '--root', dir2]));
+  assert.equal(r.code, 3);
+  store = openStore(resolvePaths(dir2));
+  assert.equal(store.latestRun()?.halt_category, 'advisor_unavailable');
+  store.close();
+});
+
+test('symphony init scaffolds v2 docs and YAML config; doctor fails closed for unreadable auxiliary providers', async () => {
+  const dir = tempDir('symphony-init-');
+  let r = await capture(() => main(['init', '--root', dir]));
+  assert.equal(r.code, 0);
+  assert.ok(existsSync(join(dir, 'docs', 'ROADMAP.md')));
+  assert.ok(existsSync(join(dir, 'docs', 'tasks', 'TEMPLATE.md')));
+  assert.ok(existsSync(join(dir, '.symphony', 'symphony.config.yaml')));
+  assert.equal(existsSync(join(dir, 'docs', 'PROGRESS.md')), false);
+
+  const dir2 = tempDir('symphony-doc-');
+  gitRepo(dir2);
+  writeRoadmapTask(dir2);
+  mkdirSync(join(dir2, '.symphony'), { recursive: true });
+  writeFileSync(join(dir2, '.symphony', 'symphony.config.yaml'), `models:
+  workhorse: { provider: fake, model: test }
+  art: { provider: fake, model: test }
+  escalation: { provider: fake, model: test }
+  author: { provider: fake, model: test }
+  advisor: { provider: gemini, model: gemini-test }
+advisor: { enabled: true }
+watch: { enabled: false }
+timeoutCheck: { enabled: false }
+`);
+  r = await capture(() => main(['doctor', '--root', dir2]));
+  assert.equal(r.code, 4);
+  assert.match(r.out, /read-only/);
 });

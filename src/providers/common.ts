@@ -1,4 +1,4 @@
-import { isRecord, num, resolveBinary, squash, str } from '../util.js';
+import { UsageError, isRecord, num, resolveBinary, squash, str } from '../util.js';
 import type { BuildCommandOpts, ClassifyHints, TokenUsage } from './types.js';
 
 export function tryJson(line: string): unknown {
@@ -142,4 +142,56 @@ export function isCmdShim(bin: string, cwd?: string, platform: NodeJS.Platform =
  */
 export function promptOverflowsArgv(o: Pick<BuildCommandOpts, 'bin' | 'prompt' | 'cwd'>, platform: NodeJS.Platform = process.platform): boolean {
   return Buffer.byteLength(o.prompt, 'utf8') > ARGV_PROMPT_LIMIT && isCmdShim(o.bin, o.cwd, platform);
+}
+
+/**
+ * Fail closed when configured provider `extraArgs` contains a flag that would weaken an auxiliary
+ * read-only session (for example Codex's sandbox/approval override or Claude's permission bypass).
+ * Read-only sessions must never be silently upgraded to write-capable ones by user extra args.
+ */
+export function assertNoReadOnlyWeakening(provider: string, extraArgs: string[], flags: string[]): void {
+  const hit = extraArgs.find((arg) => flags.some((flag) => arg === flag || arg.startsWith(`${flag}=`)));
+  if (hit) {
+    throw new UsageError(
+      `${provider}: providers.${provider}.extraArgs contains "${hit}", which would weaken read-only auxiliary sessions; remove it or disable the auxiliary feature.`,
+      4,
+    );
+  }
+}
+
+/** Provider-specific read-only validation for configured `extraArgs` (shared by preflight + launch). */
+export function assertReadOnlyExtraArgs(provider: string, extraArgs: string[] | undefined): void {
+  const args = extraArgs ?? [];
+  switch (provider) {
+    case 'codex':
+      assertNoReadOnlyWeakening('codex', args, [
+        '--dangerously-bypass-approvals-and-sandbox',
+        '--full-auto',
+        '--yolo',
+        '--ask-for-approval', '-a',
+        '--sandbox', '-s',
+      ]);
+      break;
+    case 'claude':
+      assertNoReadOnlyWeakening('claude', args, [
+        '--dangerously-skip-permissions',
+        '--permission-mode',
+        '--permission-prompts',
+        '--allowedTools', '--allowed-tools',
+        '--disallowedTools', '--disallowed-tools',
+      ]);
+      break;
+    case 'antigravity':
+      assertNoReadOnlyWeakening('antigravity', args, [
+        '--dangerously-skip-permissions',
+        '--mode',
+        '--sandbox',
+      ]);
+      break;
+    case 'opencode':
+      assertNoReadOnlyWeakening('opencode', args, ['--auto', '--dangerously-skip-permissions']);
+      break;
+    default:
+      break;
+  }
 }

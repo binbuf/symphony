@@ -1,5 +1,5 @@
 import { isRecord, num, str } from '../util.js';
-import { compactUsage, hintFromInput, newHints, promptFileHint, promptOverflowsArgv, sumCounts, toText, tryJson } from './common.js';
+import { assertReadOnlyExtraArgs, compactUsage, hintFromInput, newHints, promptFileHint, promptOverflowsArgv, sumCounts, toText, tryJson } from './common.js';
 import type { ClassifyHints, LineParser, NormalizedEvent, Provider, TokenUsage } from './types.js';
 
 /**
@@ -95,6 +95,8 @@ export const claudeProvider: Provider = {
   supportsResume: true,
   supportsVariant: true,
   supportsMcp: true,
+  readOnlyEnforcement: 'flags',
+  readOnlyNote: '--permission-mode acceptEdits with --allowedTools Read and --disallowedTools Edit, Write, NotebookEdit, Bash',
   authCheckArgs: ['auth', 'status'],
   buildCommand(o) {
     // The prompt is the argument after `-p`; no stdin and no base-prompt wrapper. It only leaves
@@ -108,11 +110,16 @@ export const claudeProvider: Provider = {
     if (o.variant) args.push('--effort', o.variant);
     if (o.budgetUsd !== undefined) args.push('--max-budget-usd', String(o.budgetUsd));
     if (o.readOnly) {
+      assertReadOnlyExtraArgs('claude', o.extraArgs);
       // Read-only sessions may read but not write or run commands: allow Read, block the write/shell tools.
+      // Extra args come first so the enforced read-only flags are the final word.
+      args.push(...o.extraArgs);
       args.push('--permission-mode', 'acceptEdits', '--permission-prompts', 'none', '--allowedTools', 'Read', '--disallowedTools', 'Edit', 'Write', 'NotebookEdit', 'Bash');
-    } else if (o.autoApprove) args.push('--dangerously-skip-permissions');
-    else args.push('--permission-mode', 'acceptEdits', '--permission-prompts', 'none');
-    args.push(...o.extraArgs);
+    } else {
+      if (o.autoApprove) args.push('--dangerously-skip-permissions');
+      else args.push('--permission-mode', 'acceptEdits', '--permission-prompts', 'none');
+      args.push(...o.extraArgs);
+    }
     return { bin: o.bin, args };
   },
   createParser: () => new ClaudeParser(),

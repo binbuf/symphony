@@ -1,0 +1,276 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Box, Text, useApp, useInput, useStdout } from 'ink';
+import type { Paths } from '../paths.js';
+import { readDaemonLock } from '../daemon/lock.js';
+import type { EventRow, RunRow, SymphonyStore, TaskRow } from '../store/index.js';
+import { fmtCost, fmtDuration, fmtTime, squash } from '../util.js';
+
+export type StopAction = 'pause' | 'wrap_up' | 'force_stop';
+
+export interface AppProps {
+  store: SymphonyStore;
+  paths: Paths;
+  runId?: string;
+  /** Called when the user detaches (q / Ctrl-C). The daemon is never stopped by detach. */
+  onDetach?: () => void;
+  /** Called when a stop-menu action is chosen; defaults to enqueuing control_queue. */
+  onStop?: (action: StopAction, runId: string | undefined) => void;
+  pollMs?: number;
+  /** Optional initial snapshot (useful for tests / read-only attach to a completed run). */
+  initial?: { run?: RunRow; tasks?: TaskRow[]; events?: EventRow[] };
+}
+
+const FILTERS = ['all', 'text', 'tool', 'error'] as const;
+
+function statusGlyph(status: string): string {
+  switch (status) {
+    case 'done':
+    case 'accepted': return '✓';
+    case 'running': return '▶●';
+    case 'verifying': return '▶';
+    case 'advising': return '◆';
+    case 'blocked':
+    case 'failed': return '✗';
+    case 'superseded': return '⊘';
+    default: return '○';
+  }
+}
+
+function eventMatchesFilter(e: EventRow, filter: typeof FILTERS[number]): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'error') return e.level === 'error' || /error|fail|halt|blocked/i.test(e.message);
+  if (filter === 'tool') return /\[tool_use\]|\[tool_result\]|\[tool\]/i.test(e.message);
+  return e.type !== 'stream' || /\[text\]|\[thinking\]/i.test(e.message);
+}
+
+/** Ink attach-only TUI client. q / Ctrl-C detach; S opens the explicit Stop menu modal. */
+export function App(props: AppProps): React.ReactElement {
+  const { store, paths, runId, onDetach, onStop, pollMs = 200, initial } = props;
+  const { exit } = useApp();
+  const { stdout } = useStdout();
+  const [run, setRun] = useState<RunRow | undefined>(initial?.run);
+  const [tasks, setTasks] = useState<TaskRow[]>(initial?.tasks ?? []);
+  const [events, setEvents] = useState<EventRow[]>(initial?.events ?? []);
+  const [roleCosts, setRoleCosts] = useState<Array<[string, number]>>([]);
+  const [selected, setSelected] = useState(0);
+  const [focus, setFocus] = useState<'tasks' | 'output'>('tasks');
+  const [filterIdx, setFilterIdx] = useState(0);
+  const [follow, setFollow] = useState(true);
+  const [outputOffset, setOutputOffset] = useState(0);
+  const [wrap, setWrap] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [stopMenu, setStopMenu] = useState(false);
+  const lastEventId = useRef<number>(0);
+  const runIdRef = useRef<string | undefined>(runId);
+  const storeRef = useRef(store);
+  storeRef.current = store;
+
+  const activeRunId = (): string | undefined => {
+    if (runIdRef.current) return runIdRef.current;
+    const lock = readDaemonLock(paths);
+    if (lock) return lock.runId;
+    return storeRef.current.latestRun()?.id;
+  };
+
+  const refresh = () => {
+    const s = storeRef.current;
+    const id = activeRunId();
+    const r = id ? s.getRun(id) : s.latestRun();
+    if (r) {
+      runIdRef.current = r.id;
+      setRun(r);
+      setTasks(s.listTasks(r.task_set));
+      const byRole = new Map<string, number>();
+      for (const sess of s.listSessions({ taskSet: r.task_set })) {
+        const key = sess.role ?? sess.kind;
+        byRole.set(key, (byRole.get(key) ?? 0) + Number(sess.cost_usd ?? 0));
+      }
+      setRoleCosts([...byRole.entries()].filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]));
+    }
+    const newEvents = s.listEvents({ runId: id, afterId: lastEventId.current, limit: 200 });
+    if (newEvents.length) {
+      lastEventId.current = newEvents[newEvents.length - 1].id;
+      setEvents((prev) => [...prev, ...newEvents].slice(-400));
+    }
+  };
+
+  useEffect(() => {
+    refresh();
+    const timer = setInterval(refresh, pollMs);
+    return () => clearInterval(timer);
+  }, [pollMs]);
+
+  const topTasks = tasks.filter((t) => !t.parent_id);
+  const safeSelected = Math.min(selected, Math.max(0, topTasks.length - 1));
+  const selectedTask = topTasks[safeSelected];
+  const filter = FILTERS[filterIdx];
+  const filteredEvents = useMemo(() => {
+    let list = events.filter((e) => eventMatchesFilter(e, filter));
+    if (selectedTask) {
+      const taskEvents = list.filter((e) => e.task_id === selectedTask.id);
+      if (taskEvents.length) list = taskEvents;
+    }
+    return list;
+  }, [events, filter, selectedTask]);
+  const rows = Math.max(10, (stdout as unknown as { rows?: number }).rows ?? 24);
+  const taskLinesBudget = Math.max(3, Math.min(8, rows - 14));
+  const outputLinesBudget = Math.max(3, rows - taskLinesBudget - 11);
+  const maxOffset = Math.max(0, filteredEvents.length - outputLinesBudget);
+  const clampedOffset = Math.max(0, Math.min(outputOffset, maxOffset));
+  const visibleEvents = follow
+    ? filteredEvents.slice(-outputLinesBudget)
+    : filteredEvents.slice(Math.max(0, filteredEvents.length - outputLinesBudget - clampedOffset), Math.max(0, filteredEvents.length - clampedOffset));
+  const watchEvent = [...events].reverse().find((e) => e.type === 'watch');
+
+  const detach = () => {
+    onDetach?.();
+    exit();
+  };
+
+  const chooseStop = (action: StopAction) => {
+    const id = activeRunId();
+    if (onStop) onStop(action, id);
+    else if (id) storeRef.current.enqueueControl({ targetRunId: id, taskSet: run?.task_set ?? 'default', action });
+    setStopMenu(false);
+  };
+
+  useInput((input, key) => {
+    // StopModal owns input while the stop menu is open.
+    if (stopMenu) return;
+    if (input === 'q' || (key.ctrl && input === 'c')) { detach(); return; }
+    if (input === 'S') { setStopMenu(true); return; }
+    if (input === '?') { setHelpOpen((v) => !v); return; }
+    if (key.escape) { setHelpOpen(false); return; }
+    if (key.tab) { setFocus((f) => (f === 'tasks' ? 'output' : 'tasks')); return; }
+    if (key.pageUp || (focus === 'output' && key.upArrow)) {
+      setFollow(false);
+      setOutputOffset((o) => Math.min(maxOffset, Math.min(o, clampedOffset) + outputLinesBudget));
+      return;
+    }
+    if (key.pageDown || (focus === 'output' && key.downArrow)) {
+      setOutputOffset((o) => {
+        const next = Math.max(0, Math.min(o, clampedOffset) - outputLinesBudget);
+        if (next === 0) setFollow(true);
+        return next;
+      });
+      return;
+    }
+    if (key.upArrow) { setSelected((i) => Math.max(0, i - 1)); return; }
+    if (key.downArrow) { setSelected((i) => Math.min(Math.max(0, topTasks.length - 1), i + 1)); return; }
+    if (input === 'n') { setSelected((i) => Math.min(Math.max(0, topTasks.length - 1), i + 1)); return; }
+    if (input === 'N') { setSelected((i) => Math.max(0, i - 1)); return; }
+    if (input === 'p') {
+      const id = activeRunId();
+      if (id) storeRef.current.enqueueControl({ targetRunId: id, taskSet: run?.task_set ?? 'default', action: run?.status === 'paused' ? 'resume' : 'pause' });
+      return;
+    }
+    if (input === 'a') {
+      const id = activeRunId();
+      if (id && selectedTask) storeRef.current.enqueueControl({ targetRunId: id, taskSet: run?.task_set ?? 'default', action: 'accept', args: { ids: [selectedTask.id] } });
+      return;
+    }
+    if (input === 'w') {
+      const id = activeRunId();
+      if (id) storeRef.current.enqueueControl({ targetRunId: id, taskSet: run?.task_set ?? 'default', action: 'watch_now' });
+      return;
+    }
+    if (input === 'c') {
+      const id = activeRunId();
+      if (id) storeRef.current.enqueueControl({ targetRunId: id, taskSet: run?.task_set ?? 'default', action: 'clear_halt' });
+      return;
+    }
+    if (input === 'f' || input === 'F') { setFilterIdx((i) => (i + (input === 'f' ? 1 : FILTERS.length - 1)) % FILTERS.length); setOutputOffset(0); return; }
+    if (input === 't') { setFollow((v) => { if (!v) setOutputOffset(0); return !v; }); return; }
+    if (input === 'z') { setWrap((v) => !v); return; }
+  });
+
+  const elapsed = run?.started_at ? Math.max(0, Math.round((Date.now() - Date.parse(run.started_at)) / 1000)) : 0;
+  const project = paths.root.split(/[\\/]/).filter(Boolean).pop() ?? 'project';
+  const subtasks = (parentId: string) => tasks.filter((t) => t.parent_id === parentId);
+  const taskStart = Math.max(0, Math.min(safeSelected - Math.floor(taskLinesBudget / 2), Math.max(0, topTasks.length - taskLinesBudget)));
+  const visibleTasks = topTasks.slice(taskStart, taskStart + taskLinesBudget);
+
+  return (
+    <Box flexDirection="column">
+      <Box borderStyle="single" paddingX={1} flexDirection="column">
+        <Text bold>Symphony v2 · {project} (run {run?.id ?? 'none'} · pid {run?.pid ?? '-'} · {(run?.status ?? 'offline').toUpperCase()} · {fmtDuration(elapsed)} · {fmtCost(run?.total_cost_usd ?? 0)})</Text>
+        {watchEvent ? <Text color="cyan">[WATCH {fmtTime(new Date(watchEvent.created_at))}] {squash(watchEvent.message, 140)}</Text> : null}
+        {roleCosts.length ? <Text dimColor>Role spend: {roleCosts.map(([role, cost]) => `${role} ${fmtCost(cost)}`).join(' · ')}</Text> : null}
+      </Box>
+
+      <Box borderStyle="single" paddingX={1} flexDirection="column">
+        <Text bold>Tasks & Ralph Subtasks (focus: {focus}){topTasks.length > taskLinesBudget ? ` [${taskStart + 1}-${Math.min(topTasks.length, taskStart + taskLinesBudget)}/${topTasks.length}]` : ''}</Text>
+        {!topTasks.length ? <Text dimColor>(no tasks yet)</Text> : visibleTasks.map((t, idx) => {
+          const realIdx = taskStart + idx;
+          const isSel = realIdx === safeSelected && focus === 'tasks';
+          const kids = subtasks(t.id);
+          return (
+            <Box key={t.id} flexDirection="column">
+              <Text {...(isSel ? { color: 'yellow' as const } : {})}>
+                {isSel ? '›' : ' '} {statusGlyph(t.status)} {t.id}  {squash(t.title, 42)}  {(t.assigned_role ?? 'workhorse').padEnd(10)} {String(t.attempts).padStart(2)}×  {t.summary ? squash(t.summary, 30) : ''}
+              </Text>
+              {kids.map((k) => (
+                <Text key={k.id} dimColor>    ├─ {statusGlyph(k.status)} {k.id}  {squash(k.title, 40)}  {(k.assigned_role ?? 'workhorse').padEnd(10)}</Text>
+              ))}
+            </Box>
+          );
+        })}
+      </Box>
+
+      <Box borderStyle="single" paddingX={1} flexDirection="column">
+        <Text bold>Live Output · {selectedTask?.id ?? 'run'} (filter: {filter} · follow: {follow ? 'ON' : 'OFF'} · wrap: {wrap ? 'ON' : 'OFF'}){!follow && filteredEvents.length > outputLinesBudget ? ` [scroll -${clampedOffset}/${maxOffset}]` : ''}</Text>
+        {visibleEvents.length === 0 ? <Text dimColor>(no output yet)</Text> : visibleEvents.map((e) => (
+          <Text key={e.id} {...(wrap ? {} : { wrap: 'truncate-end' })}>
+            {fmtTime(new Date(e.created_at))} [{e.type}] {squash(e.message, wrap ? 400 : 130)}
+          </Text>
+        ))}
+      </Box>
+
+      {stopMenu ? (
+        <StopModal runId={run?.id} onChoose={chooseStop} onCancel={() => setStopMenu(false)} />
+      ) : null}
+
+      {helpOpen ? (
+        <Box borderStyle="single" paddingX={1} flexDirection="column">
+          <Text bold>Keys</Text>
+          <Text>[q] Detach · [S] Stop Menu · [p] Pause/Resume · [a] Accept · [w] Watch · [f/F] Filter · [t] Follow · [z] Wrap · [Tab] Focus · [n/N] Next/Prev · [?] Help</Text>
+          <Text dimColor>Detaching never stops the daemon or active LLM session.</Text>
+        </Box>
+      ) : null}
+
+      <Text dimColor>[q] Detach  [S] Stop Menu  [p] Pause  [a] Accept  [w] Watch  [f] Filter  [t] Follow  [Tab] Focus  [PgUp/PgDn] Scroll  [?] Help</Text>
+    </Box>
+  );
+}
+
+export interface StopModalProps {
+  runId?: string;
+  onChoose: (action: StopAction) => void;
+  onCancel: () => void;
+}
+
+/** Standalone stop confirmation modal exported for component tests. */
+export function StopModal(props: StopModalProps): React.ReactElement {
+  const [choice, setChoice] = useState(0);
+  const options: Array<{ action: StopAction; label: string }> = [
+    { action: 'pause', label: 'Pause at next boundary' },
+    { action: 'wrap_up', label: 'Wrap up now' },
+    { action: 'force_stop', label: 'Force stop daemon immediately' },
+  ];
+  useInput((input, key) => {
+    if (key.escape) { props.onCancel(); return; }
+    if (key.upArrow) { setChoice((i) => Math.max(0, i - 1)); return; }
+    if (key.downArrow) { setChoice((i) => Math.min(options.length - 1, i + 1)); return; }
+    if (input === '1') { props.onChoose('pause'); return; }
+    if (input === '2') { props.onChoose('wrap_up'); return; }
+    if (input === '3') { props.onChoose('force_stop'); return; }
+    if (key.return) props.onChoose(options[choice].action);
+  });
+  return (
+    <Box borderStyle="double" paddingX={1} flexDirection="column">
+      <Text bold color="red">Stop daemon (run {props.runId ?? 'none'})?</Text>
+      {options.map((o, i) => <Text key={o.action}>{choice === i ? '›' : ' '} {i + 1}) {o.label}</Text>)}
+      <Text dimColor>↑/↓ select · Enter confirm · Esc cancel</Text>
+    </Box>
+  );
+}

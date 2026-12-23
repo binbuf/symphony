@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Config } from './config.js';
 import type { Logger } from './logger.js';
 import { rel, type Paths } from './paths.js';
+import { openStore, type SymphonyStore } from './store/index.js';
 import type { Task } from './tasks.js';
 import { ensureDir, headAndTailBytes, isRecord, nowIso, sleep, squash, stamp } from './util.js';
 import type { VerifyResult } from './verify.js';
@@ -16,9 +17,9 @@ import type { VerifyResult } from './verify.js';
  * criterion names the gates that prove it. The harness, not the agent's checkboxes, decides whether
  * the task is accepted.
  *
- * Implemented gates: `verify`, `diff`, `metric`, `visual-regression`, `visual-layout`,
- * `visual-semantic`, and `human`. `semantic` is recognised but rejected until the judge-backed gate
- * lands.
+ * Implemented deterministic gates: `verify`, `diff`, `metric`, `visual-regression`,
+ * `visual-layout`, and revision-bound `human`. The legacy `visual-semantic` and `semantic` gates
+ * were removed in v2 together with vision/judge modes.
  */
 
 export type GateStatus = 'pass' | 'fail' | 'inconclusive' | 'pending_human';
@@ -29,9 +30,8 @@ export type SupportedGateKind =
   | 'metric'
   | 'visual-regression'
   | 'visual-layout'
-  | 'visual-semantic'
   | 'human';
-export type RecognizedGateKind = SupportedGateKind | 'semantic';
+export type RecognizedGateKind = SupportedGateKind;
 
 export type MetricOperator = '>=' | '>' | '<=' | '<' | '==' | '!=';
 export type MetricAggregate = 'mean' | 'median' | 'min' | 'max' | 'first' | 'last';
@@ -63,10 +63,6 @@ export interface AcceptanceGateSpec {
   compare?: string;
   baseline?: string;
   threshold?: number;
-
-  // visual-semantic
-  image?: string;
-  prompt?: string;
 
   // human
   approver?: string;
@@ -156,11 +152,10 @@ export const ACCEPTANCE_FENCE = 'symphony-acceptance';
 const FENCE_RE = /^[ \t]*```[ \t]*symphony-acceptance[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```[ \t]*$/gm;
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const RECOGNIZED = new Set<RecognizedGateKind>([
-  'verify', 'diff', 'semantic', 'metric', 'visual-regression',
-  'visual-layout', 'visual-semantic', 'human',
+  'verify', 'diff', 'metric', 'visual-regression', 'visual-layout', 'human',
 ]);
 const SUPPORTED = new Set<SupportedGateKind>([
-  'verify', 'diff', 'metric', 'visual-regression', 'visual-layout', 'visual-semantic', 'human',
+  'verify', 'diff', 'metric', 'visual-regression', 'visual-layout', 'human',
 ]);
 const METRIC_OPERATORS = new Set<MetricOperator>(['>=', '>', '<=', '<', '==', '!=']);
 const METRIC_AGGREGATES = new Set<MetricAggregate>(['mean', 'median', 'min', 'max', 'first', 'last']);
@@ -170,7 +165,12 @@ const METRIC_PARSERS = new Set<MetricParser>(['number', 'json']);
 export function parseAcceptanceSpec(body: string | undefined): { spec?: AcceptanceSpec; legacy: boolean; errors: string[] } {
   if (!body) return { legacy: true, errors: [] };
   const blocks = [...body.matchAll(FENCE_RE)].map((m) => m[1]);
-  if (!blocks.length) return { legacy: true, errors: [] };
+  if (!blocks.length) {
+    if (/^[ \t]*```[ \t]*symphony-acceptance\b/im.test(body)) {
+      return { legacy: false, errors: [`malformed or unterminated ${ACCEPTANCE_FENCE} block`] };
+    }
+    return { legacy: true, errors: [] };
+  }
   if (blocks.length > 1) return { legacy: false, errors: [`multiple ${ACCEPTANCE_FENCE} blocks; exactly one is allowed`] };
 
   let raw: unknown;
@@ -322,21 +322,6 @@ function parseGate(raw: unknown, where: string, errors: string[]): AcceptanceGat
     };
   }
 
-  if (kind === 'visual-semantic') {
-    const capture = typeof raw.capture === 'string' ? raw.capture.trim() : undefined;
-    const image = typeof raw.image === 'string' ? raw.image.trim().replace(/\\/g, '/') : undefined;
-    const prompt = typeof raw.prompt === 'string' ? raw.prompt.trim() : '';
-    if (!capture && !image) errors.push(`${where}.capture or .image is required for a visual-semantic gate`);
-    if (!prompt) errors.push(`${where}.prompt is required for a visual-semantic gate`);
-    return {
-      kind: 'visual-semantic',
-      ...(capture ? { capture } : {}),
-      ...(image ? { image } : {}),
-      ...(prompt ? { prompt } : {}),
-      ...(timeoutMin ? { timeoutMin } : {}),
-    };
-  }
-
   // human
   let approver: string | undefined;
   if (raw.approver !== undefined) {
@@ -373,42 +358,99 @@ export function configRevision(config: Config): string {
   return createHash('sha256').update(JSON.stringify(config)).digest('hex').slice(0, 16);
 }
 
-/** The evidence directory for one task, isolated with the task set's state. */
+/** The evidence directory for one task, isolated with the task set's state (artifacts only). */
 export function evidenceDir(paths: Paths, taskId: string): string {
-  return join(dirname(paths.state), 'evidence', taskId);
+  return join(dirname(paths.db), 'evidence', taskId);
 }
 
+/** Legacy path kept for tools that display where artifacts live; gate metadata lives in SQLite. */
 export function gateResultsPath(paths: Paths, taskId: string): string {
-  return join(evidenceDir(paths, taskId), 'gate-results.jsonl');
+  return join(evidenceDir(paths, taskId), 'gate-results.sqlite');
 }
 
-/** Append one immutable gate result. The store is append-only; readers never rewrite it. */
-export function appendGateResult(paths: Paths, taskId: string, result: GateResult): void {
-  ensureDir(evidenceDir(paths, taskId));
-  appendFileSync(gateResultsPath(paths, taskId), `${JSON.stringify(result)}\n`);
+function withStore<T>(paths: Paths, store: SymphonyStore | undefined, fn: (s: SymphonyStore) => T): T {
+  if (store) return fn(store);
+  const s = openStore(paths);
+  try { return fn(s); } finally { s.close(); }
 }
 
-/** Read every valid gate result for a task, oldest first. Malformed lines are ignored. */
-export function readGateResults(paths: Paths, taskId: string): GateResult[] {
-  const file = gateResultsPath(paths, taskId);
-  if (!existsSync(file)) return [];
-  const out: GateResult[] = [];
-  for (const line of readFileSync(file, 'utf8').split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    try {
-      const parsed: unknown = JSON.parse(line);
-      if (isRecord(parsed)
-        && typeof parsed.criterionId === 'string'
-        && typeof parsed.gate === 'string'
-        && SUPPORTED.has(parsed.gate as SupportedGateKind)
-        && (parsed.status === 'pass' || parsed.status === 'fail' || parsed.status === 'inconclusive' || parsed.status === 'pending_human')
-        && isRecord(parsed.revision)
-        && typeof parsed.revision.tree === 'string') {
-        out.push(parsed as unknown as GateResult);
-      }
-    } catch { /* a partial line from a crash is not a usable result */ }
-  }
-  return out;
+interface StoredGateEnvelope {
+  evidence: GateEvidence[];
+  command?: string;
+  exitCode?: number;
+  repaired?: boolean;
+  value?: number;
+  samples?: number[];
+  details?: string;
+  evaluator?: GateResult['evaluator'];
+  revision?: GateResult['revision'];
+  taskSet?: string;
+}
+
+/** Append one immutable gate result to SQLite (`gate_results`). */
+export function appendGateResult(paths: Paths, taskId: string, result: GateResult, opts: { store?: SymphonyStore; taskSet?: string } = {}): void {
+  const envelope: StoredGateEnvelope = {
+    evidence: result.evidence,
+    ...(result.command !== undefined ? { command: result.command } : {}),
+    ...(result.exitCode !== undefined ? { exitCode: result.exitCode } : {}),
+    ...(result.repaired !== undefined ? { repaired: result.repaired } : {}),
+    ...(result.value !== undefined ? { value: result.value } : {}),
+    ...(result.samples !== undefined ? { samples: result.samples } : {}),
+    ...(result.details !== undefined ? { details: result.details } : {}),
+    evaluator: result.evaluator,
+    revision: result.revision,
+    ...(opts.taskSet ? { taskSet: opts.taskSet } : {}),
+  };
+  withStore(paths, opts.store, (store) => {
+    store.recordGateResult({
+      taskSet: opts.taskSet ?? 'default',
+      taskId,
+      criterionId: result.criterionId,
+      gateKind: result.gate,
+      status: result.status,
+      revisionTree: result.revision.tree,
+      evidence_json: JSON.stringify(envelope),
+      createdAt: result.createdAt,
+    });
+  });
+}
+
+function rowToGateResult(row: ReturnType<SymphonyStore['listGateResults']>[number]): GateResult | undefined {
+  if (!SUPPORTED.has(row.gate_kind as SupportedGateKind)) return undefined;
+  if (!['pass', 'fail', 'inconclusive', 'pending_human'].includes(row.status)) return undefined;
+  let parsed: unknown;
+  try { parsed = JSON.parse(row.evidence_json); } catch { parsed = []; }
+  const env: StoredGateEnvelope = Array.isArray(parsed)
+    ? { evidence: parsed as GateEvidence[] }
+    : (isRecord(parsed) ? parsed as unknown as StoredGateEnvelope : { evidence: [] });
+  const revision = env.revision ?? { tree: row.revision_tree };
+  return {
+    criterionId: row.criterion_id,
+    gate: row.gate_kind as SupportedGateKind,
+    status: row.status as GateStatus,
+    revision,
+    evidence: Array.isArray(env.evidence) ? env.evidence : [],
+    evaluator: env.evaluator ?? { kind: 'harness', version: ACCEPTANCE_ENGINE_VERSION, configRevision: '' },
+    createdAt: row.created_at,
+    ...(env.command !== undefined ? { command: env.command } : {}),
+    ...(env.exitCode !== undefined ? { exitCode: env.exitCode } : {}),
+    ...(env.repaired !== undefined ? { repaired: env.repaired } : {}),
+    ...(env.value !== undefined ? { value: env.value } : {}),
+    ...(env.samples !== undefined ? { samples: env.samples } : {}),
+    ...(env.details !== undefined ? { details: env.details } : {}),
+  };
+}
+
+/** Read every valid gate result for a task from SQLite, oldest first. */
+export function readGateResults(paths: Paths, taskId: string, opts: { store?: SymphonyStore; taskSet?: string } = {}): GateResult[] {
+  return withStore(paths, opts.store, (store) => {
+    const out: GateResult[] = [];
+    for (const row of store.listGateResults(taskId, opts.taskSet ?? 'default')) {
+      const result = rowToGateResult(row);
+      if (result) out.push(result);
+    }
+    return out;
+  });
 }
 
 /**
@@ -433,7 +475,7 @@ export function visualArtifactDir(paths: Paths, taskId: string): string {
 }
 
 export function approvalsPath(paths: Paths, taskId: string): string {
-  return join(dirname(paths.state), 'approvals', `${taskId}.jsonl`);
+  return `${rel(paths.root, paths.db)}#approvals:${taskId}`;
 }
 
 /**
@@ -453,33 +495,32 @@ export interface ApprovalRecord {
   note?: string;
 }
 
-export function readApprovals(paths: Paths, taskId: string): ApprovalRecord[] {
-  const file = approvalsPath(paths, taskId);
-  if (!existsSync(file)) return [];
-  const out: ApprovalRecord[] = [];
-  for (const line of readFileSync(file, 'utf8').split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    try {
-      const parsed: unknown = JSON.parse(line);
-      if (isRecord(parsed)
-        && parsed.taskId === taskId
-        && typeof parsed.criterionId === 'string'
-        && typeof parsed.approver === 'string'
-        && typeof parsed.at === 'string'
-        && typeof parsed.revision === 'string'
-        && typeof parsed.evidenceHash === 'string') {
-        out.push(parsed as unknown as ApprovalRecord);
-      }
-    } catch { /* ignore a partial line */ }
-  }
-  return out;
+export function readApprovals(paths: Paths, taskId: string, opts: { store?: SymphonyStore; taskSet?: string } = {}): ApprovalRecord[] {
+  return withStore(paths, opts.store, (store) => store.listApprovals(taskId, opts.taskSet ?? 'default').map((row) => ({
+    taskId: row.task_id,
+    criterionId: row.criterion_id,
+    approver: row.approver,
+    at: row.created_at,
+    revision: row.revision_tree,
+    evidenceHash: row.evidence_hash,
+    ...(row.note ? { note: row.note } : {}),
+  })));
 }
 
-export function appendApproval(paths: Paths, approval: ApprovalRecord): string {
-  const file = approvalsPath(paths, approval.taskId);
-  ensureDir(dirname(file));
-  appendFileSync(file, `${JSON.stringify(approval)}\n`);
-  return file;
+export function appendApproval(paths: Paths, approval: ApprovalRecord, opts: { store?: SymphonyStore; taskSet?: string } = {}): string {
+  withStore(paths, opts.store, (store) => {
+    store.recordApproval({
+      taskSet: opts.taskSet ?? 'default',
+      taskId: approval.taskId,
+      criterionId: approval.criterionId,
+      approver: approval.approver,
+      revisionTree: approval.revision,
+      evidenceHash: approval.evidenceHash,
+      note: approval.note ?? null,
+      createdAt: approval.at,
+    });
+  });
+  return approvalsPath(paths, approval.taskId);
 }
 
 /**
@@ -608,7 +649,7 @@ export interface EvaluateAcceptanceOptions {
   /** Snapshot of the worktree the gates are evaluated against. */
   revision: WorktreeRevisionLike;
   log?: Logger;
-  runVerify: (command: string, timeoutMs: number, env?: Record<string, string>) => VerifyResult;
+  runVerify: (command: string, timeoutMs: number, env?: Record<string, string>) => VerifyResult | Promise<VerifyResult>;
   changedFiles: (base?: string) => string[];
   /** Extra attempts when a gate could not acquire evidence (timeout/spawn/network), before repair. */
   verifyRetries?: number;
@@ -616,8 +657,10 @@ export interface EvaluateAcceptanceOptions {
   retryDelayMs?: number;
   /** A focused repair session; returns true when it actually ran and verify should be retried. */
   repair?: (command: string, result: VerifyResult) => Promise<boolean>;
-  /** Visual-semantic review. Wired to the configured vision model by the runner. */
-  reviewImage?: (image: string, prompt: string) => Promise<{ text: string }>;
+  /** Open SQLite store to persist gate results/approvals into (opened from paths when omitted). */
+  store?: SymphonyStore;
+  /** Task set namespace for SQLite evidence (default "default"). */
+  taskSet?: string;
 }
 
 /** Last finite number in a command's output. */
@@ -702,15 +745,15 @@ function meetsTarget(value: number, operator: MetricOperator, target: number): b
 
 /** An incomplete gate (could not run, not a real failure) is retried before evidence is recorded. */
 async function withEvidenceRetries(
-  run: () => VerifyResult,
+  run: () => VerifyResult | Promise<VerifyResult>,
   retries: number,
   delayMs: number | undefined,
   retryAnyFailure = false,
 ): Promise<VerifyResult> {
-  let res = run();
+  let res = await run();
   for (let attempt = 0; !res.ok && (retryAnyFailure || res.code === null) && attempt < Math.max(0, retries); attempt++) {
     if (delayMs && delayMs > 0) await sleep(delayMs);
-    res = run();
+    res = await run();
   }
   return res;
 }
@@ -745,7 +788,7 @@ interface GateOutcome {
 
 async function runMetricGate(o: EvaluateAcceptanceOptions, gate: AcceptanceGateSpec, label: string): Promise<GateOutcome> {
   const command = gate.command ?? '';
-  const timeoutMin = gate.timeoutMin && gate.timeoutMin > 0 ? gate.timeoutMin : o.config.metric.timeoutMin;
+  const timeoutMin = gate.timeoutMin && gate.timeoutMin > 0 ? gate.timeoutMin : o.config.verify.timeoutMin;
   const timeoutMs = Math.max(1, Math.round(timeoutMin * 60_000));
   const warmup = gate.warmup ?? 0;
   const wanted = gate.samples ?? 1;
@@ -791,7 +834,7 @@ async function runMetricGate(o: EvaluateAcceptanceOptions, gate: AcceptanceGateS
 }
 
 async function runVisualGate(o: EvaluateAcceptanceOptions, gate: AcceptanceGateSpec, label: string): Promise<GateOutcome> {
-  const timeoutMin = gate.timeoutMin && gate.timeoutMin > 0 ? gate.timeoutMin : o.config.verifyTimeoutMin;
+  const timeoutMin = gate.timeoutMin && gate.timeoutMin > 0 ? gate.timeoutMin : o.config.verify.timeoutMin;
   const timeoutMs = Math.max(1, Math.round(timeoutMin * 60_000));
   const dir = visualArtifactDir(o.paths, o.task.id);
   ensureDir(dir);
@@ -868,77 +911,10 @@ async function runVisualGate(o: EvaluateAcceptanceOptions, gate: AcceptanceGateS
   };
 }
 
-async function runVisualSemanticGate(o: EvaluateAcceptanceOptions, gate: AcceptanceGateSpec, label: string): Promise<GateOutcome> {
-  const timeoutMin = gate.timeoutMin && gate.timeoutMin > 0 ? gate.timeoutMin : o.config.verifyTimeoutMin;
-  const timeoutMs = Math.max(1, Math.round(timeoutMin * 60_000));
-  let image = gate.image ? join(o.paths.root, gate.image) : '';
-
-  if (!image) {
-    const dir = visualArtifactDir(o.paths, o.task.id);
-    ensureDir(dir);
-    const safe = label.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'visual';
-    image = join(dir, `${safe}-${stamp()}-${++artifactSeq}.png`);
-    const capture = await withEvidenceRetries(
-      () => o.runVerify(gate.capture ?? '', timeoutMs, { SYMPHONY_VISUAL_ACTUAL: image, SYMPHONY_VISUAL_ARTIFACT_DIR: dir }),
-      o.verifyRetries ?? 0,
-      o.retryDelayMs,
-      true,
-    );
-    if (capture.code !== 0 || !existsSync(image)) {
-      const artifact = writeArtifact(o.paths, o.task.id, `visual-semantic-capture-${label}`, capture.output || '(no output)');
-      return {
-        status: 'inconclusive',
-        evidence: artifact ? [artifact] : [],
-        command: gate.capture,
-        exitCode: capture.code ?? undefined,
-        details: `visual-semantic capture did not produce an image: ${gate.capture}`,
-      };
-    }
-  }
-
-  const imageEvidence = fileEvidence(o.paths, image, 'image');
-  if (!imageEvidence) {
-    return { status: 'inconclusive', evidence: [], command: gate.capture, details: `visual-semantic image is missing or empty: ${gate.image ?? gate.capture}` };
-  }
-  if (!o.reviewImage) {
-    return {
-      status: 'inconclusive',
-      evidence: [imageEvidence],
-      command: gate.capture,
-      details: 'visual-semantic review is unavailable (vision.enabled is off or no API key)',
-    };
-  }
-
-  const prompt = `${gate.prompt ?? ''}\n\nJudge only what is visible in the image. End with exactly one line: "VERDICT: PASS" or "VERDICT: FAIL".`;
-  let text: string;
-  try {
-    const review = await o.reviewImage(image, prompt);
-    text = review.text;
-  } catch (e) {
-    return {
-      status: 'inconclusive',
-      evidence: [imageEvidence],
-      command: gate.capture,
-      details: `visual-semantic review could not run: ${(e as Error).message}`,
-    };
-  }
-  const reviewArtifact = writeArtifact(o.paths, o.task.id, `visual-semantic-${label}`, text || '(no review)');
-  const verdicts = [...text.matchAll(/VERDICT:\s*(PASS|FAIL)/gi)];
-  const verdict = verdicts.length ? verdicts[verdicts.length - 1][1].toUpperCase() : undefined;
-  return {
-    status: verdict === 'PASS' ? 'pass' : verdict === 'FAIL' ? 'fail' : 'inconclusive',
-    evidence: [imageEvidence, ...(reviewArtifact ? [reviewArtifact] : [])],
-    command: gate.capture,
-    details: verdict
-      ? `visual-semantic review ${verdict === 'PASS' ? 'passed' : 'failed'}: ${squash(text, 240)}`
-      : `visual-semantic review had no PASS/FAIL verdict: ${squash(text, 240)}`,
-  };
-}
-
 function runHumanGate(o: EvaluateAcceptanceOptions, criterion: AcceptanceCriterion, gate: AcceptanceGateSpec, results: readonly GateResult[]): GateOutcome {
   const revision = o.revision.tree;
   const evidenceHash = criterionEvidenceHash(criterion, results, revision);
-  const approvals = readApprovals(o.paths, o.task.id);
+  const approvals = readApprovals(o.paths, o.task.id, { store: o.store, taskSet: o.taskSet });
   const matching = approvals.filter((a) =>
     a.criterionId === criterion.id
     && a.revision === revision
@@ -1009,21 +985,21 @@ export async function evaluateAcceptance(o: EvaluateAcceptanceOptions): Promise<
     try {
       if (gate.kind === 'verify') {
         const command = gate.command ?? '';
-        const timeoutMin = gate.timeoutMin && gate.timeoutMin > 0 ? gate.timeoutMin : o.config.verifyTimeoutMin;
+        const timeoutMin = gate.timeoutMin && gate.timeoutMin > 0 ? gate.timeoutMin : o.config.verify.timeoutMin;
         const timeoutMs = Math.max(1, Math.round(timeoutMin * 60_000));
         const key = `${command}\0${timeoutMs}`;
         let ran = verifyCache.get(key);
         if (!ran) {
-          let res = o.runVerify(command, timeoutMs);
+          let res = await o.runVerify(command, timeoutMs);
           // An incomplete verify (timeout/spawn/network) is not a task failure. Retry it first.
           for (let attempt = 0; !res.ok && res.code === null && attempt < Math.max(0, o.verifyRetries ?? 0); attempt++) {
             if (o.retryDelayMs && o.retryDelayMs > 0) await sleep(o.retryDelayMs);
-            res = o.runVerify(command, timeoutMs);
+            res = await o.runVerify(command, timeoutMs);
           }
           let repaired = false;
           if (!res.ok && o.repair) {
             repaired = await o.repair(command, res);
-            if (repaired) res = o.runVerify(command, timeoutMs);
+            if (repaired) res = await o.runVerify(command, timeoutMs);
           }
           const artifact = writeArtifact(o.paths, o.task.id, `verify-${label}`, res.output || '(no output)');
           ran = { res, evidence: artifact ? [artifact] : [], repaired };
@@ -1058,8 +1034,6 @@ export async function evaluateAcceptance(o: EvaluateAcceptanceOptions): Promise<
         result = makeResult(criterion.id, 'metric', await runMetricGate(o, gate, label));
       } else if (gate.kind === 'visual-regression' || gate.kind === 'visual-layout') {
         result = makeResult(criterion.id, gate.kind, await runVisualGate(o, gate, label));
-      } else if (gate.kind === 'visual-semantic') {
-        result = makeResult(criterion.id, 'visual-semantic', await runVisualSemanticGate(o, gate, label));
       } else {
         result = makeResult(criterion.id, 'human', runHumanGate(o, criterion, gate, results));
       }
@@ -1070,7 +1044,7 @@ export async function evaluateAcceptance(o: EvaluateAcceptanceOptions): Promise<
         details: `acceptance gate failed to run: ${(e as Error).message}`,
       });
     }
-    appendGateResult(o.paths, o.task.id, result);
+    appendGateResult(o.paths, o.task.id, result, { store: o.store, taskSet: o.taskSet });
     results.push(result);
     o.log?.info(`${o.task.id}: acceptance ${criterion.id}/${gate.kind} ${result.status}${result.details ? ` — ${result.details}` : ''}`);
     return result;

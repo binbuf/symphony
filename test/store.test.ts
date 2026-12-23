@@ -1,0 +1,141 @@
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { openMemoryStore, openStore, checkSqliteCapabilities, MIGRATIONS } from '../src/store/index.js';
+import { tempDir } from './helpers.js';
+
+test('SQLite FTS5 search reflects INSERT, UPDATE and DELETE immediately for notes and decisions', () => {
+  const store = openMemoryStore();
+  try {
+    const note = store.addNote({ category: 'learning', title: 'FTS triggers', content: 'trigger synchronized sqlite memory', tags: ['db'] });
+    assert.equal(store.searchNotes('synchronized').length, 1);
+    assert.equal(store.searchNotes('synchronized')[0].id, note.id);
+
+    // Update via direct SQL exercises the UPDATE trigger.
+    store.db.prepare('UPDATE knowledge_notes SET content = ? WHERE id = ?').run('updated alpha content', note.id);
+    assert.equal(store.searchNotes('synchronized').length, 0);
+    assert.equal(store.searchNotes('alpha').length, 1);
+
+    const decision = store.addDecision({ kind: 'pivot', summary: 'Use SQLite memory', rationale: 'FTS5 bm25 ranking' });
+    assert.equal(store.searchDecisions('bm25').length, 1);
+    store.db.prepare('UPDATE decisions SET rationale = ? WHERE id = ?').run('changed rationale beta', decision.id);
+    assert.equal(store.searchDecisions('bm25').length, 0);
+    assert.equal(store.searchDecisions('beta').length, 1);
+    assert.equal(store.searchMemory('beta').decisions.length, 1);
+
+    store.deleteNote(note.id);
+    assert.equal(store.searchNotes('alpha').length, 0);
+    store.deleteDecision(decision.id);
+    assert.equal(store.searchDecisions('beta').length, 0);
+  } finally {
+    store.close();
+  }
+});
+
+test('pre-existing rows created before FTS5 migration become searchable via rebuild', () => {
+  const dir = tempDir('symphony-store-mig-');
+  const dbPath = join(dir, 'symphony.db');
+  const legacy = new DatabaseSync(dbPath);
+  legacy.exec(MIGRATIONS[0].sql);
+  legacy.prepare('INSERT INTO schema_migrations(version, name, applied_at) VALUES (1, ?, ?)').run('core-schema', new Date().toISOString());
+  legacy.exec('PRAGMA user_version = 1');
+  legacy.prepare(`INSERT INTO knowledge_notes (task_set, category, title, content, scope_paths, tags, importance, created_at)
+    VALUES ('default', 'learning', 'Legacy note', 'preexisting rebuildable content', '[]', '[]', 2, ?)`).run(new Date().toISOString());
+  legacy.prepare(`INSERT INTO decisions (task_set, kind, summary, rationale, affected_tasks, created_at)
+    VALUES ('default', 'design', 'Legacy decision', 'searchable rebuildable rationale', '[]', ?)`).run(new Date().toISOString());
+  legacy.close();
+
+  const store = openStore(dbPath);
+  try {
+    assert.equal(store.searchNotes('rebuildable').length, 1);
+    assert.equal(store.searchDecisions('searchable').length, 1);
+    const versions = store.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all() as Array<{ version: number }>;
+    assert.deepEqual(versions.map((v) => v.version), [1, 2, 3]);
+  } finally {
+    store.close();
+  }
+  // Re-opening is idempotent and does not duplicate migrations or rows.
+  const again = openStore(dbPath);
+  try {
+    assert.equal(again.searchNotes('rebuildable').length, 1);
+    const count = again.db.prepare('SELECT COUNT(*) AS c FROM schema_migrations').get() as { c: number };
+    assert.equal(Number(count.c), MIGRATIONS.length);
+  } finally {
+    again.close();
+  }
+});
+
+test('event retention prunes old/excess stream rows while keeping milestone events', () => {
+  const store = openMemoryStore();
+  try {
+    const old = new Date(Date.now() - 10 * 86_400_000).toISOString();
+    store.addEvent({ type: 'stream', message: 'old stream', createdAt: old });
+    for (let i = 0; i < 4; i++) store.addEvent({ type: 'stream', message: `new ${i}` });
+    store.addEvent({ type: 'status', message: 'milestone status', createdAt: old });
+    store.addEvent({ type: 'watch', message: 'milestone watch', createdAt: old });
+    const res = store.pruneEvents({ retentionDays: 7, maxStreamRows: 2 });
+    assert.ok(res.deleted >= 3);
+    const remaining = store.listEvents({ limit: 100 });
+    assert.equal(remaining.filter((e) => e.type === 'stream').length, 2);
+    assert.equal(remaining.filter((e) => e.type === 'status').length, 1);
+    assert.equal(remaining.filter((e) => e.type === 'watch').length, 1);
+  } finally {
+    store.close();
+  }
+});
+
+test('store persists runs, sessions, gates, approvals, steering and memory export; WAL reopens cleanly', () => {
+  const dir = tempDir('symphony-store-');
+  const dbPath = join(dir, 'symphony.db');
+  let store = openStore(dbPath);
+  store.createRun({ id: 'r1', pid: process.pid, status: 'running' });
+  store.createSession({ id: 's1', runId: 'r1', kind: 'execution', role: 'workhorse', provider: 'fake', status: 'running' });
+  store.finishSession('s1', { status: 'ok', summary: 'done', cost_usd: 0.5 });
+  store.addRunCost('r1', 0.5);
+  store.addNote({ category: 'handoff', title: 'Handoff', content: 'Next step', importance: 3 });
+  store.addDecision({ kind: 'pivot', summary: 'Reorder', rationale: 'Dependency changed', affectedTasks: ['T02'] });
+  store.recordGateResult({ taskId: 'T01', criterionId: 'c1', gateKind: 'verify', status: 'pass', revisionTree: 'tree1', evidence: [{ kind: 'command-output', outputTail: 'ok' }] });
+  store.recordApproval({ taskId: 'T01', criterionId: 'c1', approver: 'alice', revisionTree: 'tree1', evidenceHash: 'h1', note: 'lgtm' });
+  store.addSteering({ taskId: 'T01', note: 'keep API stable', author: 'bob' });
+  const control = store.enqueueControl({ targetRunId: 'r1', action: 'pause' });
+  assert.equal(control.status, 'pending');
+  store.expireStaleControls('r2');
+  assert.equal(store.listControl({ targetRunId: 'r1' })[0].status, 'expired');
+  assert.equal(store.listGateResults('T01')[0].status, 'pass');
+  assert.equal(store.listApprovals('T01')[0].approver, 'alice');
+  assert.equal(store.pendingSteering('default', 'T01').length, 1);
+  const md = store.exportMemoryMarkdown();
+  assert.match(md, /Handoff/);
+  assert.match(md, /Reorder/);
+  store.close();
+  assert.ok(existsSync(dbPath));
+  store = openStore(dbPath);
+  assert.equal(store.getRun('r1')?.total_cost_usd, 0.5);
+  assert.equal(store.listSessions({ runId: 'r1' })[0].cost_usd, 0.5);
+  store.close();
+});
+
+test('SQLite capability detection reports Node 24 + FTS5 available in this runtime', () => {
+  const caps = checkSqliteCapabilities();
+  assert.equal(caps.ok, true, caps.reason);
+  assert.equal(caps.fts5, true);
+});
+
+test('listEvents returns the newest N events ascending by default, while afterId pages forward', () => {
+  const store = openMemoryStore();
+  try {
+    for (let i = 0; i < 650; i++) store.addEvent({ type: 'stream', message: `stream ${i}` });
+    const critical = store.addEvent({ type: 'error', level: 'error', message: 'newest critical error' });
+    const latest = store.listEvents({ limit: 300 });
+    assert.equal(latest.length, 300);
+    assert.equal(latest[latest.length - 1].id, critical.id);
+    assert.ok(latest.some((e) => /newest critical error/.test(e.message)));
+    assert.deepEqual(latest.map((e) => e.id), [...latest.map((e) => e.id)].sort((a, b) => a - b));
+    const page = store.listEvents({ afterId: 0, limit: 5 });
+    assert.deepEqual(page.map((e) => e.message), ['stream 0', 'stream 1', 'stream 2', 'stream 3', 'stream 4']);
+  } finally {
+    store.close();
+  }
+});

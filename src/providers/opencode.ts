@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { resolveSpawn } from '../spawn.js';
 import { isRecord, bool, num, str } from '../util.js';
-import { ATTACHED_PROMPT, addUsage, compactUsage, hintFromInput, newHints, promptOverflowsArgv, sumCounts, toText, tryJson } from './common.js';
+import { ATTACHED_PROMPT, addUsage, assertReadOnlyExtraArgs, compactUsage, hintFromInput, newHints, promptOverflowsArgv, sumCounts, toText, tryJson } from './common.js';
 import type { ClassifyHints, LineParser, NormalizedEvent, Provider } from './types.js';
 
 /**
@@ -213,6 +213,8 @@ export const opencodeProvider: Provider = {
   supportsResume: true,
   supportsVariant: true,
   supportsMcp: true,
+  readOnlyEnforcement: 'flags',
+  readOnlyNote: '--standalone with per-invocation OPENCODE_CONFIG_CONTENT denying edit, write, patch, bash and webfetch permissions',
   modelVariants: opencodeModelVariants,
   authCheckArgs: ['auth', 'list'],
   buildCommand(o) {
@@ -228,7 +230,11 @@ export const opencodeProvider: Provider = {
     // no `--variant` run flag. A variant needs a model reference to ride on, so it is dropped when
     // no model is resolved (the run then uses the configured default with no variant).
     if (o.model) args.push('--model', modelRef(o.model, o.variant));
-    if (o.autoApprove) args.push('--auto');
+    if (o.readOnly) {
+      // Read-only auxiliary session: never --auto; per-invocation config denies every mutating tool.
+      // --standalone above guarantees this config is honoured instead of a shared background server.
+      assertReadOnlyExtraArgs('opencode', o.extraArgs);
+    } else if (o.autoApprove) args.push('--auto');
     // A read-only session (the watcher) is the default here: without `--auto`, reads are permitted
     // and edits/shell commands need approval nobody can give, so it can read the named log only.
     // The prompt is normally the trailing positional (never `--file` + a read-the-file bootstrap:
@@ -241,7 +247,18 @@ export const opencodeProvider: Provider = {
     } else {
       args.push(...o.extraArgs, o.prompt);
     }
-    return { bin: o.bin, args };
+    const readOnlyConfig = JSON.stringify({
+      permission: {
+        edit: 'deny',
+        write: 'deny',
+        patch: 'deny',
+        bash: 'deny',
+        webfetch: 'deny',
+      },
+    });
+    return o.readOnly
+      ? { bin: o.bin, args, env: { OPENCODE_CONFIG_CONTENT: readOnlyConfig } }
+      : { bin: o.bin, args };
   },
   createParser: () => new OpenCodeParser(),
 };

@@ -75,6 +75,8 @@ export const cursorProvider: Provider = {
   supportsResume: true,
   supportsVariant: false,
   supportsMcp: false,
+  readOnlyEnforcement: 'none',
+  readOnlyNote: 'no verified read-only sandbox flag; auxiliary sessions fail closed',
   authCheckArgs: ['status', '--format', 'json'],
   buildCommand(o) {
     // `-p` is a boolean (--print); the prompt is the trailing positional.

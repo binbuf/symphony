@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -87,6 +87,49 @@ test('exit without result → synthesized error result, stderr captured', async 
   assert.equal(out.result.synthesized, true);
   assert.equal(out.result.errorSubtype, 'exit_2');
   assert.ok(out.stderrTail.includes('Not logged in'));
+});
+
+test('timeout kill terminates the entire child process tree before done resolves', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'symphony-sess-tree-'));
+  const pidFile = join(dir, 'child.pid');
+  const js = `
+    const { spawn } = require('node:child_process');
+    const fs = require('node:fs');
+    process.stdin.resume(); process.stdin.on('data', () => {});
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+    setInterval(() => {}, 1000);
+  `;
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; } };
+  const sinks = openRunSinks(dir, 'tree');
+  const s = startSession({
+    spec: { bin: process.execPath, args: ['-e', js], stdinPayload: 'prompt' },
+    provider: claudeProvider, cwd: dir, timeoutMs: 20_000, idleTimeoutMs: 0, sinks,
+    liveMaxChars: 100, logMaxChars: 1000, color: false, live: false,
+  });
+  const parentPid = s.pid;
+  let childPid = 0;
+  try {
+    const deadline = Date.now() + 5000;
+    while (!existsSync(pidFile) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+    assert.ok(existsSync(pidFile), 'child process started');
+    childPid = Number(readFileSync(pidFile, 'utf8').trim());
+    assert.ok(childPid > 0);
+    s.kill('timeout');
+    const out = await s.done;
+    await sinks.close();
+    assert.equal(out.timedOut, true);
+    assert.equal(out.shutdownError, undefined);
+    assert.ok(parentPid);
+    const stopDeadline = Date.now() + 3000;
+    while ((alive(parentPid!) || alive(childPid)) && Date.now() < stopDeadline) await new Promise((r) => setTimeout(r, 25));
+    assert.equal(alive(parentPid!), false, 'direct child must be dead');
+    assert.equal(alive(childPid), false, 'descendant process must not survive a timeout kill');
+  } finally {
+    for (const pid of [parentPid, childPid]) {
+      if (pid && alive(pid)) { try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ } }
+    }
+  }
 });
 
 test('idle timeout kills a silent child and flags stalled', async () => {

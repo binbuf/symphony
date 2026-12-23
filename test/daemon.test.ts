@@ -1,234 +1,239 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { DEFAULTS } from '../src/config.js';
-import { ControlServer, sendControl } from '../src/control.js';
-import { runWithDaemon } from '../src/daemon.js';
-import type { Logger } from '../src/logger.js';
-import { stopPresent, resolvePaths } from '../src/paths.js';
-import { loadProject } from '../src/project.js';
-import { runCommand, type RunContext, type RunFlags } from '../src/runner.js';
-import { readRuntime, startRuntimeWriter } from '../src/runtime.js';
-import { loadState } from '../src/state.js';
-import { RemoteTuiModel } from '../src/tui/model.js';
-import { nowIso } from '../src/util.js';
+import { acquireDaemonLock, pidAlive, readDaemonLock, releaseDaemonLock } from '../src/daemon/lock.js';
+import { reconcileOrphans, waitForRun } from '../src/daemon/index.js';
+import { resolvePaths } from '../src/paths.js';
+import { openStore } from '../src/store/index.js';
+import { UsageError } from '../src/util.js';
+import { main } from '../src/cli.js';
+import { gitRepo, tempDir, writeFakeProject } from './helpers.js';
 
-const silent: Logger = { info() {}, warn() {}, error() {}, plain() {}, banner() {} };
-const flags: RunFlags = { retry: false, continueOnFailure: false, dryRun: false, clearHalt: false };
-
-const result = (status: string, summary: string) =>
-  JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 's', result: `SYMPHONY_RESULT\nstatus: ${status}\nsummary: ${summary}\nEND_SYMPHONY_RESULT` });
-
-function gitInit(dir: string): void {
-  execFileSync('git', ['-C', dir, 'init', '-q']);
-  execFileSync('git', ['-C', dir, 'config', 'user.email', 't@t']);
-  execFileSync('git', ['-C', dir, 'config', 'user.name', 't']);
+function deadPid(): number {
+  const r = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+  assert.ok(r.pid);
+  return r.pid!;
 }
 
-test('control channel: a request round-trips through the server and consumes both files', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'symphony-control-'));
+test('atomic single-checkout lock: live PID with stale heartbeat is never auto-reclaimed', () => {
+  const dir = tempDir('symphony-lock-');
   const paths = resolvePaths(dir);
-  const seen: string[] = [];
-  const server = new ControlServer(paths, async (req) => {
-    seen.push(req.action);
-    return { id: req.id, ok: true, message: `did ${req.action}`, at: nowIso() };
+  mkdirSync(join(dir, '.symphony'), { recursive: true });
+  writeFileSync(paths.daemonLock, JSON.stringify({ runId: 'r_live', pid: process.pid, taskSet: 'default', startedAt: '2020-01-01T00:00:00Z' }));
+  assert.throws(
+    () => acquireDaemonLock(paths, { runId: 'r_new', pid: 999999, taskSet: 'other' }, { heartbeatAgeMs: 99_999_999 }),
+    (e: unknown) => e instanceof UsageError && e.exitCode === 4 && /never auto-reclaimed/.test((e as Error).message),
+  );
+  const lock = readDaemonLock(paths);
+  assert.equal(lock?.runId, 'r_live');
+  releaseDaemonLock(paths, 'r_live');
+});
+
+test('confirmed dead PID lock is recovered through the serialized recovery lock and prior run is marked crashed', () => {
+  const dir = tempDir('symphony-lock2-');
+  gitRepo(dir);
+  const paths = resolvePaths(dir);
+  mkdirSync(join(dir, '.symphony'), { recursive: true });
+  const dead = deadPid();
+  writeFileSync(paths.daemonLock, JSON.stringify({ runId: 'r_dead', pid: dead, taskSet: 'default', startedAt: new Date().toISOString() }));
+  const store = openStore(paths);
+  store.createRun({ id: 'r_dead', pid: dead, status: 'running' });
+  store.close();
+  let marked = '';
+  const res = acquireDaemonLock(paths, { runId: 'r_new', pid: process.pid, taskSet: 'default' }, {
+    onDeadOwner: (deadLock) => {
+      marked = deadLock.runId;
+      const s = openStore(paths);
+      s.updateRun(deadLock.runId, { status: 'error', halt_reason: 'daemon crashed', halt_category: 'daemon_crash', ended_at: new Date().toISOString(), exit_code: 1 });
+      s.close();
+    },
   });
-  server.start(20);
+  assert.equal(res.recovered?.runId, 'r_dead');
+  assert.equal(marked, 'r_dead');
+  assert.ok(res.staleLockFile && existsSync(res.staleLockFile));
+  assert.equal(readDaemonLock(paths)?.runId, 'r_new');
+  assert.equal(existsSync(paths.recoveryLock), false);
+  const s = openStore(paths);
+  assert.equal(s.getRun('r_dead')?.halt_reason, 'daemon crashed');
+  s.close();
+  releaseDaemonLock(paths, 'r_new');
+});
+
+test('two concurrent launchers recovering the same dead-PID lock serialize so exactly one owns it', async () => {
+  const dir = tempDir('symphony-lock3-');
+  const paths = resolvePaths(dir);
+  mkdirSync(join(dir, '.symphony'), { recursive: true });
+  const dead = deadPid();
+  writeFileSync(paths.daemonLock, JSON.stringify({ runId: 'r_dead', pid: dead, taskSet: 'default', startedAt: new Date().toISOString() }));
+  const script = join(dir, 'contend.mjs');
+  const lockUrl = new URL('../src/daemon/lock.ts', import.meta.url).href;
+  const pathsUrl = new URL('../src/paths.ts', import.meta.url).href;
+  writeFileSync(script, `
+    import { acquireDaemonLock, releaseDaemonLock } from ${JSON.stringify(lockUrl)};
+    import { resolvePaths } from ${JSON.stringify(pathsUrl)};
+    const id = process.argv[2];
+    try {
+      const res = acquireDaemonLock(resolvePaths(${JSON.stringify(dir)}), { runId: id, pid: process.pid, taskSet: 'default' });
+      console.log('ACQUIRED ' + res.lock.runId);
+      await new Promise(r => setTimeout(r, 1200));
+      releaseDaemonLock(resolvePaths(${JSON.stringify(dir)}), id);
+      process.exit(0);
+    } catch (e) {
+      console.error(e.message);
+      process.exit(e.exitCode ?? 1);
+    }
+  `);
+  const tsxUrl = import.meta.resolve('tsx');
+  const run = (id: string) => new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
+    const child = spawn(process.execPath, ['--import', tsxUrl, script, id], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d) => { out += String(d); });
+    child.stderr.on('data', (d) => { err += String(d); });
+    child.on('exit', (code) => resolve({ code, out, err }));
+  });
+  const [a, b] = await Promise.all([run('r_a'), run('r_b')]);
+  const codes = [a.code, b.code].sort();
+  assert.deepEqual(codes, [0, 4], `outputs: ${JSON.stringify({ a, b })}`);
+  const winner = a.code === 0 ? 'r_a' : 'r_b';
+  assert.match((a.code === 0 ? a.out : b.out), new RegExp(`ACQUIRED ${winner}`));
+});
+
+test('malformed or empty daemon lock fails closed as ambiguous ownership', () => {
+  const dir = tempDir('symphony-lock-malformed-');
+  const paths = resolvePaths(dir);
+  mkdirSync(join(dir, '.symphony'), { recursive: true });
+  writeFileSync(paths.daemonLock, '');
+  assert.throws(
+    () => acquireDaemonLock(paths, { runId: 'r_new', pid: process.pid, taskSet: 'default' }),
+    (e: unknown) => e instanceof UsageError && e.exitCode === 4 && /ambiguous/i.test((e as Error).message),
+  );
+  assert.equal(readDaemonLock(paths), undefined);
+  assert.equal(existsSync(paths.daemonLock), true, 'ambiguous lock is preserved for inspection');
+  writeFileSync(paths.daemonLock, '{"runId": "partial');
+  assert.throws(
+    () => acquireDaemonLock(paths, { runId: 'r_new', pid: process.pid, taskSet: 'default' }),
+    (e: unknown) => e instanceof UsageError && e.exitCode === 4 && /ambiguous/i.test((e as Error).message),
+  );
+});
+
+test('orphan reconciliation ignores sessions owned by a live run (e.g. standalone advise)', async () => {
+  const dir = tempDir('symphony-orphan-live-');
+  gitRepo(dir);
+  const paths = resolvePaths(dir);
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  let store: ReturnType<typeof openStore> | undefined;
   try {
-    const res = await sendControl(paths, 'pause', { note: 'x' }, { timeoutMs: 3000 });
-    assert.equal(res?.ok, true);
-    assert.equal(res?.message, 'did pause');
-    assert.deepEqual(seen, ['pause']);
-    // A second command works too, so the channel is not one-shot.
-    const res2 = await sendControl(paths, 'stop', undefined, { timeoutMs: 3000 });
-    assert.equal(res2?.ok, true);
-    assert.deepEqual(seen, ['pause', 'stop']);
+    assert.ok(child.pid);
+    store = openStore(paths);
+    store.createRun({ id: 'r_live_advise', pid: process.pid, status: 'running' });
+    store.createSession({ id: 's_live', runId: 'r_live_advise', taskId: 'advise', kind: 'advisor_pre', provider: 'fake', childPid: child.pid, status: 'running' });
+    const res = await reconcileOrphans(store, paths, { ...DEFAULTS, git: { ...DEFAULTS.git, checkpointMode: 'commit' } });
+    assert.equal(res.sessionsInterrupted, 0);
+    assert.equal(store.getSession('s_live')?.status, 'running');
+    assert.equal(pidAlive(child.pid!), true, 'live run child must not be terminated');
   } finally {
-    server.stop();
+    store?.close();
+    if (child.pid && pidAlive(child.pid)) { try { child.kill('SIGKILL'); } catch { /* ignore */ } }
   }
 });
 
-test('control channel: an unanswered request times out without hanging', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'symphony-control-timeout-'));
+test('waitForRun detects a crashed daemon that left its lock behind', async () => {
+  const dir = tempDir('symphony-wait-dead-');
   const paths = resolvePaths(dir);
-  const res = await sendControl(paths, 'pause', undefined, { timeoutMs: 300 });
-  assert.equal(res, undefined);
-});
-
-test('runtime descriptor: writes, merges and survives the writer stopping', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'symphony-runtime-'));
-  const paths = resolvePaths(dir);
-  const writer = startRuntimeWriter(paths, { phase: 'starting' }, 40);
-  writer.update({ phase: 'running', currentTask: 'T01' });
-  writer.update({ stream: '.symphony/runs/T01-1.log' });
-  const live = readRuntime(paths);
-  assert.equal(live?.phase, 'running');
-  assert.equal(live?.currentTask, 'T01');
-  assert.equal(live?.stream, '.symphony/runs/T01-1.log');
-  writer.stop();
-  assert.equal(readRuntime(paths)?.phase, 'running');
-});
-
-test('RemoteTuiModel reads plan, state, runtime and tails the live stream; accept works offline', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'symphony-remote-'));
-  const paths = resolvePaths(dir);
-  mkdirSync(paths.tasksDir, { recursive: true });
-  writeFileSync(paths.roadmap, '# R\n\n- [ ] T01 — One → [tasks/01-one.md](tasks/01-one.md)\n');
-  writeFileSync(join(paths.tasksDir, '01-one.md'), '# T01 — One\n\n## Goal\nx\n');
-  writeFileSync(paths.progress, '# Progress\n');
   mkdirSync(paths.symphony, { recursive: true });
-  // State: T01 failed, so it can be accepted.
-  writeFileSync(paths.state, JSON.stringify({ version: 1, tasks: { T01: { title: 'One', status: 'failed', attempts: 1, durationS: 3, logs: [] } } }));
-  const streamFile = join(paths.runs, 'T01-1.log');
-  mkdirSync(paths.runs, { recursive: true });
-  writeFileSync(streamFile, 'line one\n');
-  const writer = startRuntimeWriter(paths, { phase: 'running', currentTask: 'T01' }, 50);
-  writer.update({ stream: '.symphony/runs/T01-1.log', pauseAt: 'T01', watch: { status: 'ready', enabled: true, intervalMin: 5, provider: 'opencode', summary: 'going well', checks: 2 } });
-
-  const model = new RemoteTuiModel({ paths, config: { provider: 'fake', timeZone: 'utc' }, log: silent });
+  const store = openStore(paths);
+  const dead = deadPid();
   try {
-    model.poll();
-    assert.equal(model.tasks.length, 1);
-    assert.equal(model.tasks[0].id, 'T01');
-    assert.equal(model.state.tasks.T01.status, 'failed');
-    assert.equal(model.pauseAt, 'T01');
-    assert.equal(model.watch?.summary, 'going well');
-    assert.equal(model.isLive(), false, 'no lock means the daemon is not live');
-
-    // The tail is incremental: the first drain returns what is already there, the next only the delta.
-    const first = model.takeOutput();
-    assert.match(first, /line one/);
-    writeFileSync(streamFile, 'line one\nline two\n');
-    const delta = model.takeOutput();
-    assert.equal(delta, 'line two\n');
-
-    // No daemon: accept is applied directly and lands in the state file.
-    model.accept('T01');
-    assert.equal(loadState(paths).tasks.T01.status, 'accepted');
+    store.createRun({ id: 'r_crashed', pid: dead, status: 'running' });
+    writeFileSync(paths.daemonLock, JSON.stringify({ runId: 'r_crashed', pid: dead, taskSet: 'default', startedAt: new Date().toISOString() }));
+    const result = await Promise.race([
+      waitForRun(paths, 'r_crashed', { pollMs: 10 }),
+      new Promise<number>((resolve) => setTimeout(() => resolve(99), 3000)),
+    ]);
+    assert.equal(result, 1, 'waitForRun must not hang on a dead daemon lock');
+    assert.equal(store.getRun('r_crashed')?.status, 'error');
+    assert.equal(store.getRun('r_crashed')?.halt_category, 'daemon_crash');
   } finally {
-    writer.stop();
+    store.close();
   }
 });
 
-test('runWithDaemon services a pause request at the task boundary and publishes a runtime heartbeat', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'symphony-daemon-'));
-  gitInit(dir);
+test('orphan reconciliation kills orphan process trees, marks sessions interrupted, and does not burn attempts', async () => {
+  const dir = tempDir('symphony-orphan-');
+  gitRepo(dir);
   const paths = resolvePaths(dir);
-  mkdirSync(paths.tasksDir, { recursive: true });
-  writeFileSync(paths.roadmap, '# R\n\n## Phase 1\n\n- [ ] T01 — One → [tasks/01-one.md](tasks/01-one.md)\n- [ ] T02 — Two → [tasks/02-two.md](tasks/02-two.md)\n');
-  writeFileSync(join(paths.tasksDir, '01-one.md'), '# T01 — One\n\n## Goal\nx\n');
-  writeFileSync(join(paths.tasksDir, '02-two.md'), '# T02 — Two\n\n## Goal\ny\n');
-  writeFileSync(paths.progress, '# Progress\n');
-  const fixtures = join(dir, 'fixtures');
-  mkdirSync(fixtures, { recursive: true });
-  writeFileSync(join(fixtures, 'default.jsonl'), [
-    JSON.stringify({ type: 'system', subtype: 'init', session_id: 's1' }),
-    JSON.stringify({ type: 'fake_sleep', ms: 800 }),
-    result('done', 'finished'),
-  ].join('\n') + '\n');
-  process.env.SYMPHONY_FAKE_FIXTURES = fixtures;
-
-  const log: Logger = { ...silent, info() {}, warn() {} };
-  const loaded = loadProject(paths, silent);
-  const config = { ...DEFAULTS, provider: 'fake' as const, maxContinuations: 3, watch: { ...DEFAULTS.watch, enabled: false } };
-  const ctx: RunContext = { paths, config, cli: {}, flags, log, roadmap: loaded.roadmap, tasks: loaded.tasks, state: loaded.state, interrupted: false, abort: new AbortController() };
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  let store: ReturnType<typeof openStore> | undefined;
   try {
-    const run = runWithDaemon(ctx, () => runCommand(ctx));
-    // Queue a pause as soon as the daemon is up; it lands at the next boundary (before T02).
-    void sendControl(paths, 'pause', undefined, { timeoutMs: 5000 });
-    const code = await run;
-    assert.equal(code, 0);
-    assert.ok(stopPresent(paths), 'the pause sentinel is in place');
-    assert.equal(ctx.state.tasks.T02?.status ?? 'pending', 'pending', 'T02 never ran');
-    const rt = readRuntime(paths);
-    assert.ok(rt, 'a runtime descriptor was written');
-    assert.equal(rt?.pid, process.pid, 'the descriptor names the daemon process');
+    assert.ok(child.pid);
+    store = openStore(paths);
+    store.createRun({ id: 'r_dead', pid: deadPid(), status: 'running' });
+    store.createSession({ id: 's_orphan', runId: 'r_dead', taskId: 'T01', kind: 'execution', provider: 'fake', childPid: child.pid, status: 'running' });
+    store.upsertTask({ id: 'T01', title: 'Task', status: 'running' });
+    store.updateTask('T01', 'default', { attempts: 2 });
+    const res = await reconcileOrphans(store, paths, { ...DEFAULTS, git: { ...DEFAULTS.git, checkpointMode: 'commit' } });
+    assert.equal(res.sessionsInterrupted, 1);
+    assert.equal(res.tasksReset, 1);
+    assert.equal(store.getSession('s_orphan')?.status, 'interrupted');
+    const task = store.getTask('T01');
+    assert.equal(task?.status, 'pending');
+    assert.equal(task?.attempts, 2, 'crash recovery must not burn an attempt');
+    // Wait briefly for the tree termination.
+    const deadline = Date.now() + 3000;
+    while (pidAlive(child.pid!) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(pidAlive(child.pid!), false);
   } finally {
-    delete process.env.SYMPHONY_FAKE_FIXTURES;
+    store?.close();
+    if (child.pid && pidAlive(child.pid)) { try { child.kill('SIGKILL'); } catch { /* ignore */ } }
   }
 });
 
-test('runWithDaemon: a wrap-up request stops the session, closes the task out and pauses', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'symphony-daemon-wrapup-'));
-  gitInit(dir);
-  const paths = resolvePaths(dir);
-  mkdirSync(paths.tasksDir, { recursive: true });
-  writeFileSync(paths.roadmap, '# R\n\n## Phase 1\n\n- [ ] T01 — One → [tasks/01-one.md](tasks/01-one.md)\n- [ ] T02 — Two → [tasks/02-two.md](tasks/02-two.md)\n');
-  writeFileSync(join(paths.tasksDir, '01-one.md'), '# T01 — One\n\n## Goal\nx\n');
-  writeFileSync(join(paths.tasksDir, '02-two.md'), '# T02 — Two\n\n## Goal\ny\n');
-  writeFileSync(paths.progress, '# Progress\n');
-  const fixtures = join(dir, 'fixtures');
-  mkdirSync(fixtures, { recursive: true });
-  writeFileSync(join(fixtures, 'T01.task.jsonl'), [
-    JSON.stringify({ type: 'system', subtype: 'init', session_id: 's1' }),
-    JSON.stringify({ type: 'fake_sleep', ms: 1500 }),
-    result('done', 'should have been interrupted'),
-  ].join('\n') + '\n');
-  writeFileSync(join(fixtures, 'T01.wrapup.jsonl'), [
-    JSON.stringify({ type: 'system', subtype: 'init', session_id: 's1' }),
-    JSON.stringify({ type: 'fake_write', path: 'closed.txt', content: 'closed out' }),
-    result('continue', 'wrapped up for resume'),
-  ].join('\n') + '\n');
-  process.env.SYMPHONY_FAKE_FIXTURES = fixtures;
-
-  const log: Logger = { ...silent, info() {}, warn() {} };
-  const loaded = loadProject(paths, silent);
-  const config = { ...DEFAULTS, provider: 'fake' as const, maxContinuations: 3, watch: { ...DEFAULTS.watch, enabled: false } };
-  const ctx: RunContext = { paths, config, cli: {}, flags, log, roadmap: loaded.roadmap, tasks: loaded.tasks, state: loaded.state, interrupted: false, abort: new AbortController() };
-  try {
-    const run = runWithDaemon(ctx, () => runCommand(ctx));
-    void sendControl(paths, 'wrap-up', undefined, { timeoutMs: 5000 });
-    const code = await run;
-    assert.equal(code, 0, 'the run pauses cleanly');
-    assert.ok(stopPresent(paths), 'the pause sentinel is in place');
-    assert.ok(readFileSync(join(dir, 'closed.txt'), 'utf8').includes('closed out'), 'the close-out session ran');
-    assert.equal(ctx.state.tasks.T01.status, 'running');
-    assert.equal(ctx.state.tasks.T01.continuation, 1, 'the task resumes at its next slice');
-    assert.equal(ctx.state.tasks.T02?.status ?? 'pending', 'pending', 'T02 never ran');
-  } finally {
-    delete process.env.SYMPHONY_FAKE_FIXTURES;
+test('invalid PID and partial recovery locks preserve ambiguous ownership', () => {
+  const paths = resolvePaths(tempDir('symphony-lock-invalid-'));
+  mkdirSync(paths.symphony, { recursive: true });
+  const next = { runId: 'next', pid: process.pid, taskSet: 'default' };
+  const stale = JSON.stringify({ ...next, runId: 'old', pid: deadPid() });
+  for (const pid of [0, -1, 1.25, 2147483648]) {
+    const invalid = JSON.stringify({ ...next, pid });
+    writeFileSync(paths.daemonLock, invalid);
+    assert.throws(() => acquireDaemonLock(paths, next), { exitCode: 4 });
+    assert.equal(readFileSync(paths.daemonLock, 'utf8'), invalid);
+  }
+  writeFileSync(paths.daemonLock, stale);
+  for (const text of ['', '{"pid":', '{"pid":0}']) {
+    writeFileSync(paths.recoveryLock, text);
+    assert.throws(() => acquireDaemonLock(paths, next), { exitCode: 4 });
+    assert.equal(readFileSync(paths.recoveryLock, 'utf8'), text);
+    assert.equal(readFileSync(paths.daemonLock, 'utf8'), stale);
   }
 });
 
-test('an attach client can stop the harness through the control channel', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'symphony-daemon-attach-stop-'));
-  gitInit(dir);
+test('daemon startup reaps the previous worker even after --wait records a crash', async () => {
+  const dir = tempDir('symphony-recover-startup-');
+  writeFakeProject(dir);
   const paths = resolvePaths(dir);
-  mkdirSync(paths.tasksDir, { recursive: true });
-  writeFileSync(paths.roadmap, '# R\n\n## Phase 1\n\n- [ ] T01 — One → [tasks/01-one.md](tasks/01-one.md)\n- [ ] T02 — Two → [tasks/02-two.md](tasks/02-two.md)\n');
-  writeFileSync(join(paths.tasksDir, '01-one.md'), '# T01 — One\n\n## Goal\nx\n');
-  writeFileSync(join(paths.tasksDir, '02-two.md'), '# T02 — Two\n\n## Goal\ny\n');
-  writeFileSync(paths.progress, '# Progress\n');
-  const fixtures = join(dir, 'fixtures');
-  mkdirSync(fixtures, { recursive: true });
-  writeFileSync(join(fixtures, 'T01.task.jsonl'), [
-    JSON.stringify({ type: 'system', subtype: 'init', session_id: 's1' }),
-    JSON.stringify({ type: 'fake_sleep', ms: 2000 }),
-    result('done', 'should have been stopped'),
-  ].join('\n') + '\n');
-  process.env.SYMPHONY_FAKE_FIXTURES = fixtures;
-
-  const log: Logger = { ...silent, info() {}, warn() {} };
-  const loaded = loadProject(paths, silent);
-  const config = { ...DEFAULTS, provider: 'fake' as const, maxContinuations: 3, watch: { ...DEFAULTS.watch, enabled: false } };
-  const ctx: RunContext = { paths, config, cli: {}, flags, log, roadmap: loaded.roadmap, tasks: loaded.tasks, state: loaded.state, interrupted: false, abort: new AbortController() };
-  const model = new RemoteTuiModel({ paths, config: { provider: 'fake' }, log: silent });
+  const store = openStore(paths);
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore', windowsHide: true });
   try {
-    const run = runWithDaemon(ctx, () => runCommand(ctx));
-    // Wait until the daemon owns the lock and the view sees it as live.
-    for (let i = 0; i < 60 && !model.isLive(); i += 1) await new Promise((r) => setTimeout(r, 50));
-    assert.ok(model.isLive(), 'the daemon is live before we ask it to stop');
-    model.stopHarness();
-    const code = await run;
-    assert.equal(code, 143, 'the harness stops the run instead of finishing it');
-    assert.equal(ctx.state.tasks.T01.status, 'failed', 'the stopped task is recorded unfinished');
-    assert.equal(ctx.state.tasks.T01.lastError?.category, 'interrupted', 'the stop is recorded as an interruption');
-    assert.equal(ctx.state.tasks.T01.attempts, 0, 'the interrupted session does not count as an attempt');
-    assert.equal(ctx.state.tasks.T02?.status ?? 'pending', 'pending', 'T02 never ran');
+    assert.ok(child.pid);
+    const pid = deadPid();
+    store.createRun({ id: 'old', pid, status: 'running' });
+    store.upsertTask({ id: 'T01', status: 'running', title: 'Interrupted' });
+    store.createSession({ id: 'worker', runId: 'old', taskId: 'T01', kind: 'execution', provider: 'fake', childPid: child.pid, status: 'running' });
+    writeFileSync(paths.daemonLock, JSON.stringify({ runId: 'old', pid, taskSet: 'default', startedAt: new Date().toISOString() }));
+    assert.equal(await waitForRun(paths, 'old'), 1);
+    assert.equal(await main(['run', '--foreground', '--dry-run', '--root', dir]), 0);
+    assert.equal(pidAlive(child.pid), false);
+    assert.equal(store.getSession('worker')?.status, 'interrupted');
+    assert.equal(store.getTask('T01')?.status, 'pending');
+    assert.equal(store.getRun('old')?.status, 'error');
   } finally {
-    delete process.env.SYMPHONY_FAKE_FIXTURES;
+    store.close();
+    if (child.pid && pidAlive(child.pid)) child.kill('SIGKILL');
   }
 });

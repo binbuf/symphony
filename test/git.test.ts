@@ -8,7 +8,6 @@ import { resetCommand } from '../src/commands.js';
 import { commitAll, commitPrefix, commitsForTask, createCheckpoint, currentBranch, dirtyFiles, guardGitignore, headSha, restoreCheckpoint, restoreWorktree, snapshotWorktree, untrackedFiles } from '../src/git.js';
 import type { Logger } from '../src/logger.js';
 import { resolvePaths } from '../src/paths.js';
-import { loadState, newTaskState } from '../src/state.js';
 import type { Task } from '../src/tasks.js';
 
 const silent: Logger = { info() {}, warn() {}, error() {}, plain() {}, banner() {} };
@@ -63,13 +62,8 @@ test('reset clears task state and, with --revert, undoes the task commits', () =
   execFileSync('git', ['-C', dir, 'add', '-A']);
   execFileSync('git', ['-C', dir, 'commit', '-q', '-m', 'T01: Do the thing [done]']);
 
-  const state = loadState(paths);
-  state.tasks.T01 = { ...newTaskState('Do the thing'), status: 'done', attempts: 1 };
-  const task: Task = { id: 'T01', num: 1, title: 'Do the thing', phase: 'Phase 1', order: 0, meta: {} };
-
-  const code = resetCommand(paths, state, [task], 'T01', { revert: true, log: silent });
+  const code = resetCommand(paths, 'T01', { revert: true, log: silent });
   assert.equal(code, 0);
-  assert.equal(state.tasks.T01, undefined);
   assert.match(readFileSync(paths.roadmap, 'utf8'), /\[ \] T01/);
   const log = execFileSync('git', ['-C', dir, 'log', '--oneline'], { encoding: 'utf8' });
   assert.match(log, /Revert "T01: Do the thing \[done\]"/);
@@ -89,12 +83,7 @@ test('reset without --revert only clears state', () => {
   execFileSync('git', ['-C', dir, 'add', '-A']);
   execFileSync('git', ['-C', dir, 'commit', '-q', '-m', 'T01: Do the thing [failed]']);
 
-  const state = loadState(paths);
-  state.tasks.T01 = { ...newTaskState('Do the thing'), status: 'failed', attempts: 1 };
-  const task: Task = { id: 'T01', num: 1, title: 'Do the thing', phase: 'Phase 1', order: 0, meta: {} };
-
-  assert.equal(resetCommand(paths, state, [task], 'T01', { revert: false, log: silent }), 0);
-  assert.equal(state.tasks.T01, undefined);
+  assert.equal(resetCommand(paths, 'T01', { revert: false, log: silent }), 0);
   const log = execFileSync('git', ['-C', dir, 'log', '--oneline'], { encoding: 'utf8' });
   assert.ok(!/Revert/.test(log));
   assert.ok(readFileSync(join(dir, 'thing.txt'), 'utf8').includes('done'));
@@ -133,12 +122,9 @@ test('reset --revert finds commits under a custom commit message template', () =
   execFileSync('git', ['-C', dir, 'add', '-A']);
   execFileSync('git', ['-C', dir, 'commit', '-q', '-m', 'T01 — Do the thing [done]']);
 
-  const state = loadState(paths);
-  state.tasks.T01 = { ...newTaskState('Do the thing'), status: 'done', attempts: 1 };
-  const task: Task = { id: 'T01', num: 1, title: 'Do the thing', phase: 'Phase 1', order: 0, meta: {} };
   assert.deepEqual(commitsForTask(dir, 'T01', commitPrefix('{id} — {title} [{status}]', 'T01')!), execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim().split('\n'));
 
-  const code = resetCommand(paths, state, [task], 'T01', { revert: true, log: silent, commitTemplate: '{id} — {title} [{status}]' });
+  const code = resetCommand(paths, 'T01', { revert: true, log: silent, commitTemplate: '{id} — {title} [{status}]' });
   assert.equal(code, 0);
   const log = execFileSync('git', ['-C', dir, 'log', '--oneline'], { encoding: 'utf8' });
   assert.match(log, /Revert "T01 — Do the thing \[done\]"/);
@@ -217,8 +203,18 @@ test('reset --revert refuses a template that cannot identify the task commits', 
   mkdirSync(paths.tasksDir, { recursive: true });
   writeFileSync(paths.roadmap, '# R\n\n## Phase 1\n\n- [x] T01 — Do the thing\n');
   writeFileSync(paths.progress, '# Progress notes\n');
-  const state = loadState(paths);
-  state.tasks.T01 = { ...newTaskState('Do the thing'), status: 'done', attempts: 1 };
-  const task: Task = { id: 'T01', num: 1, title: 'Do the thing', phase: 'Phase 1', order: 0, meta: {} };
-  assert.throws(() => resetCommand(paths, state, [task], 'T01', { revert: true, log: silent, commitTemplate: 'docs: {title}' }), /does not contain \{id\}/);
+  assert.throws(() => resetCommand(paths, 'T01', { revert: true, log: silent, commitTemplate: 'docs: {title}' }), /does not contain \{id\}/);
+});
+
+test('checkpoints on an unborn branch preserve the initial worktree without moving HEAD', () => {
+  const dir = repo();
+  writeFileSync(join(dir, 'draft.txt'), 'before');
+  const pre = createCheckpoint(dir, 'T01', 'pre', { captureIndex: true });
+  assert.ok(pre);
+  writeFileSync(join(dir, 'draft.txt'), 'after');
+  const saved = createCheckpoint(dir, 'T01', 'failed');
+  assert.ok(saved);
+  assert.equal(restoreCheckpoint(dir, pre.ref, saved, currentBranch(dir)), true);
+  assert.equal(readFileSync(join(dir, 'draft.txt'), 'utf8'), 'before');
+  assert.equal(headSha(dir), undefined);
 });

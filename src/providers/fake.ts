@@ -29,9 +29,15 @@ export const fakeProvider: Provider = {
   supportsResume: true,
   supportsVariant: true,
   supportsMcp: false,
+  readOnlyEnforcement: 'evidence',
+  readOnlyNote: 'test double receives evidence-only prompts and performs no repository tools unless its fixture asks',
   buildCommand(o) {
     const dir = process.env.SYMPHONY_FAKE_FIXTURES ?? join(o.cwd, '.symphony', 'fixtures');
-    const candidates = [`${o.taskId}.${o.kind}.jsonl`, `${o.taskId}.jsonl`, `default.${o.kind}.jsonl`, 'default.jsonl'];
+    const role = o.role ?? '';
+    const candidates = [
+      ...(role ? [`${o.taskId}.${o.kind}.${role}.jsonl`, `${o.taskId}.${role}.jsonl`, `default.${o.kind}.${role}.jsonl`] : []),
+      `${o.taskId}.${o.kind}.jsonl`, `${o.taskId}.jsonl`, `default.${o.kind}.jsonl`, 'default.jsonl',
+    ];
     const fixture = candidates.map((c) => join(dir, c)).find((p) => existsSync(p)) ?? join(dir, candidates[0]);
     // Prefer the compiled script; fall back to the TypeScript source (via tsx) when running from src.
     let script = join(import.meta.dirname, 'fake-agent.js');
@@ -47,7 +53,7 @@ export const fakeProvider: Provider = {
       bin: process.execPath,
       args: [...loader, script, fixture],
       stdinPayload: o.prompt,
-      env: { SYMPHONY_FAKE_TASK: o.taskId, SYMPHONY_FAKE_KIND: o.kind, SYMPHONY_FAKE_RESUME: o.resumeId ?? '' },
+      env: { SYMPHONY_FAKE_TASK: o.taskId, SYMPHONY_FAKE_KIND: o.kind, SYMPHONY_FAKE_ROLE: o.role ?? '', SYMPHONY_FAKE_RESUME: o.resumeId ?? '' },
     };
   },
   createParser: () => new ClaudeParser(),

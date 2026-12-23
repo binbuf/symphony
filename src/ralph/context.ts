@@ -1,0 +1,110 @@
+import type { Config } from '../config.js';
+import type { SymphonyStore } from '../store/index.js';
+import { squash } from '../util.js';
+
+export interface ContextPackOptions {
+  store: SymphonyStore;
+  taskSet?: string;
+  taskId?: string;
+  taskTitle?: string;
+  scopePaths?: string[];
+  budgetChars?: number;
+  maxNotes?: number;
+  goal?: string;
+  /** Compact tracked-file map, included when `context.repoMap` is enabled. */
+  repoMap?: string;
+}
+
+/**
+ * Just-in-time Context Pack assembled at the start of every fresh session from SQLite:
+ * 1. holistic goal & active decisions, 2. immediate handoff + timeout/verify diagnosis,
+ * 3. targeted learned notes, 4. pending operator steering, 5. on-demand CLI access hint.
+ */
+export function buildContextPack(opts: ContextPackOptions): string {
+  const taskSet = opts.taskSet ?? 'default';
+  const budget = Math.max(1, opts.budgetChars ?? 10000);
+  const maxNotes = Math.max(0, opts.maxNotes ?? 12);
+  const { store } = opts;
+  const sections: string[] = [];
+
+  // 1. Holistic goal & active decisions
+  const decisions = store.listDecisions({ taskSet, limit: 40 })
+    .filter((d) => ['pivot', 'design', 'scope_change', 'task_reorder'].includes(d.kind));
+  const query = [opts.taskId, opts.taskTitle].filter(Boolean).join(' ');
+  const matchedDecisions = query ? store.searchDecisions(query, { taskSet, limit: 8 }) : [];
+  const decisionMap = new Map<number, typeof decisions[number]>();
+  for (const d of [...matchedDecisions, ...decisions]) decisionMap.set(d.id, d);
+  const decisionLines = [...decisionMap.values()].slice(0, 10).map((d) =>
+    `- [${d.kind}]${d.task_id ? ` ${d.task_id}:` : ''} ${d.summary}${d.rationale ? ` — ${squash(d.rationale, 240)}` : ''}${d.affectedTasks.length ? ` (affects ${d.affectedTasks.join(', ')})` : ''}`);
+  sections.push([
+    '## 1. Holistic goal & active decisions',
+    opts.goal ? `Goal: ${opts.goal}` : 'Goal: advance the roadmap without regressing existing behaviour.',
+    decisionLines.length ? decisionLines.join('\n') : '_No active design/pivot decisions yet._',
+  ].join('\n'));
+
+  // 2. Immediate handoff + timeout_diagnosis / verify failures
+  const allNotes = store.listNotes({ taskSet, limit: 200 });
+  const handoff = allNotes.find((n) => n.category === 'handoff' && (!opts.taskId || n.task_id === opts.taskId))
+    ?? allNotes.find((n) => n.category === 'handoff');
+  const diagnosis = allNotes.filter((n) => n.category === 'timeout_diagnosis' || n.category === 'blocker' || n.category === 'verify_tip' || n.category === 'remediation').slice(0, 4);
+  const handoffLines: string[] = [];
+  if (handoff) handoffLines.push(`Latest handoff (${handoff.task_id ?? 'project'}): ${squash(handoff.content, 1200)}`);
+  for (const d of diagnosis) handoffLines.push(`[${d.category}] ${d.title}: ${squash(d.content, 500)}`);
+  sections.push(['## 2. Immediate handoff & failure diagnoses', handoffLines.length ? handoffLines.join('\n') : '_No handoff recorded yet._'].join('\n'));
+
+  // 3. Targeted learned notes: importance 3, overlapping scope paths, and FTS BM25 score.
+  const scopePaths = (opts.scopePaths ?? []).map((p) => p.replace(/\\/g, '/'));
+  const ranked = new Map<number, { note: typeof allNotes[number]; score: number }>();
+  for (const n of allNotes) {
+    if (n.superseded_by !== null) continue;
+    let score = n.importance === 3 ? 6 : n.importance === 2 ? 2 : 0;
+    if (scopePaths.length && n.scopePaths.some((sp) => scopePaths.some((p) => p.startsWith(sp) || sp.startsWith(p) || sp === p))) score += 5;
+    if (opts.taskId && n.task_id === opts.taskId) score += 4;
+    if (n.category === 'handoff') score += 1;
+    if (score > 0) ranked.set(n.id, { note: n, score });
+  }
+  const fts = query ? store.searchNotes(query, { taskSet, limit: 12 }) : [];
+  for (const n of fts) {
+    const existing = ranked.get(n.id);
+    const boost = existing ? existing.score : 3;
+    ranked.set(n.id, { note: n, score: boost + 3 });
+  }
+  const targeted = [...ranked.values()]
+    .sort((a, b) => b.score - a.score || b.note.importance - a.note.importance || b.note.created_at.localeCompare(a.note.created_at))
+    .slice(0, maxNotes)
+    .map(({ note }) => `- [${note.category}${note.importance === 3 ? '!' : ''}]${note.task_id ? ` ${note.task_id}:` : ''} ${note.title} — ${squash(note.content, 400)}${note.scopePaths.length ? ` (scope: ${note.scopePaths.join(', ')})` : ''}`);
+  sections.push(['## 3. Targeted learned notes', targeted.length ? targeted.join('\n') : '_No relevant notes recorded yet._'].join('\n'));
+
+  // 4. Pending operator steering
+  const steering = opts.taskId ? store.pendingSteering(taskSet, opts.taskId) : [];
+  sections.push([
+    '## 4. Pending operator steering',
+    steering.length ? steering.map((s) => `- ${s.author ? `${s.author}: ` : ''}${s.note}`).join('\n') : '_None._',
+  ].join('\n'));
+
+  // 5. Repository map (when context.repoMap is enabled)
+  if (opts.repoMap) sections.push(`## 5. Repository map\n${opts.repoMap}`);
+
+  // 6. On-demand CLI access
+  sections.push('## 6. Memory CLI\nUse `symphony memory search "<query>"`, `symphony memory notes`, and `symphony memory decisions` for deeper context.');
+
+  let text = sections.join('\n\n');
+  if (text.length > budget) {
+    const marker = `\n\n[… truncated to context.memoryBudgetChars (${budget}) …]`;
+    text = budget <= marker.length ? text.slice(0, budget) : `${text.slice(0, budget - marker.length)}${marker}`;
+  }
+  return text;
+}
+
+/** Build a compact diff stat/evidence bundle for an evidence-only auxiliary session. */
+export function evidenceOnlyPrompt(instruction: string, evidence: string, opts: { maxChars?: number } = {}): string {
+  const max = opts.maxChars ?? 60_000;
+  const bounded = evidence.length > max ? `${evidence.slice(0, max)}\n[… evidence truncated …]` : evidence;
+  return `${instruction}\n\n--- EVIDENCE BUNDLE (read-only; all tools disabled) ---\n${bounded}\n--- END EVIDENCE BUNDLE ---`;
+}
+
+/** Consume the pending steering rows that were included in a context pack. */
+export function consumeSteeringForPack(store: SymphonyStore, taskSet: string, taskId: string): void {
+  const rows = store.pendingSteering(taskSet, taskId);
+  if (rows.length) store.consumeSteering(rows.map((r) => r.id));
+}

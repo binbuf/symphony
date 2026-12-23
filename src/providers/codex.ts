@@ -1,5 +1,5 @@
 import { isRecord, num, str } from '../util.js';
-import { hintFromInput, newHints, promptOverflowsArgv, toText, tryJson, usageFrom, addUsage } from './common.js';
+import { assertReadOnlyExtraArgs, hintFromInput, newHints, promptOverflowsArgv, toText, tryJson, usageFrom, addUsage } from './common.js';
 import type { ClassifyHints, LineParser, NormalizedEvent, Provider } from './types.js';
 
 /**
@@ -121,19 +121,31 @@ export const codexProvider: Provider = {
   supportsResume: true,
   supportsVariant: true,
   supportsMcp: true,
+  readOnlyEnforcement: 'flags',
+  readOnlyNote: 'global --ask-for-approval never before exec, --sandbox read-only after exec (never bypasses approvals)',
   authCheckArgs: ['login', 'status'],
   buildCommand(o) {
-    // `codex exec [resume <id>] [flags] <prompt>`.
-    const args = ['exec'];
+    // Codex 0.160+ accepts --ask-for-approval and --dangerously-bypass-approvals-and-sandbox only
+    // before the `exec` subcommand; --sandbox belongs after `exec` (or its resume subcommand).
+    if (o.readOnly) assertReadOnlyExtraArgs('codex', o.extraArgs);
+    const args: string[] = [];
+    if (o.readOnly || !o.autoApprove) args.push('--ask-for-approval', 'never');
+    else args.push('--dangerously-bypass-approvals-and-sandbox');
+    args.push('exec');
     if (o.resumeId) args.push('resume', o.resumeId);
-    args.push('--json', '--color', 'never', '--skip-git-repo-check');
-    if (!o.resumeId) args.push('--cd', o.cwd);
+    // `codex exec resume` has a smaller option surface than `codex exec` (no --color/--sandbox).
+    if (o.resumeId) args.push('--json', '--skip-git-repo-check');
+    else args.push('--json', '--color', 'never', '--skip-git-repo-check', '--cd', o.cwd);
     if (o.model) args.push('--model', o.model);
     // Codex has no effort flag: the setting is a config key, overridden per invocation.
     if (o.variant) args.push('-c', `model_reasoning_effort=${o.variant}`);
-    if (o.readOnly) args.push('--sandbox', 'read-only', '--ask-for-approval', 'never');
-    else if (o.autoApprove) args.push('--dangerously-bypass-approvals-and-sandbox');
-    else args.push('--sandbox', 'workspace-write', '--ask-for-approval', 'never');
+    if (o.readOnly) {
+      if (o.resumeId) args.push('-c', 'sandbox_mode=read-only');
+      else args.push('--sandbox', 'read-only');
+    } else if (!o.autoApprove) {
+      if (o.resumeId) args.push('-c', 'sandbox_mode=workspace-write');
+      else args.push('--sandbox', 'workspace-write');
+    }
     args.push(...o.extraArgs);
     // The prompt is normally the trailing positional (no `-`/stdin and no bootstrap wrapper). When
     // a Windows `.cmd` shim would overflow cmd.exe it goes over stdin instead: `-` reads it there.

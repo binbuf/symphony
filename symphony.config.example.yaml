@@ -1,0 +1,170 @@
+# Symphony v2 Complete Configuration Reference
+# Installed target repo: .symphony/symphony.config.yaml
+# Main symphony repo:    ./symphony.config.yaml (gitignored)
+
+models:
+  workhorse:
+    provider: opencode
+    modelProvider: deepinfra
+    model: deepseek-ai/DeepSeek-V4.1-Flash-1214   # Confirmed in OpenCode DeepInfra catalog
+    variant: high
+  art:
+    provider: codex
+    model: gpt-6.3-astra                         # Unconfirmed in current local Codex catalog (`gpt-6-astra` present); doctor validates, never silently substitutes
+    variant: high
+  escalation:
+    provider: codex
+    model: gpt-6.3-astra                         # Unconfirmed; validate via `symphony doctor`
+    variant: high
+  author:
+    provider: codex
+    model: gpt-6.3-astra                         # Unconfirmed; validate via `symphony doctor`
+    variant: high
+  advisor:
+    provider: antigravity
+    model: gemini-4-neon-high                    # Confirmed via `agy models`
+    variant: high
+  utility:
+    role: workhorse                              # Used by watch & timeoutCheck unless overridden
+
+providers:
+  opencode:    { bin: opencode, extraArgs: [] }
+  codex:       { bin: codex,    extraArgs: [] }
+  antigravity: { bin: agy,      extraArgs: [] }
+  claude:      { bin: claude,   extraArgs: [] }
+  cursor:      { bin: agent,    extraArgs: [] }
+  gemini:      { bin: gemini,   extraArgs: [] }
+
+ralph:
+  enabled: true
+  managerRole: author            # Read-only boundary manager role
+  maxSessionsPerTask: 8          # Hard cap on fresh execution slices per top-level task
+  maxSubtasksPerTask: 10         # Hard cap on created subtasks (including remediations)
+  allowSubtasks: true
+  allowPivot: true               # Pending tasks only; validated acyclic DAG before commit
+  consultAdvisorOnPivot: true
+  stallDetection:
+    enabled: true
+    maxRepeats: 2
+
+advisor:
+  enabled: true
+  authorRole: author
+  advisorRole: advisor
+  preReview: true                # Author -> Advisor before execution (strictly read-only)
+  postReview: true               # Advisor after verify passes (strictly read-only)
+  granularity: task              # task | subtask
+  maxPreRounds: 3
+  onPreExhausted: block          # block (safe default) | proceed_with_advisor_notes
+  maxPostRejections: 2
+  timeoutMin: 15
+
+timeoutCheck:
+  enabled: true
+  role: utility                  # Read-only health check LLM
+  initialDelayMin: 25
+  intervalMin: 15
+  hardTimeoutMin: 240            # Absolute kill ceiling regardless of check verdicts
+  idleFallbackMin: 20            # Used only when timeoutCheck.enabled is false
+  maxRerunsOnKill: 2
+  timeoutMin: 5                  # Cap for the health-check LLM session itself
+
+watch:
+  enabled: true
+  role: utility                  # Read-only holistic digest LLM
+  intervalMin: 60                # Hourly periodic update
+  onCriticalEvents: true         # Immediate trigger on errors, halts, blocks, kills, pivots
+  eventCooldownMin: 5
+  timeoutMin: 5
+
+flex:
+  variantPrefix: "flex-"
+  variants: []
+  onUnavailable: wait            # wait (default) | block | standard (explicit spend opt-in)
+  pollIntervalSec: 60
+  maxWaitMin: 0                  # 0 = wait indefinitely on flex
+  onMaxWaitExceeded: block       # block (safe default) | fail | standard (explicit opt-in)
+  # standardVariant: high
+
+execution:
+  autoApprove: true              # Applies ONLY to execution sessions; auxiliary sessions are always read-only
+  onBlocked: stop                # stop | continue
+  nudgeOnMissingResult: true
+
+context:
+  memoryBudgetChars: 10000
+  maxNotesPerSession: 12
+  repoMap: true
+  designDocs: true
+  maxTaskBytes: 32768
+
+verify:
+  command: ""
+  infer: true
+  timeoutMin: 30
+  retries: 1
+  repair: false
+  repairAttempts: 1
+  repairTimeoutMin: 45
+
+git:
+  commitPerSession: true
+  checkpointMode: commit         # commit | ref
+  autoIgnoreUntracked: true
+  extraIgnore: []
+  commitMessageTemplate: "{id}: {title} [{status}]"
+
+limits:
+  maxTasksPerRun: 0
+  maxCostUsdPerRun: 0
+  maxCostUsdPerTask: 0
+  maxMinutesPerTask: 0           # Excludes flex wait time
+  maxSubtaskDepth: 2
+  nudgeTimeoutMin: 45
+  prepareTimeoutMin: 60
+  streamRetentionDays: 7
+  maxStreamRows: 100000
+
+retry:
+  maxAttempts: 8
+  baseSec: 30
+  factor: 2
+  maxSec: 900
+  jitter: 0.2
+  honorRetryAfter: true
+
+halt:
+  maxConsecutiveFailures: 2
+  maxAttemptsPerTask: 3
+  onCategories: [auth, billing, usage_limit, model, config]
+
+ui:
+  tui: true
+  timeZone: local
+
+slack:
+  enabled: false
+  apiKeyEnv: SLACK_BOT_TOKEN
+  project: ""
+  channel: ""
+  user: ""
+  mention: true
+  timeoutMs: 10000
+  events:
+    runStart: true
+    taskStart: false
+    taskDone: true
+    taskFailed: true
+    taskBlocked: true
+    advisorReview: true
+    ralphPivot: true
+    timeoutCheck: true
+    watch: true
+    budgetClose: true
+    budgetExceeded: true
+    halt: true
+    runEnd: true
+
+hooks: {}
+paths: {}
+taskSets: []

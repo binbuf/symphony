@@ -1,0 +1,659 @@
+import { closeSync, existsSync, openSync, readFileSync, unlinkSync } from 'node:fs';
+import { confirmTreeExit, terminateWindowsTree } from '../process-tree.js';
+import { spawn, spawnSync } from 'node:child_process';
+import { basename, join } from 'node:path';
+import { assertAuxiliaryReadOnly } from '../advisor/index.js';
+import { runAgentSession } from '../agent-session.js';
+import { assertValidModelCatalog } from '../catalog.js';
+import type { CliOverrides, Config } from '../config.js';
+import { loadConfig } from '../config.js';
+import { createCheckpoint, currentBranch, dirtyFiles, gitAvailable, gitToplevel, headSha, restoreCheckpoint } from '../git.js';
+import { fireHook } from '../hooks.js';
+import type { Logger } from '../logger.js';
+import { notifySlack, slackProject } from '../slack.js';
+import { WatchMonitor, runWatchDigest } from '../monitors/watch.js';
+import type { Paths } from '../paths.js';
+import { runRalphLoop, newRunControl, type RalphFlags, type RunControl } from '../ralph/index.js';
+import { openStore, type SymphonyStore } from '../store/index.js';
+import { UsageError, ensureDir, nowIso, sleep, squash, stamp } from '../util.js';
+import { acquireDaemonLock, pidAlive, readDaemonLock, releaseDaemonLock } from './lock.js';
+
+export * from './lock.js';
+
+function killProcessTree(pid: number): void {
+  if (!pidAlive(pid)) return;
+  if (process.platform === 'win32') {
+    try { spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch { /* ignore */ }
+    return;
+  }
+  try { process.kill(-pid, 'SIGTERM'); } catch { try { process.kill(pid, 'SIGTERM'); } catch { /* ignore */ } }
+  setTimeout(() => {
+    if (!pidAlive(pid)) return;
+    try { process.kill(-pid, 'SIGKILL'); } catch { try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ } }
+  }, 2000).unref?.();
+}
+
+export interface ReconcileResult {
+  sessionsInterrupted: number;
+  tasksReset: number;
+  worktreesRecovered: number;
+}
+
+/**
+ * Crash recovery: kill orphaned child process trees, mark running sessions `interrupted`, reset
+ * tasks stuck in running/advising/verifying to pending WITHOUT burning an attempt, and preserve /
+ * restore dirty worktrees according to `git.checkpointMode`.
+ */
+export async function reconcileOrphans(
+  store: SymphonyStore, paths: Paths, config: Config, log?: Logger, recoveredRunId?: string,
+): Promise<ReconcileResult> {
+  const out: ReconcileResult = { sessionsInterrupted: 0, tasksReset: 0, worktreesRecovered: 0 };
+  // Both --wait and lock recovery may already have marked the run as crashed.
+  // Keep unfinished recovery discoverable if this launcher is itself interrupted.
+  const runs = new Map(store.listActiveRuns().map(r => [r.id, r]));
+  const ids = new Set(store.orphanSessions().map(s => s.run_id));
+  if (recoveredRunId) ids.add(recoveredRunId);
+  for (const id of ids) {
+    const run = store.getRun(id);
+    if (run && (run.halt_category === 'daemon_crash' || id === recoveredRunId)) runs.set(id, run);
+  }
+  for (const run of runs.values()) {
+    if (pidAlive(run.pid)) continue;
+    const tasks = new Set<string>();
+    if (run.current_task_id) tasks.add(run.current_task_id);
+    const sessions = store.orphanSessions(run.id);
+    for (const s of sessions) {
+      if (s.child_pid && pidAlive(s.child_pid)) {
+        const pid = s.child_pid;
+        if (pid === process.pid) throw new UsageError('Refusing to terminate the current daemon as an orphan', 4);
+        log?.warn(`orphan recovery: terminating process tree ${pid} for session ${s.id}`);
+        try {
+          if (process.platform === 'win32') {
+            await confirmTreeExit(pid, terminateWindowsTree(pid));
+          } else {
+            try { process.kill(-pid, 'SIGKILL'); }
+            catch (e) {
+              if ((e as NodeJS.ErrnoException).code !== 'ESRCH') throw e;
+              if (pidAlive(pid)) process.kill(pid, 'SIGKILL');
+            }
+            await confirmTreeExit(pid);
+          }
+        } catch (e) {
+          throw new UsageError(`Cannot confirm termination of orphan ${s.id}: ${(e as Error).message}`, 4);
+        }
+      }
+      if (s.task_id && s.kind !== 'advise_cli' && s.kind !== 'watch') {
+        tasks.add(s.task_id);
+        const parent = store.getTask(s.task_id, run.task_set)?.parent_id;
+        if (parent) tasks.add(parent);
+      }
+    }
+
+    for (const id of tasks) {
+      const t = store.getTask(id, run.task_set);
+      if (!t || !['running', 'advising', 'verifying'].includes(t.status)) continue;
+      if (config.git.checkpointMode === 'ref' && !t.parent_id && t.pre_task_ref && dirtyFiles(paths.root).length) {
+        if (!t.branch || currentBranch(paths.root) !== t.branch) {
+          throw new UsageError(`Cannot restore ${id}: checkout branch ownership changed`, 4);
+        }
+        const saved = createCheckpoint(paths.root, id, `crash-${run.id}`);
+        if (!saved) throw new UsageError(`Cannot checkpoint interrupted work for ${id}; refusing restoration`, 4);
+        if (!restoreCheckpoint(paths.root, t.pre_task_ref, saved, t.branch)) {
+          throw new UsageError(`Cannot safely restore ${t.pre_task_ref}; interrupted work saved to ${saved.ref}`, 4);
+        }
+        store.addNote({
+          taskSet: run.task_set, taskId: id, category: 'handoff', importance: 3,
+          title: `Crash recovery checkpoint for ${id}`, tags: ['crash-recovery'],
+          content: `Uncommitted work saved to ${saved.ref}; restored ${t.pre_task_ref}.`,
+        });
+        out.worktreesRecovered++;
+      } else {
+        store.addNote({
+          taskSet: run.task_set, taskId: id, category: 'handoff', importance: 3,
+          title: `Crash recovery note for ${id}`, tags: ['crash-recovery'],
+          content: 'The daemon crashed. Inspect any partial work before continuing.',
+        });
+      }
+      store.updateTask(id, run.task_set, { status: 'pending', summary: 'recovered from daemon crash (attempt not counted)' });
+      store.addEvent({ runId: run.id, taskSet: run.task_set, taskId: id, type: 'status', level: 'warning',
+        message: `task ${id} reset to pending after daemon crash (attempt not counted)` });
+      out.tasksReset++;
+    }
+    store.transaction(() => {
+      for (const s of sessions) {
+        store.updateSession(s.id, { status: 'interrupted', summary: s.summary ?? 'interrupted by daemon crash recovery', ended_at: nowIso() });
+        store.addEvent({ runId: run.id, taskSet: s.task_set, taskId: s.task_id, sessionId: s.id,
+          type: 'error', level: 'warning', message: `session ${s.id} interrupted by crash recovery` });
+        out.sessionsInterrupted++;
+      }
+      store.updateRun(run.id, { status: 'error', halt_category: 'daemon_crash', ended_at: run.ended_at ?? nowIso(), exit_code: 1 });
+    });
+  }
+  return out;
+}
+
+export interface RunDaemonOptions {
+  paths: Paths;
+  config: Config;
+  cli?: CliOverrides;
+  flags?: RalphFlags;
+  runId?: string;
+  taskSet?: string;
+  log: Logger;
+  foreground?: boolean;
+  signal?: AbortSignal;
+}
+
+function newRunId(): string {
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `r_${stamp()}_${process.pid}_${rand}`;
+}
+
+/** The headless daemon engine: atomic lock -> crash recovery -> Ralph loop -> clean SQLite shutdown. */
+export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
+  const { paths, config, log } = opts;
+  const runId = opts.runId ?? newRunId();
+  const taskSet = opts.taskSet ?? 'default';
+  const store = openStore(paths);
+  let lockAcquired = false;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let controlPoll: ReturnType<typeof setInterval> | undefined;
+  let watch: WatchMonitor | undefined;
+  const control: RunControl = newRunControl();
+  try {
+    // Live PID locks are never reclaimed, even with a stale heartbeat. Compute heartbeat age for diagnostics.
+    const existing = readDaemonLock(paths);
+    let heartbeatAgeMs: number | undefined;
+    if (existing) {
+      const run = store.getRun(existing.runId);
+      if (run) heartbeatAgeMs = Math.max(0, Date.now() - Date.parse(run.heartbeat_at));
+    }
+    const lock = acquireDaemonLock(paths, { runId, pid: process.pid, taskSet }, {
+      heartbeatAgeMs,
+      onDeadOwner: (dead) => {
+        const prior = store.getRun(dead.runId);
+        store.updateRun(dead.runId, {
+          status: 'error',
+          halt_category: 'daemon_crash',
+          halt_reason: 'daemon crashed',
+          ended_at: nowIso(),
+          exit_code: 1,
+        });
+        store.addEvent({
+          runId: dead.runId,
+          taskSet: dead.taskSet,
+          type: 'error',
+          level: 'error',
+          message: `daemon crash detected (pid ${dead.pid} confirmed dead); prior run marked error`,
+          payload: { recoveredBy: runId, heartbeat: prior?.heartbeat_at ?? null },
+        });
+        log.warn(`recovered stale daemon lock from dead pid ${dead.pid} (run ${dead.runId})`);
+      },
+    });
+    lockAcquired = true;
+
+    // Crash recovery + retention + stale control expiry before the first task.
+    await reconcileOrphans(store, paths, config, log, lock.recovered?.runId);
+    store.expireStaleControls(runId);
+    store.pruneEvents({ retentionDays: config.limits.streamRetentionDays, maxStreamRows: config.limits.maxStreamRows });
+    store.createRun({ id: runId, taskSet, pid: process.pid, branch: currentBranch(paths.root), status: 'running' });
+    if (config.slack.enabled) {
+      void notifySlack(config.slack, {
+        event: 'runStart',
+        title: `Run ${runId} started`,
+        project: slackProject(config.slack, paths.root),
+        lines: [`task set ${taskSet}`, `branch ${currentBranch(paths.root)}`],
+      }, {}, (m) => log.warn(m));
+    }
+
+    const started = Date.now();
+    heartbeat = setInterval(() => {
+      try { store.heartbeatRun(runId); } catch { /* ignore */ }
+    }, 1000);
+    heartbeat.unref?.();
+
+    // Watch monitor: critical-event debounce + hourly holistic SQLite digest.
+    if (config.watch.enabled) {
+      const watchRunner = async (req: { kind: string; role: string; prompt: string; taskId?: string; timeoutMin?: number }) => {
+        const res = await runAgentSession({
+          paths,
+          config,
+          store,
+          runId,
+          taskSet,
+          taskId: req.taskId ?? 'watch',
+          fixtureTaskId: 'watch',
+          kind: 'watch',
+          role: req.role as never,
+          prompt: req.prompt,
+          readOnly: true,
+          timeoutMin: req.timeoutMin ?? config.watch.timeoutMin,
+          log,
+        });
+        return {
+          ok: res.outcome.result.ok,
+          text: res.outcome.result.text || res.outcome.allText,
+          costUsd: res.outcome.costUsd,
+          ...(res.outcome.result.ok ? {} : { error: res.outcome.result.errorSubtype ?? 'watch session failed' }),
+        };
+      };
+      watch = new WatchMonitor({
+        intervalMin: config.watch.intervalMin,
+        eventCooldownMin: config.watch.eventCooldownMin,
+        onDigest: async (reason, trigger) => {
+          await runWatchDigest({ store, config, runId, taskSet, reason, trigger, runSession: watchRunner, log });
+        },
+      });
+      if (config.watch.onCriticalEvents) {
+        control.onWatchEvent = (type, message) => { void watch?.onEvent(type, message); };
+      }
+      watch.start();
+    }
+
+    // Run-scoped SQLite control queue poller.
+    controlPoll = setInterval(async () => {
+      try {
+        let row = store.nextPendingControl(runId);
+        while (row) {
+          let message = 'ok';
+          let status: 'done' | 'error' = 'done';
+          try {
+            switch (row.action) {
+              case 'pause':
+                control.pauseRequested = true;
+                message = 'pause requested; will stop at next boundary';
+                break;
+              case 'resume':
+                control.pauseRequested = false;
+                control.stopRequested = false;
+                message = 'resume requested';
+                break;
+              case 'pause_at':
+                control.pauseAtTask = typeof row.args?.id === 'string' ? row.args.id : undefined;
+                store.updateRun(runId, { pause_at_task: control.pauseAtTask ?? null });
+                message = control.pauseAtTask ? `will pause before ${control.pauseAtTask}` : 'pause target cleared';
+                break;
+              case 'wrap_up':
+                control.wrapUpRequested = true;
+                control.active?.kill('interrupt');
+                message = 'wrap-up requested';
+                break;
+              case 'stop':
+                control.stopRequested = true;
+                control.pauseRequested = true;
+                message = 'graceful stop requested; will stop at next boundary';
+                break;
+              case 'force_stop':
+                control.forceStopRequested = true;
+                control.stopRequested = true;
+                control.pauseRequested = true;
+                control.active?.kill('force');
+                message = 'force stop requested';
+                break;
+              case 'accept': {
+                const ids = Array.isArray(row.args?.ids) ? row.args!.ids.filter((x): x is string => typeof x === 'string') : [];
+                for (const id of ids) store.updateTask(id, taskSet, { status: 'accepted', summary: 'accepted by human' });
+                message = `accepted ${ids.join(', ') || '(none)'}`;
+                break;
+              }
+              case 'clear_halt':
+                store.updateRun(runId, { halt_category: null, halt_reason: null, status: 'running' });
+                message = 'halt cleared';
+                break;
+              case 'watch_now':
+                await watch?.triggerNow('manual');
+                message = 'watch digest requested';
+                break;
+              default:
+                status = 'error';
+                message = `unknown control action ${row.action}`;
+            }
+          } catch (e) {
+            status = 'error';
+            message = (e as Error).message;
+          }
+          store.finishControl(row.id, status, message);
+          row = store.nextPendingControl(runId);
+        }
+      } catch { /* control polling must never crash the daemon */ }
+    }, 200);
+    controlPoll.unref?.();
+
+    let result;
+    try {
+      result = await runRalphLoop({
+        paths,
+        config,
+        store,
+        runId,
+        taskSet,
+        cli: opts.cli,
+        flags: opts.flags,
+        log,
+        control,
+        signal: opts.signal,
+      });
+    } catch (e) {
+      if (e instanceof UsageError) {
+        store.updateRun(runId, { status: 'error', halt_category: 'preflight', halt_reason: e.message, ended_at: nowIso(), exit_code: e.exitCode });
+        store.addEvent({ runId, taskSet, type: 'error', level: 'error', message: e.message });
+        return e.exitCode;
+      }
+      const msg = (e as Error).stack ?? String(e);
+      store.updateRun(runId, { status: 'error', halt_category: 'error', halt_reason: (e as Error).message, ended_at: nowIso(), exit_code: 1 });
+      store.addEvent({ runId, taskSet, type: 'error', level: 'error', message: msg });
+      log.error(`daemon error: ${msg}`);
+      return 1;
+    }
+
+    const finalStatus = result.status === 'error' && result.halt ? 'halted' : result.status;
+    store.updateRun(runId, {
+      status: finalStatus,
+      current_task_id: null,
+      ...(result.halt ? { halt_category: result.halt.category, halt_reason: result.halt.reason } : {}),
+      ended_at: nowIso(),
+      exit_code: result.exitCode,
+    });
+    store.addEvent({
+      runId,
+      taskSet,
+      type: result.exitCode === 0 ? 'status' : 'halt',
+      level: result.exitCode === 0 ? 'info' : 'error',
+      message: `run ${runId} finished: ${finalStatus} (exit ${result.exitCode})${result.reason ? ` — ${squash(result.reason, 200)}` : ''}${result.halt ? ` — ${result.halt.category}: ${result.halt.reason}` : ''}`,
+    });
+    store.pruneEvents({ retentionDays: config.limits.streamRetentionDays, maxStreamRows: config.limits.maxStreamRows });
+    fireHook(config, 'onRunEnd', {
+      SYMPHONY_ROOT: paths.root,
+      SYMPHONY_RUN: runId,
+      SYMPHONY_EXIT: String(result.exitCode),
+      SYMPHONY_STATUS: finalStatus,
+    }, (m) => log.warn(m));
+    if (config.slack.enabled) {
+      void notifySlack(config.slack, {
+        event: 'runEnd',
+        title: `Run ${runId} ${finalStatus} (exit ${result.exitCode})`,
+        project: slackProject(config.slack, paths.root),
+        lines: [result.halt ? `${result.halt.category}: ${result.halt.reason}` : (result.reason ?? '')].filter(Boolean),
+      }, {}, (m) => log.warn(m));
+    }
+    log.info(`run ${runId} finished in ${Math.round((Date.now() - started) / 1000)}s: ${finalStatus} (exit ${result.exitCode})`);
+    return result.exitCode;
+  } finally {
+    if (heartbeat) clearInterval(heartbeat);
+    if (controlPoll) clearInterval(controlPoll);
+    watch?.stop();
+    // Drain in-flight watch digests before closing SQLite so critical-event digests are not lost.
+    await watch?.drain();
+    if (lockAcquired) releaseDaemonLock(paths, runId);
+    store.close();
+  }
+}
+
+// ── Launcher / CLI lifecycle ──────────────────────────────────────────────────
+
+export interface PreflightOptions {
+  paths: Paths;
+  config: Config;
+  cli?: CliOverrides;
+  log?: Logger;
+  /** `doctor`/tests can skip git checks. */
+  skipGit?: boolean;
+  skipCatalog?: boolean;
+}
+
+export function runPreflight(opts: PreflightOptions): void {
+  const { paths, config, cli } = opts;
+  if (!opts.skipGit) {
+    if (!gitAvailable()) throw new UsageError('git not found on PATH', 4);
+    const top = gitToplevel(paths.root);
+    if (!top) throw new UsageError(`${paths.root} is not inside a git repository (run git init)`, 4);
+  }
+  if (!opts.skipCatalog) {
+    assertValidModelCatalog(config, { cwd: paths.root });
+  }
+  assertAuxiliaryReadOnly(config);
+  const live = readDaemonLock(paths);
+  if (!live && existsSync(paths.daemonLock)) {
+    throw new UsageError(
+      `daemon lock ${paths.daemonLock} exists but is malformed or partially written; ownership is ambiguous and will not be auto-reclaimed. Confirm no symphony daemon is running, then remove the lock file manually.`,
+      4,
+    );
+  }
+  if (live && pidAlive(live.pid)) {
+    const store = openStore(paths);
+    let age = '';
+    try {
+      const run = store.getRun(live.runId);
+      if (run) age = `, heartbeat age ${Math.max(0, Math.round((Date.now() - Date.parse(run.heartbeat_at)) / 1000))}s`;
+    } finally { store.close(); }
+    throw new UsageError(
+      `another symphony daemon owns this checkout (run ${live.runId}, pid ${live.pid}, task set ${live.taskSet}${age}). Inspect with \`symphony status\` or stop it explicitly with \`symphony stop --force\`.`,
+      4,
+    );
+  }
+  void cli;
+}
+
+export interface SpawnDaemonOptions {
+  paths: Paths;
+  cliEntry: string;
+  /** Raw CLI arguments for the daemon child (must include --root etc., excluding `run`). */
+  childArgs: string[];
+  runId: string;
+  log: Logger;
+  ackTimeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface SpawnDaemonResult {
+  runId: string;
+  pid: number;
+  logFile: string;
+}
+
+function readLogTail(logFile: string, maxChars = 2000): string {
+  try {
+    const text = readFileSync(logFile, 'utf8');
+    return text.slice(-maxChars).trim();
+  } catch { return ''; }
+}
+
+/** Resolve source-mode loaders (`--import tsx`) to absolute URLs so the child works from any cwd. */
+function daemonExecArgv(): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < process.execArgv.length; i++) {
+    const arg = process.execArgv[i];
+    if (arg === '--import' && process.execArgv[i + 1] === 'tsx') {
+      let resolved = 'tsx';
+      try { resolved = import.meta.resolve('tsx'); } catch { /* keep bare name */ }
+      out.push('--import', resolved);
+      i += 1;
+      continue;
+    }
+    out.push(arg);
+  }
+  return out;
+}
+
+/** Spawn the detached headless daemon and wait for its explicit startup acknowledgement. */
+export async function spawnDaemon(opts: SpawnDaemonOptions): Promise<SpawnDaemonResult> {
+  const { paths, log } = opts;
+  ensureDir(paths.symphony);
+  const logFile = paths.daemonLog;
+  const fd = openSync(logFile, 'a');
+  let child;
+  try {
+    child = spawn(process.execPath, [...daemonExecArgv(), opts.cliEntry, '__daemon', '--run-id', opts.runId, ...opts.childArgs], {
+      cwd: paths.root,
+      detached: true,
+      stdio: ['ignore', fd, fd],
+      windowsHide: true,
+      env: { ...process.env, ...(opts.env ?? {}), SYMPHONY_PREFLIGHT_DONE: '1' },
+    });
+  } finally {
+    closeSync(fd);
+  }
+  if (child.pid === undefined) throw new UsageError('could not spawn symphony daemon', 1);
+  child.unref();
+  const pid = child.pid;
+  const ackTimeout = opts.ackTimeoutMs ?? Number(process.env.SYMPHONY_ACK_TIMEOUT_MS ?? 5000);
+  const deadline = Date.now() + Math.max(100, ackTimeout);
+  let exited: number | null = null;
+  child.once('exit', (code) => { exited = code ?? 1; });
+
+  const store = openStore(paths);
+  try {
+    while (Date.now() < deadline) {
+      const run = store.getRun(opts.runId);
+      if (run && run.pid === pid && run.heartbeat_at) {
+        log.info(`symphony daemon started (pid ${pid}, run ${opts.runId}); log → ${logFile}`);
+        return { runId: opts.runId, pid, logFile };
+      }
+      if (exited !== null) {
+        const tail = readLogTail(logFile);
+        const code = exited === 4 ? 4 : 1;
+        throw new UsageError(`symphony daemon exited before acknowledging startup (exit ${exited}).\n${tail ? `daemon.log:\n${tail}` : `see ${logFile}`}`, code);
+      }
+      await sleep(50);
+    }
+    const tail = readLogTail(logFile);
+    try { killProcessTree(pid); } catch { /* ignore */ }
+    throw new UsageError(`symphony daemon did not acknowledge startup within ${ackTimeout}ms; see ${logFile}${tail ? `\n${tail}` : ''}`, 1);
+  } finally {
+    store.close();
+  }
+}
+
+const TERMINAL_RUN_STATUSES = new Set(['done', 'paused', 'halted', 'stopped', 'error']);
+
+/** Wait until a run reaches a terminal status; returns the daemon's exact exit code. */
+export async function waitForRun(paths: Paths, runId: string, opts: { pollMs?: number; log?: Logger } = {}): Promise<number> {
+  const store = openStore(paths);
+  try {
+    for (;;) {
+      const run = store.getRun(runId);
+      if (run && TERMINAL_RUN_STATUSES.has(run.status)) {
+        return run.exit_code ?? (run.status === 'done' || run.status === 'paused' ? 0 : run.status === 'halted' ? 3 : run.status === 'error' ? 1 : 0);
+      }
+      if (run && !TERMINAL_RUN_STATUSES.has(run.status)) {
+        const lock = readDaemonLock(paths);
+        const runPidDead = !pidAlive(run.pid);
+        const lockGone = !lock;
+        const lockPidDead = lock !== undefined && !pidAlive(lock.pid);
+        // A crashed daemon can leave its lock file behind (with a dead PID) or vanish. Both mean
+        // the run can never finalize itself, so `--wait` must not hang forever.
+        if (runPidDead || lockGone || lockPidDead) {
+          // Re-read before declaring a crash: the daemon may have finalized and released its lock
+          // between the first status read and the lock/PID probe.
+          const latest = store.getRun(runId);
+          if (latest && TERMINAL_RUN_STATUSES.has(latest.status)) {
+            return latest.exit_code ?? (latest.status === 'done' || latest.status === 'paused' ? 0 : latest.status === 'halted' ? 3 : latest.status === 'error' ? 1 : 0);
+          }
+          store.updateRun(runId, { status: 'error', halt_category: 'daemon_crash', halt_reason: 'daemon exited without finalizing run', ended_at: nowIso(), exit_code: 1 });
+          store.addEvent({
+            runId,
+            taskSet: run.task_set,
+            type: 'error',
+            level: 'error',
+            message: `daemon crash detected while waiting for run ${runId} (pid ${run.pid}, lock ${lock ? `pid ${lock.pid}` : 'missing'})`,
+          });
+          return 1;
+        }
+      }
+      await sleep(opts.pollMs ?? 100);
+    }
+  } finally {
+    store.close();
+  }
+}
+
+export async function startCommand(paths: Paths, forwarded: string[], log: Logger, cliEntry?: string): Promise<number> {
+  // Thin alias for `symphony run --detach`.
+  const entry = cliEntry ?? process.argv[1];
+  const { config } = loadConfig(paths, {});
+  runPreflight({ paths, config, log });
+  const runId = newRunId();
+  const args = forwarded.filter((a) => a !== 'run' && a !== 'start' && a !== '--detach' && a !== '--no-tui');
+  const res = await spawnDaemon({ paths, cliEntry: entry, childArgs: args, runId, log });
+  log.info(`run ${res.runId} · attach: symphony attach · stop: symphony stop`);
+  return 0;
+}
+
+/** `symphony stop`: graceful pause at next boundary (default), `--wrap-up`, or `--force`. */
+export async function stopCommand(paths: Paths, log: Logger, opts: { wrapUp?: boolean; force?: boolean } = {}): Promise<number> {
+  const lock = readDaemonLock(paths);
+  if (!lock || !pidAlive(lock.pid)) {
+    log.info('no running symphony daemon');
+    return 0;
+  }
+  const store = openStore(paths);
+  try {
+    const action = opts.force ? 'force_stop' : opts.wrapUp ? 'wrap_up' : 'stop';
+    const row = store.enqueueControl({ targetRunId: lock.runId, taskSet: lock.taskSet, action });
+    log.info(`queued ${action} for run ${lock.runId} (pid ${lock.pid}) [control #${row.id}]`);
+    // Wait briefly for the daemon to process the command and ack it.
+    const deadline = Date.now() + 4000;
+    while (Date.now() < deadline) {
+      const latest = store.listControl({ targetRunId: lock.runId, limit: 5 }).find((c) => c.id === row.id);
+      if (latest && latest.status !== 'pending') break;
+      await sleep(50);
+    }
+    if (opts.force) {
+      // Force stop is explicit user intent: terminate the daemon tree immediately if still alive.
+      const deadline2 = Date.now() + 500;
+      while (Date.now() < deadline2 && pidAlive(lock.pid)) await sleep(50);
+      if (pidAlive(lock.pid)) {
+        log.warn(`daemon pid ${lock.pid} still alive after force_stop; terminating process tree`);
+        killProcessTree(lock.pid);
+      }
+    }
+    return 0;
+  } finally {
+    store.close();
+  }
+}
+
+export interface RunCliOptions {
+  paths: Paths;
+  config: Config;
+  cli?: CliOverrides;
+  flags?: RalphFlags;
+  log: Logger;
+  cliEntry: string;
+  childArgs: string[];
+  detach?: boolean;
+  wait?: boolean;
+  noTui?: boolean;
+  foreground?: boolean;
+  taskSet?: string;
+  /** Called for TTY attach; supplied by CLI to avoid a daemon↔tui cycle. */
+  attachTui?: (runId: string) => Promise<number>;
+}
+
+/** `symphony run`: always headless daemon; attach, wait, or detach without killing sessions. */
+export async function runCommand(opts: RunCliOptions): Promise<number> {
+  const { paths, config, log } = opts;
+  runPreflight({ paths, config, cli: opts.cli, log });
+  const runId = newRunId();
+  if (opts.foreground) {
+    return runDaemon({ paths, config, cli: opts.cli, flags: opts.flags, runId, taskSet: opts.taskSet, log, foreground: true });
+  }
+  const res = await spawnDaemon({ paths, cliEntry: opts.cliEntry, childArgs: opts.childArgs, runId, log });
+  if (opts.wait) {
+    return waitForRun(paths, res.runId, { log });
+  }
+  const interactive = process.stdout.isTTY === true && process.stdin.isTTY === true;
+  if (interactive && !opts.detach && !opts.noTui && config.ui.tui) {
+    if (opts.attachTui) return opts.attachTui(res.runId);
+  }
+  log.info(`run ${res.runId} · pid ${res.pid}`);
+  log.info(`attach: symphony attach    stop: symphony stop    log: ${res.logFile}`);
+  return 0;
+}
+
+export function daemonStatus(paths: Paths): { lock?: ReturnType<typeof readDaemonLock>; alive: boolean } {
+  const lock = readDaemonLock(paths);
+  return { lock, alive: lock ? pidAlive(lock.pid) : false };
+}
+
+export { newRunId };

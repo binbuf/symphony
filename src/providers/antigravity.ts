@@ -1,27 +1,152 @@
-import { promptFileHint, promptOverflowsArgv } from './common.js';
-import { GenericParser } from './generic.js';
-import type { Provider } from './types.js';
+import { isRecord, num, str } from '../util.js';
+import { addUsage, assertReadOnlyExtraArgs, hintFromInput, newHints, promptFileHint, promptOverflowsArgv, toText, tryJson, usageFrom } from './common.js';
+import type { ClassifyHints, LineParser, NormalizedEvent, Provider } from './types.js';
 
 /**
- * Google Antigravity CLI (`antigravity`). Antigravity is primarily an agent IDE; its CLI runs a
- * headless agent with `-p/--print` and a trust/auto flag. Flags here follow the same shape as the
- * other `-p` CLIs and can be corrected per install via `providers.antigravity.extraArgs` or `.bin`.
- * Output is parsed best-effort (GenericParser).
+ * Google Antigravity CLI (`agy`) adapter. Handles the JSON event stream and single-document result
+ * shapes, provider-reported usage/cost, and the effort-encoded model slugs Antigravity uses
+ * (`gemini-4-neon-high`): when the model slug already encodes an effort suffix we do not emit a
+ * conflicting `--effort` flag.
  */
+export class AntigravityParser implements LineParser {
+  private readonly h: ClassifyHints = newHints();
+  private sessionId?: string;
+  private lastText = '';
+  private initEmitted = false;
+
+  hints(): ClassifyHints { return this.h; }
+
+  private collectUsage(record: Record<string, unknown>): void {
+    const usage = usageFrom(record.usage) ?? usageFrom(record.stats) ?? usageFrom(record);
+    if (usage) this.h.usage = addUsage(this.h.usage, usage);
+    const cost = num(record.cost_usd) ?? num(record.costUsd) ?? num(record.total_cost_usd) ?? num(record.totalCostUsd) ?? num(record.cost);
+    if (cost !== undefined) this.h.costUsd = (this.h.costUsd ?? 0) + cost;
+  }
+
+  private parseObject(ev: Record<string, unknown>): NormalizedEvent[] {
+    const sid = str(ev.session_id) ?? str(ev.sessionId) ?? str(ev.thread_id) ?? str(ev.threadId);
+    if (sid) this.sessionId = sid;
+    const out: NormalizedEvent[] = [];
+    if (sid && !this.initEmitted) { this.initEmitted = true; out.push({ kind: 'init', sessionId: sid }); }
+
+    const type = (str(ev.type) ?? str(ev.event) ?? str(ev.kind) ?? '').toLowerCase();
+    const role = (str(ev.role) ?? '').toLowerCase();
+    const msg = isRecord(ev.message) ? ev.message : undefined;
+
+    if (type === 'error' || ev.error !== undefined) {
+      const err = ev.error;
+      const text = typeof err === 'string'
+        ? err
+        : isRecord(err)
+          ? (str(err.message) ?? toText(err))
+          : (str(ev.message) ?? toText(ev));
+      if (text) { this.h.errorTexts.push(text); out.push({ kind: 'error', text }); }
+      return out;
+    }
+
+    if (type === 'tool_use' || type === 'tool_call' || type === 'function_call') {
+      const input = ev.input ?? ev.arguments ?? ev.args ?? ev.parameters;
+      const name = str(ev.name) ?? str(ev.tool) ?? str(ev.tool_name) ?? 'tool';
+      out.push({ kind: 'tool_use', name, hint: hintFromInput(input), input });
+      return out;
+    }
+    if (type === 'tool_result' || type === 'function_result') {
+      const text = toText(ev.result ?? ev.output ?? ev.content ?? ev.message);
+      out.push({ kind: 'tool_result', text, isError: ev.is_error === true || ev.error !== undefined });
+      return out;
+    }
+    if (type === 'thinking' || type === 'reasoning') {
+      const text = str(ev.text) ?? str(ev.thinking) ?? str(ev.reasoning) ?? (msg ? toText(msg.content) : '');
+      if (text.trim()) out.push({ kind: 'thinking', text });
+      return out;
+    }
+
+    const isResult = ['result', 'complete', 'completed', 'done', 'final', 'response'].includes(type)
+      || (role === 'assistant' && (ev.result !== undefined || ev.response !== undefined))
+      || (ev.response !== undefined && ev.stats !== undefined)
+      || (ev.result !== undefined && ev.usage !== undefined);
+    if (isResult) {
+      this.collectUsage(ev);
+      const text = toText(ev.result ?? ev.response ?? ev.text ?? ev.content ?? (msg ? msg.content : undefined) ?? this.lastText);
+      const ok = ev.is_error !== true && ev.ok !== false && ev.success !== false && ev.status !== 'error' && ev.status !== 'failed';
+      if (!ok && text) this.h.errorTexts.push(text);
+      const usage = this.h.usage;
+      out.push({
+        kind: 'result',
+        ok,
+        text,
+        sessionId: this.sessionId,
+        costUsd: this.h.costUsd,
+        durationMs: num(ev.duration_ms) ?? num(ev.durationMs),
+        ...(usage ? { usage } : {}),
+      });
+      return out;
+    }
+
+    if (type === 'init' || type === 'start' || type === 'system' || type === 'session') {
+      if (sid) out.push({ kind: 'init', sessionId: sid });
+      return out;
+    }
+
+    const text = str(ev.text) ?? str(ev.content) ?? (msg ? toText(msg.content) : undefined) ?? (role === 'assistant' ? toText(ev) : undefined);
+    if (text && text.trim()) {
+      this.lastText = text;
+      if (role === 'assistant' || type === 'text' || type === 'message' || type === 'assistant' || !type) {
+        out.push({ kind: 'text', text });
+      }
+      return out;
+    }
+    this.collectUsage(ev);
+    return out;
+  }
+
+  parse(line: string): NormalizedEvent[] {
+    const ev = tryJson(line);
+    if (!isRecord(ev)) return [{ kind: 'raw', text: line, stream: 'stdout' }];
+    // Some Antigravity versions emit a final JSON document with an `events` array.
+    if (Array.isArray(ev.events)) {
+      const out: NormalizedEvent[] = [];
+      for (const inner of ev.events) if (isRecord(inner)) out.push(...this.parseObject(inner));
+      if (ev.usage || ev.stats) this.collectUsage(ev);
+      return out;
+    }
+    return this.parseObject(ev);
+  }
+}
+
+/** True when the model slug already encodes an effort suffix (e.g. `gemini-4-neon-high`). */
+export function modelEncodesEffort(model: string | undefined): boolean {
+  return Boolean(model && /(?:^|[-_.])(low|medium|high|xhigh|max)$/i.test(model));
+}
+
 export const antigravityProvider: Provider = {
   name: 'antigravity',
   supportsBudget: false,
   supportsResume: false,
   supportsVariant: true,
   supportsMcp: false,
+  readOnlyEnforcement: 'flags',
+  readOnlyNote: '--mode plan --sandbox --no-server (never --dangerously-skip-permissions) for auxiliary sessions',
+  authCheckArgs: ['models'],
   buildCommand(o) {
-    const args = ['-p', '--output-format', 'json', '--workspace', o.cwd];
-    if (o.autoApprove) args.push('--dangerously-skip-permissions');
+    const args = ['-p', '--output-format', 'json'];
+    if (o.readOnly) {
+      assertReadOnlyExtraArgs('antigravity', o.extraArgs);
+    } else if (o.autoApprove) {
+      args.push('--dangerously-skip-permissions');
+    }
     if (o.model) args.push('--model', o.model);
-    // Antigravity's session reasoning effort: low | medium | high.
-    if (o.variant) args.push('--effort', o.variant);
-    args.push(...o.extraArgs, promptOverflowsArgv(o) ? promptFileHint(o.promptFile) : o.prompt);
+    // Effort-encoded slugs (gemini-4-neon-high) already carry the effort; passing --effort as well
+    // conflicts with the slug on some agy builds.
+    if (o.variant && !modelEncodesEffort(o.model)) args.push('--effort', o.variant);
+    args.push(...o.extraArgs);
+    if (o.readOnly) {
+      // Verified agy flags: --mode plan + boolean --sandbox + embedded server (--no-server).
+      // Enforced last so configured extraArgs cannot weaken the read-only profile.
+      args.push('--mode', 'plan', '--sandbox', '--no-server');
+    }
+    args.push(promptOverflowsArgv(o) ? promptFileHint(o.promptFile) : o.prompt);
     return { bin: o.bin, args };
   },
-  createParser: () => new GenericParser(),
+  createParser: () => new AntigravityParser(),
 };

@@ -10,9 +10,8 @@ const ENV: NodeJS.ProcessEnv = { SLACK_BOT_TOKEN: 'xoxb-test' };
 const jsonResponse = (body: unknown, status = 200): Response =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
-test('slackBaseUrl defaults to Slack and honours an override', () => {
+test('slackBaseUrl points at the Slack Web API', () => {
   assert.equal(slackBaseUrl(DEFAULTS.slack), 'https://slack.com/api');
-  assert.equal(slackBaseUrl({ ...DEFAULTS.slack, baseUrl: 'https://proxy.internal/slack/' }), 'https://proxy.internal/slack');
 });
 
 test('slackProblem explains why notifications cannot run', () => {
@@ -32,9 +31,9 @@ test('slackEventEnabled requires both the master switch and the event flag', () 
 test('formatSlackMessage renders an emoji, an optional [project] tag, a bold title and detail lines', () => {
   assert.equal(formatSlackMessage({ event: 'runStart', title: 'Run started' }), ':runner: *Run started*');
   assert.equal(formatSlackMessage({ event: 'taskStart', title: 'T01 started' }), ':rocket: *T01 started*');
-  assert.equal(formatSlackMessage({ event: 'taskSplit', title: 'T01 split' }), ':scissors: *T01 split*');
-  assert.equal(formatSlackMessage({ event: 'taskEscalated', title: 'T01 escalated' }), ':arrow_up: *T01 escalated*');
-  assert.equal(formatSlackMessage({ event: 'taskJudge', title: 'T01 judge FAIL' }), ':balance_scale: *T01 judge FAIL*');
+  assert.equal(formatSlackMessage({ event: 'advisorReview', title: 'T01 review APPROVED' }), ':balance_scale: *T01 review APPROVED*');
+  assert.equal(formatSlackMessage({ event: 'ralphPivot', title: 'T01 pivot' }), ':twisted_rightwards_arrows: *T01 pivot*');
+  assert.equal(formatSlackMessage({ event: 'timeoutCheck', title: 'T01 killed' }), ':hourglass: *T01 killed*');
   assert.equal(formatSlackMessage({ event: 'budgetClose', title: 'Close' }), ':warning: *Close*');
   assert.equal(formatSlackMessage({ event: 'budgetExceeded', title: 'Over' }), ':money_with_wings: *Over*');
   assert.equal(formatSlackMessage({ event: 'taskDone', title: 'T01 DONE — ship it' }), ':white_check_mark: *T01 DONE — ship it*');
@@ -101,9 +100,10 @@ test('notifyTaskSlack roots the first task message, threads the rest, and leaves
   }) as unknown as typeof fetch;
   const threads = new Map<string, string>();
 
-  await notifyTaskSlack(cfg({ channel: 'C123ABC' }), threads, { event: 'taskStart', taskId: 'T01', title: 'started' }, { fetchImpl, env: ENV });
-  await notifyTaskSlack(cfg({ channel: 'C123ABC' }), threads, { event: 'taskDone', taskId: 'T01', title: 'done' }, { fetchImpl, env: ENV });
-  await notifyTaskSlack(cfg({ channel: 'C123ABC' }), threads, { event: 'runEnd', title: 'run over' }, { fetchImpl, env: ENV });
+  const threaded = cfg({ channel: 'C123ABC', events: { ...DEFAULTS.slack.events, taskStart: true } });
+  await notifyTaskSlack(threaded, threads, { event: 'taskStart', taskId: 'T01', title: 'started' }, { fetchImpl, env: ENV });
+  await notifyTaskSlack(threaded, threads, { event: 'taskDone', taskId: 'T01', title: 'done' }, { fetchImpl, env: ENV });
+  await notifyTaskSlack(threaded, threads, { event: 'runEnd', title: 'run over' }, { fetchImpl, env: ENV });
 
   assert.equal(threads.get('T01'), 'ts-1');
   assert.equal(params[0].get('thread_ts'), null, 'the first task message is the thread root');

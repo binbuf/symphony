@@ -74,9 +74,15 @@ export const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
  */
 function stageWorktree(root: string, dir: string, exclude: string[]): boolean {
   const env = { GIT_INDEX_FILE: join(dir, 'index') };
-  if (gitWithEnv(root, ['read-tree', '--empty'], env).code !== 0) return false;
+  // Start from HEAD so tracked files which now match ignore rules remain tracked.
+  const head = headSha(root);
+  if (!head) {
+    const branch = git(root, ['symbolic-ref', '-q', 'HEAD']);
+    if (branch.code !== 0 || git(root, ['show-ref', '--verify', '--quiet', branch.stdout]).code !== 1) return false;
+  }
+  if (gitWithEnv(root, ['read-tree', head ?? '--empty'], env).code !== 0) return false;
   if (gitWithEnv(root, ['add', '-A'], env).code !== 0) return false;
-  const paths = [...new Set(['.symphony', ...exclude]
+  const paths = [...new Set(['.symphony', '.stop', ...exclude]
     .map((p) => p.replace(/\\/g, '/').replace(/^\.?\//, ''))
     .filter(Boolean))];
   if (!paths.length) return true;
@@ -138,7 +144,7 @@ export function createCheckpoint(
   root: string,
   taskId: string,
   label: string,
-  opts: { exclude?: string[]; message?: string } = {},
+  opts: { exclude?: string[]; message?: string; captureIndex?: boolean } = {},
 ): GitCheckpoint | undefined {
   let dir: string | undefined;
   try {
@@ -153,6 +159,12 @@ export function createCheckpoint(
     const commit = git(root, args);
     if (commit.code !== 0 || !commit.stdout) return undefined;
     const ref = `refs/symphony/checkpoints/${checkpointPart(taskId)}/${checkpointPart(label)}-${Date.now().toString(36)}-${process.pid}`;
+    if (opts.captureIndex) {
+      // Preserve staged content separately from the worktree so a rollback doesn't
+      // silently unstage the operator's edits (or keep a failed worker's staging).
+      const index = git(root, ['write-tree']);
+      if (index.code !== 0 || git(root, ['update-ref', ref.replace('refs/symphony/checkpoints/', 'refs/symphony/indexes/'), index.stdout]).code !== 0) return undefined;
+    }
     if (git(root, ['update-ref', ref, commit.stdout]).code !== 0) return undefined;
     return { ref, sha: commit.stdout, tree: tree.stdout };
   } catch {
@@ -169,16 +181,32 @@ export function createCheckpoint(
  * Never call this when there may be external edits the harness did not make; the caller is responsible
  * for checking. Returns false when Git refuses.
  */
-export function restoreCheckpoint(root: string, ref: string): boolean {
-  const resolved = git(root, ['rev-parse', '--verify', `${ref}^{commit}`]);
-  if (resolved.code !== 0 || !resolved.stdout) return false;
-  // Remove the current tracked state and untracked task files, but keep harness state and the stop
-  // sentinel. read-tree then materialises the checkpoint exactly.
-  git(root, ['reset', '-q', '--hard', 'HEAD']);
-  git(root, ['clean', '-qfd', '-e', '.symphony', '-e', '.symphony/**', '-e', '.stop']);
-  if (git(root, ['read-tree', '--reset', '-u', ref]).code !== 0) return false;
-  git(root, ['reset', '-q']);
-  return true;
+export function restoreCheckpoint(root: string, ref: string, saved?: GitCheckpoint, expectedBranch?: string): boolean {
+  const target = git(root, ['rev-parse', '--verify', `${ref}^{commit}`]);
+  if (target.code !== 0 || !target.stdout) return false;
+  const history = git(root, ['rev-list', '--parents', '-1', target.stdout]);
+  const parent = history.stdout.split(' ')[1];
+  if (history.code !== 0 || parent !== headSha(root)) return false;
+  const indexRef = ref.replace('refs/symphony/checkpoints/', 'refs/symphony/indexes/');
+  const index = git(root, ['rev-parse', '--verify', `${indexRef}^{tree}`]);
+  if (saved && (index.code !== 0 || !index.stdout || git(root, ['rev-parse', '--verify', saved.ref]).stdout !== saved.sha)) return false;
+
+  // Limit restoration to the delta from the saved snapshot. Never blanket-clean
+  // untracked files or hard-reset the checkout, even when restoring fails.
+  const dir = mkdtempSync(join(tmpdir(), 'symphony-restore-'));
+  try {
+    const env = { GIT_INDEX_FILE: join(dir, 'index') };
+    if (!stageWorktree(root, dir, [])) return false;
+    const current = gitWithEnv(root, ['write-tree'], env);
+    if (current.code !== 0 || !current.stdout || (saved && current.stdout !== saved.tree)) return false;
+    if (expectedBranch !== undefined && currentBranch(root) !== expectedBranch) return false;
+    if (headSha(root) !== parent) return false;
+    if (gitWithEnv(root, ['read-tree', '-m', '-u', current.stdout, target.stdout], env).code !== 0) return false;
+    if (index.code === 0 && git(root, ['read-tree', index.stdout]).code !== 0) return false;
+    return worktreeRevision(root)?.tree === git(root, ['rev-parse', `${target.stdout}^{tree}`]).stdout;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -360,6 +388,54 @@ export function commitAll(root: string, message: string, log?: (m: string) => vo
   if (commit.code !== 0) return { status: 'failed', detail: `git commit: ${(commit.stderr || commit.stdout).slice(0, 300)}` };
   const sha = git(root, ['rev-parse', '--short', 'HEAD']).stdout;
   return { status: 'committed', sha, files: files.length };
+}
+
+/**
+ * Commit an already-approved tree hash onto the current branch without staging or rewriting the
+ * worktree. Used after Advisor tree-bound approval so finalization cannot introduce unreviewed
+ * changes through `.gitignore` updates or fresh `git add -A` staging. The resulting `HEAD^{tree}`
+ * is exactly `tree`. Returns `clean` when HEAD already points at a commit with that tree.
+ */
+export function commitExactTree(root: string, tree: string, message: string, opts: { expectedBranch?: string } = {}): CommitOutcome {
+  if (opts.expectedBranch !== undefined) {
+    const branch = currentBranch(root);
+    if (branch !== opts.expectedBranch) {
+      return { status: 'failed', detail: `branch changed from ${opts.expectedBranch} to ${branch}; refusing to commit (an agent session switched branches)` };
+    }
+  }
+  if (git(root, ['cat-file', '-e', `${tree}^{tree}`]).code !== 0) {
+    return { status: 'failed', detail: `approved tree ${tree.slice(0, 12)} does not exist in the repository` };
+  }
+  const head = headSha(root);
+  const headTree = head ? git(root, ['rev-parse', `${head}^{tree}`]).stdout : undefined;
+  if (head && headTree === tree) return { status: 'clean' };
+
+  const args = ['-c', 'user.name=symphony', '-c', 'user.email=symphony@localhost', 'commit-tree', tree];
+  if (head) args.push('-p', head);
+  args.push('-m', message);
+  const commit = git(root, args);
+  if (commit.code !== 0 || !commit.stdout) {
+    return { status: 'failed', detail: `git commit-tree: ${(commit.stderr || commit.stdout).slice(0, 300)}` };
+  }
+  const newSha = commit.stdout;
+  const sym = git(root, ['symbolic-ref', '-q', 'HEAD']);
+  const ref = sym.code === 0 && sym.stdout ? sym.stdout : 'HEAD';
+  const upd = head
+    ? git(root, ['update-ref', ref, newSha, head])
+    : git(root, ['update-ref', ref, newSha]);
+  if (upd.code !== 0) {
+    return { status: 'failed', detail: `git update-ref ${ref}: ${(upd.stderr || upd.stdout).slice(0, 300)}` };
+  }
+  // Keep the real index in sync with the new HEAD; the worktree already matches the committed tree.
+  const reset = git(root, ['reset', '-q']);
+  if (reset.code !== 0) {
+    return { status: 'failed', detail: `git reset after exact-tree commit: ${(reset.stderr || reset.stdout).slice(0, 300)}` };
+  }
+  const files = headTree
+    ? git(root, ['diff', '--name-only', headTree, tree]).stdout.split('\n').filter(Boolean).length
+    : git(root, ['ls-tree', '-r', '--name-only', tree]).stdout.split('\n').filter(Boolean).length;
+  const short = git(root, ['rev-parse', '--short', 'HEAD']).stdout || newSha;
+  return { status: 'committed', sha: short, files };
 }
 
 /** Full commit hashes whose subject starts with `prefix` (default `<id>:`), newest first. Used by `reset --revert`. */

@@ -6,14 +6,12 @@ import { isRecord } from './util.js';
 export type SlackEvent =
   | 'runStart'
   | 'taskStart'
-  | 'taskSplit'
-  | 'taskReplan'
-  | 'taskEscalated'
-  | 'taskJudge'
   | 'taskDone'
-  | 'taskContinue'
   | 'taskFailed'
   | 'taskBlocked'
+  | 'advisorReview'
+  | 'ralphPivot'
+  | 'timeoutCheck'
   | 'watch'
   | 'budgetClose'
   | 'budgetExceeded'
@@ -26,14 +24,12 @@ const API_BASE = 'https://slack.com/api';
 const EMOJI: Record<SlackEvent, string> = {
   runStart: ':runner:',
   taskStart: ':rocket:',
-  taskSplit: ':scissors:',
-  taskReplan: ':twisted_rightwards_arrows:',
-  taskEscalated: ':arrow_up:',
-  taskJudge: ':balance_scale:',
   taskDone: ':white_check_mark:',
-  taskContinue: ':arrow_forward:',
   taskFailed: ':x:',
   taskBlocked: ':hand:',
+  advisorReview: ':balance_scale:',
+  ralphPivot: ':twisted_rightwards_arrows:',
+  timeoutCheck: ':hourglass:',
   watch: ':eyes:',
   budgetClose: ':warning:',
   budgetExceeded: ':money_with_wings:',
@@ -75,9 +71,9 @@ export function slackProject(config: SlackConfig, root: string): string | undefi
   return config.project || basename(root) || undefined;
 }
 
-/** The Slack Web API base for this config; `baseUrl` overrides the built-in one. */
-export function slackBaseUrl(config: SlackConfig): string {
-  return (config.baseUrl ?? API_BASE).replace(/\/+$/, '');
+/** The Slack Web API base. */
+export function slackBaseUrl(_config?: SlackConfig): string {
+  return API_BASE.replace(/\/+$/, '');
 }
 
 /** True when this event should post: the master switch is on and the event's own flag is set. */

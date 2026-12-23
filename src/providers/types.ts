@@ -1,5 +1,27 @@
 export type ProviderName = 'claude' | 'cursor' | 'opencode' | 'codex' | 'gemini' | 'antigravity' | 'fake';
 
+/** v2 session kinds plus legacy fixture names still accepted by the fake provider. */
+export type SessionKind =
+  | 'execution'
+  | 'ralph_start'
+  | 'ralph_end'
+  | 'advisor_pre'
+  | 'advisor_post'
+  | 'author_review'
+  | 'timeout_check'
+  | 'watch'
+  | 'verify_repair'
+  | 'advise_cli'
+  | 'task'
+  | 'resume'
+  | 'nudge'
+  | 'continue'
+  | 'escalate'
+  | 'fallback'
+  | 'wrapup'
+  | 'judge'
+  | 'repair';
+
 export interface BuildCommandOpts {
   bin: string;
   prompt: string;
@@ -7,7 +29,9 @@ export interface BuildCommandOpts {
   promptFile: string;
   taskId: string;
   attempt: number;
-  kind: 'task' | 'resume' | 'nudge' | 'continue' | 'escalate' | 'fallback' | 'wrapup' | 'judge' | 'repair';
+  kind: SessionKind;
+  /** Model role name (workhorse/art/escalation/author/advisor/utility), for role-aware fixtures. */
+  role?: string;
   resumeId?: string;
   model?: string;
   /** Reasoning-effort / variant knob, already validated for this provider (e.g. "high"). */
@@ -85,14 +109,25 @@ export interface LineParser {
   hints(): ClassifyHints;
 }
 
+export type ReadOnlyEnforcement = 'flags' | 'evidence' | 'none';
+
 export interface Provider {
   readonly name: ProviderName;
   readonly supportsBudget: boolean;
   readonly supportsResume: boolean;
   /** Whether the CLI has a reasoning-effort / variant knob the harness can set. */
   readonly supportsVariant: boolean;
-  /** Whether a session's MCP servers can be scoped per invocation by the adapter (see src/mcp.ts). */
+  /** Whether a session's MCP servers can be scoped per invocation by the adapter (legacy; v2 delegates MCP). */
   readonly supportsMcp: boolean;
+  /**
+   * How this adapter enforces read-only auxiliary sessions (fail-closed contract):
+   *  - `flags`: verified CLI flags / sandbox / tool denylist denying writes to the live checkout;
+   *  - `evidence`: tools are disabled and a bounded evidence bundle is supplied inline;
+   *  - `none`: cannot enforce read-only; auxiliary sessions must fail closed at preflight.
+   */
+  readonly readOnlyEnforcement: ReadOnlyEnforcement;
+  /** Human-readable explanation of the read-only guarantee, surfaced by doctor. */
+  readonly readOnlyNote?: string;
   /**
    * The variant ids a model advertises, when the provider exposes a per-model catalog (OpenCode
    * does). `undefined` means the catalog could not be read, so support is unknown; a provider with
