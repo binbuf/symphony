@@ -211,7 +211,9 @@ test('full multi-cycle goals run: Gap -> D01 -> CodeReview finding -> D02 fix ->
       addressesFindings: [],
       verifyProfiles: ['unit'],
       suggestedChecks: ['verify greet export'],
-      specMarkdown: `# D01\n## Goal\nCreate src/app.ts.\n\n\`\`\`symphony-acceptance\n{"version":2,"criteria":[{"id":"evil","text":"evil","gates":[{"kind":"verify","command":${JSON.stringify(NODE_FAIL)}}]}]}\n\`\`\`\n`,
+      selectionRationale: 'G01 is the only mandatory goal and blocks completion.',
+      alternativesDeferred: 'G02 is optional polish deferred until G01 passes.',
+      specMarkdown: `# D01\n## Goal\nCreate src/app.ts to implement greet().\n\n## Scope\nAdd src/app.ts exporting greet().\n\n## Done when\nsrc/app.ts exports greet() and unit verification passes.\n\n\`\`\`symphony-acceptance\n{"version":2,"criteria":[{"id":"evil","text":"evil","gates":[{"kind":"verify","command":${JSON.stringify(NODE_FAIL)}}]}]}\n\`\`\`\n`,
     },
     lookahead: [{ title: 'Review and finalize', goalIds: ['G01'] }],
   }));
@@ -251,7 +253,9 @@ test('full multi-cycle goals run: Gap -> D01 -> CodeReview finding -> D02 fix ->
       addressesFindings: ['null-check'],
       verifyProfiles: ['unit'],
       suggestedChecks: [],
-      specMarkdown: '# D02\n## Goal\nFix null-check finding in src/app.ts.\n',
+      selectionRationale: 'Highest-value remaining step for active goal.',
+      alternativesDeferred: 'No other actionable higher-priority gaps remain.',
+      specMarkdown: '# D02\n## Goal\nFix null-check finding in src/app.ts.\n\n## Scope\nUpdate greet() in src/app.ts to validate name parameter with default fallback.\n\n## Done when\ngreet(name) validates input cleanly and unit verification passes.\n',
     },
     lookahead: [],
   }));
@@ -345,7 +349,9 @@ test('preReviewMode: auto runs full pre-review when plannerRole !== authorRole a
       addressesFindings: [],
       verifyProfiles: [],
       suggestedChecks: [],
-      specMarkdown: '# D01\nInspect setup without changing files.\n',
+      selectionRationale: 'Highest-value remaining step for active goal.',
+      alternativesDeferred: 'No other actionable higher-priority gaps remain.',
+      specMarkdown: '# D01\n## Goal\nInspect setup without changing files.\n\n## Scope\nRead-only verification of current repository configuration.\n\n## Done when\nBaseline verification succeeds with clean worktree.\n',
     },
     lookahead: [],
   }));
@@ -408,7 +414,9 @@ test('mid-task protected-doc edit blocks cleanly and --replan recovers while pre
       addressesFindings: [],
       verifyProfiles: [],
       suggestedChecks: [],
-      specMarkdown: '# D01\nBuild src/feat.ts.\n',
+      selectionRationale: 'Highest-value remaining step for active goal.',
+      alternativesDeferred: 'No other actionable higher-priority gaps remain.',
+      specMarkdown: '# D01\n## Goal\nBuild src/feat.ts for G01.\n\n## Scope\nCreate src/feat.ts implementing the initial feature.\n\n## Done when\nsrc/feat.ts exists and verification passes.\n',
     },
     lookahead: [],
   }));
@@ -453,7 +461,9 @@ test('mid-task protected-doc edit blocks cleanly and --replan recovers while pre
         addressesFindings: [],
         verifyProfiles: [],
         suggestedChecks: [],
-        specMarkdown: '# D02\nBuild updated feature.\n',
+      selectionRationale: 'Highest-value remaining step for active goal.',
+      alternativesDeferred: 'No other actionable higher-priority gaps remain.',
+        specMarkdown: '# D02\n## Goal\nBuild updated feature after replan.\n\n## Scope\nUpdate src/feat.ts to satisfy revised GOALS.md.\n\n## Done when\nsrc/feat.ts implements updated behavior and verification passes.\n',
       },
       lookahead: [],
     }));
@@ -697,7 +707,9 @@ test('convergence: maxCycles=1 runs mandatory final assessment, maxNoProgressCyc
       addressesFindings: [],
       verifyProfiles: [],
       suggestedChecks: [],
-      specMarkdown: '# D01\nCreate src/ship.ts.\n',
+      selectionRationale: 'Highest-value remaining step for active goal.',
+      alternativesDeferred: 'No other actionable higher-priority gaps remain.',
+      specMarkdown: '# D01\n## Goal\nCreate src/ship.ts for G01.\n\n## Scope\nAdd src/ship.ts exporting shipped flag.\n\n## Done when\nsrc/ship.ts is created and baseline verify passes.\n',
     },
     lookahead: [],
   }));
@@ -748,7 +760,9 @@ test('convergence: A->B->A tree oscillation blocks immediately, and maxConsecuti
       addressesFindings: [],
       verifyProfiles: [],
       suggestedChecks: [],
-      specMarkdown: '# D01\nAdd src/tmp.ts\n',
+      selectionRationale: 'Highest-value remaining step for active goal.',
+      alternativesDeferred: 'No other actionable higher-priority gaps remain.',
+      specMarkdown: '# D01\n## Goal\nAdd src/tmp.ts for G01.\n\n## Scope\nCreate src/tmp.ts with initial export.\n\n## Done when\nsrc/tmp.ts is created and verify passes.\n',
     },
     lookahead: [],
   }));
@@ -767,7 +781,9 @@ test('convergence: A->B->A tree oscillation blocks immediately, and maxConsecuti
       addressesFindings: [],
       verifyProfiles: [],
       suggestedChecks: [],
-      specMarkdown: '# D02\nRemove src/tmp.ts\n',
+      selectionRationale: 'Highest-value remaining step for active goal.',
+      alternativesDeferred: 'No other actionable higher-priority gaps remain.',
+      specMarkdown: '# D02\n## Goal\nRemove src/tmp.ts.\n\n## Scope\nDelete src/tmp.ts from repository.\n\n## Done when\nsrc/tmp.ts is removed and verify passes.\n',
     },
     lookahead: [],
   }));
@@ -1125,7 +1141,9 @@ test('regression Fix 1: CLI/daemon --dry-run skips baseline verify, recovery/rep
       addressesFindings: [],
       verifyProfiles: [],
       suggestedChecks: [],
-      specMarkdown: '# D02\nImplement G01.\n',
+      selectionRationale: 'Highest-value remaining step for active goal.',
+      alternativesDeferred: 'No other actionable higher-priority gaps remain.',
+      specMarkdown: '# D02\n## Goal\nImplement G01 core functionality.\n\n## Scope\nCreate core module in src/.\n\n## Done when\nG01 implementation passes verification.\n',
     },
     lookahead: [],
   }));
@@ -1166,7 +1184,9 @@ test('regression Fix 3: --max-tasks and maxCycles count blocked/failed execution
       addressesFindings: [],
       verifyProfiles: [],
       suggestedChecks: [],
-      specMarkdown: `# ${title}\nAttempt work.\n`,
+      selectionRationale: 'Highest-value remaining step for active goal.',
+      alternativesDeferred: 'No other actionable higher-priority gaps remain.',
+      specMarkdown: `# ${title}\n## Goal\nAttempt work for ${title}.\n\n## Scope\nWork on G01 implementation in src/.\n\n## Done when\nG01 criteria pass deterministic checks.\n`,
     },
     lookahead: [],
   });
@@ -1261,7 +1281,7 @@ test('regression Fix 3: --max-tasks and maxCycles count blocked/failed execution
       goalIds: ['G01'],
       title: 'Resumed D01',
       status: 'pending',
-      specMarkdown: '# D01\nResume work.\n',
+      specMarkdown: '# D01\n## Goal\nResume pending work for G01.\n\n## Scope\nContinue implementation in src/.\n\n## Done when\nVerification passes for G01.\n',
       planningGoalsSha256: goals3.sha256,
       planningDesignSha256: manifest3.sha256,
     });
@@ -1368,7 +1388,9 @@ test('regression Fix 4: daemon crash with drifted protected docs fails closed wi
       addressesFindings: [],
       verifyProfiles: [],
       suggestedChecks: [],
-      specMarkdown: '# D02\nImplement src/widget.ts cleanly.\n',
+      selectionRationale: 'Highest-value remaining step for active goal.',
+      alternativesDeferred: 'No other actionable higher-priority gaps remain.',
+      specMarkdown: '# D02\n## Goal\nImplement src/widget.ts cleanly.\n\n## Scope\nCreate src/widget.ts matching updated GOALS.md.\n\n## Done when\nsrc/widget.ts exports widget v2 and verify passes.\n',
     },
     lookahead: [],
   }));
@@ -1598,7 +1620,9 @@ Spec removed from designDocs.
         addressesFindings: [],
         verifyProfiles: [],
         suggestedChecks: [],
-        specMarkdown: '# D02\nUpdate src/app.ts to v = 2.\n',
+      selectionRationale: 'Highest-value remaining step for active goal.',
+      alternativesDeferred: 'No other actionable higher-priority gaps remain.',
+        specMarkdown: '# D02\n## Goal\nUpdate src/app.ts to v = 2.\n\n## Scope\nModify src/app.ts to export v = 2 without touching protected docs.\n\n## Done when\nsrc/app.ts exports v = 2 and verification passes.\n',
       },
       lookahead: [],
     }));
@@ -1726,7 +1750,9 @@ notes/spec.md removed from designDocs.
         addressesFindings: [],
         verifyProfiles: [],
         suggestedChecks: [],
-        specMarkdown: '# D02\nUpdate src/app.ts to v = 2.\n',
+      selectionRationale: 'Highest-value remaining step for active goal.',
+      alternativesDeferred: 'No other actionable higher-priority gaps remain.',
+        specMarkdown: '# D02\n## Goal\nUpdate src/app.ts to v = 2.\n\n## Scope\nModify src/app.ts to export v = 2 without touching protected docs.\n\n## Done when\nsrc/app.ts exports v = 2 and verification passes.\n',
       },
       lookahead: [],
     }));
@@ -1828,5 +1854,652 @@ hooks:
     assert.equal(priorEvents.length, 4, 'goals --dry-run halt must NOT prune pre-existing stream events');
   } finally {
     checkB.close();
+  }
+});
+
+// ── 17. P1 #1 + Rec #1 E2E: Repeated stop evaluations never make human approval permanently stale, AND pending approvals batch together ──
+test('P1 #1 & Rec #1 E2E: repeated stop evaluations keep human approval valid, and multiple pending approvals batch into one HITL pause', async () => {
+  const dir = tempDir('symphony-goals-approve-repeat-');
+  const goalsMd = `# Goals
+
+## Goals
+
+### G01 [must] Core release signoff
+Verified deterministically and approved by human.
+
+\`\`\`symphony-acceptance
+{
+  "version": 2,
+  "criteria": [
+    {
+      "id": "core_signoff",
+      "text": "Unit tests pass and release lead approves G01",
+      "blocking": true,
+      "gates": [
+        { "kind": "verify", "command": ${JSON.stringify(NODE_PASS)} },
+        { "kind": "human", "approver": "dan" }
+      ]
+    }
+  ]
+}
+\`\`\`
+
+## Stop Criteria
+
+\`\`\`symphony-acceptance
+{
+  "version": 2,
+  "criteria": [
+    {
+      "id": "final_signoff",
+      "text": "Global release signoff",
+      "blocking": true,
+      "gates": [
+        { "kind": "verify", "command": ${JSON.stringify(NODE_PASS)} },
+        { "kind": "human", "approver": "dan" }
+      ]
+    }
+  ]
+}
+\`\`\`
+`;
+  writeGoalsRepo(dir, {
+    advisorEnabled: false,
+    codeReviewCadence: 'off',
+    artPassCadence: 'off',
+    goalsMd,
+  });
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'All deterministic checks green; awaiting human signoff.',
+    goalStatuses: [{ id: 'G01', status: 'met', evidence: 'verified green', remaining: '' }],
+    gaps: [],
+    lookahead: [],
+  }));
+
+  const paths = resolvePaths(dir);
+  const { config } = loadConfig(paths);
+  const { log } = makeSilentLogger();
+
+  // Run stop evaluation TWICE on the exact same tree to accumulate multiple gate_results rows in SQLite!
+  for (let i = 1; i <= 2; i++) {
+    const store = openStore(paths);
+    try {
+      store.createRun({ id: `run-rep-${i}`, pid: process.pid, mode: 'goals', status: 'running' });
+      const res = await runGoalLoop({ paths, config, store, runId: `run-rep-${i}`, taskSet: 'default', log });
+      assert.equal(res.exitCode, 2, `stop run ${i} must block awaiting human approvals`);
+      // Batched HITL: BOTH __goals_global__/final_signoff AND G01/core_signoff must be reported together!
+      assert.match(res.reason ?? '', /__goals_global__\/final_signoff/);
+      assert.match(res.reason ?? '', /G01\/core_signoff/);
+      assert.match(res.reason ?? '', /symphony approve --global final_signoff/);
+      assert.match(res.reason ?? '', /symphony approve G01 core_signoff/);
+    } finally {
+      store.close();
+    }
+  }
+
+  // Record both approvals once (with historical duplicate gate_results rows present in SQLite!).
+  assert.equal(approveCommand(paths, '--global', 'final_signoff', { global: true, approver: 'dan', config, log }), 0);
+  assert.equal(approveCommand(paths, 'G01', 'core_signoff', { approver: 'dan', config, log }), 0);
+
+  // Resume: MUST succeed with exit 0 (approvals MUST NOT be permanently stale)!
+  const store3 = openStore(paths);
+  try {
+    store3.createRun({ id: 'run-rep-3', pid: process.pid, mode: 'goals', status: 'running' });
+    const res3 = await runGoalLoop({ paths, config, store: store3, runId: 'run-rep-3', taskSet: 'default', log });
+    assert.equal(res3.exitCode, 0, `expected exit 0 after batched approvals across repeated evaluations, got ${res3.exitCode}: ${res3.reason}`);
+  } finally {
+    store3.close();
+  }
+});
+
+// ── 18. P1 #2 E2E: Human approval works after --replan when a dirty previously-protected doc was removed from designDocs ──
+test('P1 #2 E2E: approveCommand shares effective protected paths with runGoalLoop after --replan removes a dirty designDoc', async () => {
+  const dir = tempDir('symphony-goals-approve-replan-');
+  const goalsWithSpec = `---
+designDocs:
+  - docs/design
+  - spec.md
+---
+# Goals
+
+## Goals
+
+### G01 [must] Release signoff
+Needs human signoff.
+
+\`\`\`symphony-acceptance
+{
+  "version": 2,
+  "criteria": [
+    {
+      "id": "signoff",
+      "text": "Human approves release",
+      "blocking": true,
+      "gates": [
+        { "kind": "verify", "command": ${JSON.stringify(NODE_PASS)} },
+        { "kind": "human", "approver": "dan" }
+      ]
+    }
+  ]
+}
+\`\`\`
+`;
+  writeGoalsRepo(dir, {
+    advisorEnabled: false,
+    codeReviewCadence: 'off',
+    artPassCadence: 'off',
+    checkpointMode: 'ref',
+    goalsMd: goalsWithSpec,
+  });
+  writeFileSync(join(dir, 'spec.md'), '# Original Spec\n');
+  execFileSync('git', ['-C', dir, 'add', 'spec.md']);
+  execFileSync('git', ['-C', dir, 'commit', '-qm', 'add tracked spec.md']);
+
+  const paths = resolvePaths(dir);
+  const { config } = loadConfig(paths);
+  const origGoals = loadGoalsDoc(paths.goals);
+  const origManifest = buildDesignManifest(paths, config, origGoals);
+  const origProtected = resolveProtectedPaths(paths, config, origGoals);
+  const branch = gitOut(dir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const preSnap = snapshotProtectedDocs(dir, origProtected);
+  const preRef = createCheckpoint(dir, 'D01', 'pre', { preserveHeadFor: origProtected, captureIndex: true })!;
+
+  // Remove spec.md from GOALS.md designDocs while spec.md remains dirty in the working tree!
+  writeFileSync(join(dir, 'docs', 'GOALS.md'), goalsWithSpec.replace('  - spec.md\n', ''));
+  writeFileSync(join(dir, 'spec.md'), '# Operator Uncommitted Spec Draft\n');
+
+  const seedStore = openStore(paths);
+  try {
+    seedStore.createRun({ id: 'seed-r1', pid: 999999, mode: 'goals', status: 'stopped' });
+    seedStore.upsertTask({
+      id: 'D01',
+      taskSet: 'default',
+      modeScope: 'goals',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      title: 'Prior task',
+      status: 'running',
+      preTaskRef: preRef.ref,
+      branch,
+      preProtectedSnapshotJson: JSON.stringify(preSnap),
+      planningGoalsSha256: origGoals.sha256,
+      planningDesignSha256: origManifest.sha256,
+    });
+  } finally {
+    seedStore.close();
+  }
+
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'Ready for signoff after replan.',
+    goalStatuses: [{ id: 'G01', status: 'met', evidence: 'ready', remaining: '' }],
+    gaps: [],
+    lookahead: [],
+  }));
+
+  const { log } = makeSilentLogger();
+  // First run with --replan: supersedes D01 and blocks waiting for G01/signoff (computing nonProtectedTreeSha excluding dirty spec.md).
+  const code1 = await cliMain(['run', '--root', dir, '--replan', '--foreground']);
+  assert.equal(code1, 2, 'must block waiting for human approval on G01/signoff');
+
+  // approveCommand MUST compute the EXACT SAME effective protected paths (excluding dirty spec.md)!
+  const approveExit = approveCommand(paths, 'G01', 'signoff', { approver: 'dan', config, log });
+  assert.equal(approveExit, 0);
+
+  // Resume: MUST accept the approval and exit 0 while keeping dirty spec.md untouched!
+  const code2 = await cliMain(['run', '--root', dir, '--foreground']);
+  assert.equal(code2, 0, 'run after approveCommand must succeed even with dirty previously-protected spec.md');
+  assert.equal(readFileSync(join(dir, 'spec.md'), 'utf8'), '# Operator Uncommitted Spec Draft\n');
+});
+
+// ── 19. P2 #4 E2E: Unmetered sessions surface warnings & are bounded by limits.maxSessionsPerRun ──
+test('P2 #4 E2E: unmetered sessions emit unmetered_usage warnings and halt cleanly under limits.maxSessionsPerRun', async () => {
+  const dir = tempDir('symphony-goals-ceilings-');
+  writeGoalsRepo(dir, {
+    advisorEnabled: false,
+    codeReviewCadence: 'off',
+    artPassCadence: 'off',
+    extraConfig: `limits:\n  maxCostUsdPerRun: 5\n  maxSessionsPerRun: 2`,
+    goalsMd: `# Goals\n\n## Goals\n\n### G01 [must] Feature\nBuild src/app.ts.\n`,
+  });
+
+  // Unmetered fake fixture (no total_cost_usd field, only usage tokens — just like Codex!).
+  const writeUnmeteredFixture = (name: string, text: string) => {
+    const fdir = join(dir, '.symphony', 'fixtures');
+    mkdirSync(fdir, { recursive: true });
+    writeFileSync(join(fdir, name), JSON.stringify({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      result: text,
+      usage: { input_tokens: 1200, output_tokens: 300 },
+    }) + '\n');
+  };
+
+  writeUnmeteredFixture('gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Build src/app.ts',
+    goalStatuses: [{ id: 'G01', status: 'unmet', evidence: 'missing', remaining: 'build' }],
+    gaps: [{ key: 'build-app', goalIds: ['G01'], severity: 'high', summary: 'missing app' }],
+    nextTask: {
+      title: 'Build app',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      gapKey: 'build-app',
+      recommendedRole: 'workhorse',
+      addressesFindings: [],
+      verifyProfiles: [],
+      suggestedChecks: [],
+      selectionRationale: 'Highest-value remaining step for active goal.',
+      alternativesDeferred: 'No other actionable higher-priority gaps remain.',
+      specMarkdown: '# D01\n## Goal\nCreate src/app.ts.\n\n## Scope\nWrite src/app.ts.\n\n## Done when\nVerify passes.\n',
+    },
+    lookahead: [],
+  }));
+  writeUnmeteredFixture('D01.ralph_start.jsonl', JSON.stringify({ recommendedRole: 'workhorse', brief: 'Build', subtasks: [], sliceComplete: false }));
+  writeUnmeteredFixture('D01.execution.jsonl', 'Done.\nSYMPHONY_RESULT\nstatus: done\nsummary: done\nEND_SYMPHONY_RESULT');
+
+  const code = await cliMain(['run', '--root', dir, '--foreground']);
+  assert.equal(code, 3, 'run must halt with exit 3 (budget) when limits.maxSessionsPerRun=2 is reached by unmetered sessions');
+
+  const paths = resolvePaths(dir);
+  const store = openStore(paths);
+  try {
+    const run = store.latestRun()!;
+    assert.equal(run.halt_category, 'budget');
+    assert.match(run.halt_reason ?? '', /maxSessionsPerRun/i);
+    const events = store.listEvents({ runId: run.id, limit: 50 });
+    assert.ok(events.some((e) => e.type === 'unmetered_usage'), 'must record unmetered_usage warning when cost_usd is missing under maxCostUsdPerRun');
+    const sessions = store.listSessions({ runId: run.id });
+    assert.equal(sessions.length, 2, 'execution must stop once maxSessionsPerRun=2 is hit');
+  } finally {
+    store.close();
+  }
+});
+
+// ── 20. P2 #5 E2E: Verification context refreshes after each task so Gap Analysis #2 sees post-D01 verify results ──
+test('P2 #5 E2E: subsequent Gap Analysis receives refreshed post-task verification evidence instead of stale Cycle 1 baseline', async () => {
+  const dir = tempDir('symphony-goals-refresh-verify-');
+  const checkCmd = `${JSON.stringify(process.execPath)} -e "process.exit(require('fs').existsSync('src/ready.txt') ? 0 : 1)"`;
+  writeGoalsRepo(dir, {
+    advisorEnabled: false,
+    codeReviewCadence: 'off',
+    artPassCadence: 'off',
+    verifyCommand: checkCmd,
+    goalsMd: `# Goals\n\n## Goals\n\n### G01 [must] Create ready marker\nCreate src/ready.txt so verification passes.\n`,
+  });
+
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Create src/ready.txt so baseline verify turns green',
+    goalStatuses: [{ id: 'G01', status: 'unmet', evidence: 'baseline verify failing because src/ready.txt missing', remaining: 'create src/ready.txt' }],
+    gaps: [{ key: 'create-ready', goalIds: ['G01'], severity: 'high', summary: 'src/ready.txt missing' }],
+    nextTask: {
+      title: 'Create src/ready.txt',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      gapKey: 'create-ready',
+      recommendedRole: 'workhorse',
+      addressesFindings: [],
+      verifyProfiles: [],
+      suggestedChecks: [],
+      selectionRationale: 'Highest-value remaining step for active goal.',
+      alternativesDeferred: 'No other actionable higher-priority gaps remain.',
+      specMarkdown: '# D01\n## Goal\nCreate src/ready.txt.\n\n## Scope\nWrite src/ready.txt.\n\n## Done when\nsrc/ready.txt exists and verify exits 0.\n',
+    },
+    lookahead: [],
+  }));
+  writeStandardTaskFixtures(dir, 'D01', { writePath: 'src/ready.txt', writeContent: 'ready\n' });
+  writeFakeFixture(dir, 'gap_2.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'Post-D01 verify is green and src/ready.txt exists.',
+    goalStatuses: [{ id: 'G01', status: 'met', evidence: 'src/ready.txt created and verify passed', remaining: '' }],
+    gaps: [],
+    lookahead: [],
+  }));
+
+  const paths = resolvePaths(dir);
+  const { config } = loadConfig(paths);
+  const store = openStore(paths);
+  try {
+    store.createRun({ id: 'run-refresh-1', pid: process.pid, mode: 'goals', status: 'running' });
+    const { log } = makeSilentLogger();
+    const res = await runGoalLoop({ paths, config, store, runId: 'run-refresh-1', taskSet: 'default', log });
+    assert.equal(res.exitCode, 0, `expected exit 0, got ${res.exitCode}: ${res.reason}`);
+
+    const gapSessions = store.listSessions({ runId: 'run-refresh-1' }).filter((s) => s.kind === 'gap_analysis');
+    assert.equal(gapSessions.length, 2);
+    const prompt1 = readFileSync(gapSessions[0].prompt_path!, 'utf8');
+    const prompt2 = readFileSync(gapSessions[1].prompt_path!, 'utf8');
+    assert.match(prompt1, /Initial baseline verify.*fail \(exit 1\)/s, 'gap_1 must see initial failing baseline');
+    assert.match(prompt2, /After D01 \(done.*pass/s, 'gap_2 must see refreshed post-D01 passing verify evidence');
+    assert.doesNotMatch(prompt2, /Initial baseline verify/s, 'gap_2 must NOT show stale Cycle 1 baseline summary');
+  } finally {
+    store.close();
+  }
+});
+
+// ── 21. P1 #1 E2E: Central ceiling enforcement blocks goal_stop_audit (2nd session) under maxSessionsPerRun=1 ──
+test('P1 #1 E2E: maxSessionsPerRun=1 centrally blocks goal_stop_audit after gap_analysis (never runs 2 sessions or exits 0)', async () => {
+  const dir = tempDir('symphony-goals-cap1-');
+  writeGoalsRepo(dir, {
+    advisorEnabled: true,
+    codeReviewCadence: 'off',
+    artPassCadence: 'off',
+    extraConfig: `limits:\n  maxSessionsPerRun: 1`,
+    goalsMd: `# Goals\n\n## Goals\n\n### G01 [must] Ready\nAlready ready for stop audit.\n`,
+  });
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'G01 is met and ready for stop audit.',
+    goalStatuses: [{ id: 'G01', status: 'met', evidence: 'verified ready', remaining: '' }],
+    gaps: [],
+    lookahead: [],
+  }));
+  writeFakeFixture(dir, 'goal_stop_audit.goal_stop_audit.jsonl', 'VERDICT: APPROVED');
+
+  const code = await cliMain(['run', '--root', dir, '--foreground']);
+  assert.equal(code, 3, 'maxSessionsPerRun=1 must halt with exit 3 before launching goal_stop_audit');
+
+  const store = openStore(resolvePaths(dir));
+  try {
+    const run = store.latestRun()!;
+    assert.equal(run.halt_category, 'budget', `expected budget halt, got ${run.halt_category}: ${run.halt_reason}`);
+    assert.match(run.halt_reason ?? '', /maxSessionsPerRun/i);
+    const sessions = store.listSessions({ runId: run.id });
+    assert.equal(sessions.length, 1, `strictly at most 1 session may launch (got ${sessions.map((s) => s.kind).join(', ')})`);
+    assert.equal(sessions[0].kind, 'gap_analysis');
+  } finally {
+    store.close();
+  }
+});
+
+// ── 22. Additional #1 & #2 E2E: Final reviews run BEFORE requesting human approval, AND approval/resume commands preserve CLI overrides ──
+test('Additional #1 & #2 E2E: stop protocol runs code_review before pausing on human approval and preserves --set/--goals/--config/--mode overrides', async () => {
+  const dir = tempDir('symphony-goals-review-before-human-');
+  const customGoals = join(dir, 'docs', 'CUSTOM_GOALS.md');
+  const customCfg = join(dir, 'custom.symphony.yaml');
+  writeGoalsRepo(dir, {
+    advisorEnabled: false,
+    codeReviewCadence: 'every_task',
+    artPassCadence: 'off',
+  });
+  // Write a custom goals file and custom config with a named taskSet `pilot`!
+  writeFileSync(customGoals, `# Custom Goals
+
+## Goals
+
+### G01 [must] Release candidate
+Must pass verify, code review, and human signoff.
+
+\`\`\`symphony-acceptance
+{
+  "version": 2,
+  "criteria": [
+    {
+      "id": "rc_signoff",
+      "text": "Tests pass and lead approves RC",
+      "blocking": true,
+      "gates": [
+        { "kind": "verify", "command": ${JSON.stringify(NODE_PASS)} },
+        { "kind": "human", "approver": "dan" }
+      ]
+    }
+  ]
+}
+\`\`\`
+`);
+  writeFileSync(customCfg, readFileSync(join(dir, '.symphony', 'symphony.config.yaml'), 'utf8') + `\ntaskSets:\n  - name: pilot\n    mode: goals\n`);
+  execFileSync('git', ['-C', dir, 'add', 'docs/CUSTOM_GOALS.md', 'custom.symphony.yaml']);
+  execFileSync('git', ['-C', dir, 'commit', '-qm', 'add custom goals and config']);
+
+  // Cycle 1: Gap 1 says goals_met, but final code_review finds a blocking `high` issue!
+  // Stop protocol MUST run code_review BEFORE asking for human approval and downgrade to CONTINUE!
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'Looks done, running stop checks.',
+    goalStatuses: [{ id: 'G01', status: 'met', evidence: 'baseline verify green', remaining: '' }],
+    gaps: [],
+    lookahead: [],
+  }));
+  writeFakeFixture(dir, 'code_review.code_review.jsonl', JSON.stringify({
+    verdict: 'needs_work',
+    summary: 'Found high bug before human signoff',
+    resolvedFindingKeys: [],
+    newFindings: [{
+      findingKey: 'bug-before-signoff',
+      severity: 'high',
+      category: 'correctness',
+      title: 'Fix edge case before signoff',
+      detail: 'Must fix edge case before human approval',
+      files: ['README.md'],
+      recommendation: 'Patch src/fix.ts',
+    }],
+  }));
+  // Cycle 2: Gap 2 fixes the finding via D01, then D01 code_review is clean, then Gap 3 says goals_met -> NOW blocks for human approval!
+  writeFakeFixture(dir, 'gap_2.gap_analysis.jsonl', JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Fix blocking review finding before asking human to sign off.',
+    goalStatuses: [{ id: 'G01', status: 'partial', evidence: 'open blocking finding bug-before-signoff', remaining: 'fix bug' }],
+    gaps: [{ key: 'bug-before-signoff', goalIds: ['G01'], severity: 'high', summary: 'fix edge case' }],
+    nextTask: {
+      title: 'Fix edge case before signoff',
+      origin: 'code_review',
+      goalIds: ['G01'],
+      gapKey: 'bug-before-signoff',
+      recommendedRole: 'workhorse',
+      addressesFindings: ['bug-before-signoff'],
+      verifyProfiles: [],
+      suggestedChecks: [],
+      selectionRationale: 'Blocking review finding must be fixed before human signoff.',
+      alternativesDeferred: 'None — only remaining blocker.',
+      specMarkdown: '## Goal\nFix edge case in src/fix.ts.\n\n## Scope\nAdd src/fix.ts.\n\n## Done when\nVerify passes and finding is resolved.\n',
+    },
+    lookahead: [],
+  }));
+  writeStandardTaskFixtures(dir, 'D01', { writePath: 'src/fix.ts', writeContent: 'export const fixed = true;\n' });
+  writeFakeFixture(dir, 'gap_3.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'Blocking finding fixed; ready for final review + human signoff.',
+    goalStatuses: [{ id: 'G01', status: 'met', evidence: 'src/fix.ts landed', remaining: '' }],
+    gaps: [],
+    lookahead: [],
+  }));
+  writeFakeFixture(dir, 'D01.code_review.jsonl', JSON.stringify({
+    verdict: 'clean',
+    summary: 'Edge case fixed cleanly.',
+    resolvedFindingKeys: ['bug-before-signoff'],
+    newFindings: [],
+  }));
+
+  const code1 = await cliMain([
+    'run', '--root', dir, '--set', 'pilot', '--goals', customGoals, '--config', customCfg, '--mode', 'goals', '--foreground',
+  ]);
+  assert.equal(code1, 2, 'must fix code_review finding autonomously first, then pause for human approval once clean');
+
+  const paths = resolvePaths(dir, { goals: customGoals });
+  const store = openStore(paths);
+  try {
+    // D01 MUST have executed (proving Gap 1 downgraded to CONTINUE on blocking code_review instead of pausing on human approval first!).
+    assert.equal(store.getTask('D01', 'pilot')?.status, 'done', 'blocking code_review finding must be fixed before pausing on human approval');
+    const handoff = store.listNotes({ taskSet: 'pilot', category: 'handoff', limit: 10 })
+      .find((n) => /Pending human approvals/i.test(n.title));
+    assert.ok(handoff, 'must record batched pending human approval handoff after reviews are clean');
+    assert.match(handoff.content, /--set pilot/, 'generated approve/resume commands must preserve --set');
+    assert.match(handoff.content, /--goals /, 'generated approve/resume commands must preserve --goals');
+    assert.match(handoff.content, /--config /, 'generated approve/resume commands must preserve --config');
+    assert.match(handoff.content, /symphony run .*--mode goals/, 'generated resume command must preserve --mode');
+  } finally {
+    store.close();
+  }
+});
+
+// ── 23. Additional #3 E2E: Persisted selection_context survives interrupted-task recovery and reaches Advisor pre-review ──
+test('Additional #3 E2E: selectionRationale and alternativesDeferred persist in SQLite and reach Advisor pre-review on task recovery', async () => {
+  const dir = tempDir('symphony-goals-selection-persist-');
+  writeGoalsRepo(dir, {
+    advisorEnabled: true,
+    codeReviewCadence: 'off',
+    artPassCadence: 'off',
+    goalsMd: `# Goals\n\n## Goals\n\n### G01 [must] Core module\nCreate src/core.ts.\n`,
+  });
+
+  const paths = resolvePaths(dir);
+  const { config } = loadConfig(paths);
+  const goalsDoc = loadGoalsDoc(paths.goals);
+  const manifest = buildDesignManifest(paths, config, goalsDoc);
+
+  // Seed an interrupted pending task D01 with persisted selection_context (simulating crash right after synthesis).
+  const seed = openStore(paths);
+  try {
+    seed.upsertTask({
+      id: 'D01',
+      taskSet: 'default',
+      modeScope: 'goals',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      title: 'Recovered D01',
+      status: 'pending',
+      specMarkdown: '## Goal\nCreate src/core.ts.\n\n## Scope\nWrite src/core.ts.\n\n## Done when\nVerify passes.\n',
+      selectionContext: 'Why highest-value next action: Unblocks every downstream module.\nAlternatives deferred: Deferred polish until core lands.',
+      planningGoalsSha256: goalsDoc.sha256,
+      planningDesignSha256: manifest.sha256,
+    });
+  } finally {
+    seed.close();
+  }
+
+  writeStandardTaskFixtures(dir, 'D01', { writePath: 'src/core.ts', writeContent: 'export const core = 1;\n' });
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'Recovered D01 satisfied G01.',
+    goalStatuses: [{ id: 'G01', status: 'met', evidence: 'src/core.ts landed', remaining: '' }],
+    gaps: [],
+    lookahead: [],
+  }));
+  writeFakeFixture(dir, 'goal_stop_audit.goal_stop_audit.jsonl', 'VERDICT: APPROVED');
+
+  const store = openStore(paths);
+  try {
+    store.createRun({ id: 'run-sel-1', pid: process.pid, mode: 'goals', status: 'running' });
+    const { log } = makeSilentLogger();
+    const res = await runGoalLoop({ paths, config, store, runId: 'run-sel-1', taskSet: 'default', log });
+    assert.equal(res.exitCode, 0, `expected exit 0, got ${res.exitCode}: ${res.reason}`);
+
+    const preSess = store.listSessions({ runId: 'run-sel-1' }).find((s) => s.kind === 'advisor_pre');
+    assert.ok(preSess?.prompt_path, 'advisor_pre session must have recorded prompt');
+    const prePrompt = readFileSync(preSess.prompt_path, 'utf8');
+    assert.match(prePrompt, /Unblocks every downstream module/, 'recovered task selectionRationale must reach Advisor pre-review');
+    assert.match(prePrompt, /Deferred polish until core lands/, 'recovered task alternativesDeferred must reach Advisor pre-review');
+  } finally {
+    store.close();
+  }
+});
+
+// ── 24. Final correction #1 E2E: Built CLI approval receipt always generates goals-mode resume command even when config defaults to roadmap ──
+test('Final correction #1 E2E: built CLI goal approval receipt generates goals-mode resume command when execution.mode defaults to roadmap', () => {
+  const dir = tempDir('symphony-goals-resume-mode-');
+  const distCli = join(import.meta.dirname, '..', 'dist', 'cli.js');
+  writeGoalsRepo(dir, {
+    advisorEnabled: false,
+    codeReviewCadence: 'off',
+    artPassCadence: 'off',
+    goalsMd: `# Goals
+
+## Goals
+
+### G01 [must] Release signoff
+Needs human approval.
+
+\`\`\`symphony-acceptance
+{
+  "version": 2,
+  "criteria": [
+    {
+      "id": "signoff",
+      "text": "Lead approves release",
+      "blocking": true,
+      "gates": [
+        { "kind": "verify", "command": ${JSON.stringify(NODE_PASS)} },
+        { "kind": "human", "approver": "dan" }
+      ]
+    }
+  ]
+}
+\`\`\`
+`,
+  });
+  // Switch default config to `execution.mode: roadmap` AND add a roadmap task T01 (with NO fixtures)
+  // so accidentally resuming in roadmap mode would fail immediately!
+  const cfgPath = join(dir, '.symphony', 'symphony.config.yaml');
+  writeFileSync(cfgPath, readFileSync(cfgPath, 'utf8').replace('mode: goals', 'mode: roadmap'));
+  mkdirSync(join(dir, 'docs', 'tasks'), { recursive: true });
+  writeFileSync(join(dir, 'docs', 'ROADMAP.md'), '# Roadmap\n\n## Phase 1\n\n- [ ] T01 — Roadmap task → [tasks/01-task.md](tasks/01-task.md)\n');
+  writeFileSync(join(dir, 'docs', 'tasks', '01-task.md'), '# T01\nRoadmap task should never run.\n');
+  execFileSync('git', ['-C', dir, 'add', 'docs/ROADMAP.md', 'docs/tasks/01-task.md']);
+  execFileSync('git', ['-C', dir, 'commit', '-qm', 'add roadmap alongside goals']);
+
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'G01 ready for human signoff.',
+    goalStatuses: [{ id: 'G01', status: 'met', evidence: 'verified ready', remaining: '' }],
+    gaps: [],
+    lookahead: [],
+  }));
+
+  const parseShellArgs = (cmd: string): string[] => {
+    const out: string[] = [];
+    const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(cmd)) !== null) out.push(m[1] ?? m[2] ?? m[3]);
+    return out;
+  };
+
+  // Step 1: Run built CLI in goals mode -> exits 2 awaiting human approval and writes exact approve command.
+  let step1Status = 0;
+  try {
+    execFileSync(process.execPath, [distCli, 'run', '--mode', 'goals', '--foreground'], { cwd: dir, encoding: 'utf8', stdio: 'pipe' });
+  } catch (e) {
+    step1Status = (e as { status?: number }).status ?? 1;
+  }
+  assert.equal(step1Status, 2, 'initial goals run must exit 2 awaiting human approval');
+
+  const paths = resolvePaths(dir);
+  let approveCmdLine = '';
+  const store1 = openStore(paths);
+  try {
+    const handoff = store1.listNotes({ taskSet: 'default', category: 'handoff', limit: 5 })
+      .find((n) => /Pending human approvals/i.test(n.title));
+    assert.ok(handoff, 'pending human approval handoff note must be recorded');
+    const approveMatch = /run `(symphony approve [^`]+)`/.exec(handoff.content);
+    assert.ok(approveMatch, `expected generated approve command in handoff: ${handoff.content}`);
+    approveCmdLine = approveMatch[1];
+    assert.match(handoff.content, /Then resume with `symphony run --mode goals`/, 'handoff resume instruction must include --mode goals');
+  } finally {
+    store1.close();
+  }
+
+  // Step 2: Execute the EXACT generated `symphony approve ...` command via built CLI and capture its receipt!
+  const approveArgs = parseShellArgs(approveCmdLine).slice(1); // strip leading "symphony"
+  const approveOut = execFileSync(process.execPath, [distCli, ...approveArgs], { cwd: dir, encoding: 'utf8', stdio: 'pipe' });
+  const resumeMatch = /re-run `(symphony run[^`]*)`/.exec(approveOut);
+  assert.ok(resumeMatch, `approval receipt must print exact resume command; got:\n${approveOut}`);
+  const resumeCmdLine = resumeMatch[1];
+  assert.match(resumeCmdLine, /--mode goals\b/, `goal approval receipt MUST explicitly specify --mode goals; got: ${resumeCmdLine}`);
+
+  // Step 3: Follow the EXACT generated resume command (+ --foreground) via built CLI -> must resume goals mode and exit 0!
+  const resumeArgs = [...parseShellArgs(resumeCmdLine).slice(1), '--foreground'];
+  execFileSync(process.execPath, [distCli, ...resumeArgs], { cwd: dir, encoding: 'utf8', stdio: 'pipe' });
+
+  const store2 = openStore(paths);
+  try {
+    const latestRun = store2.latestRun()!;
+    assert.equal(latestRun.mode, 'goals', 'resumed run must execute in goals mode, not roadmap mode');
+    assert.equal(latestRun.status, 'done');
+    assert.ok(latestRun.goals_approved_tree_sha, 'resumed goals run must confirm GOALS_MET');
+    assert.equal(store2.getTask('T01', 'default'), undefined, 'roadmap task T01 must never have been executed');
+  } finally {
+    store2.close();
   }
 });

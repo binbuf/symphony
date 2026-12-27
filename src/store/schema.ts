@@ -389,11 +389,16 @@ CREATE INDEX IF NOT EXISTS idx_review_findings_open
   ON review_findings(task_set, status, severity);
 `;
 
+const TASK_SELECTION_CONTEXT_SCHEMA = `
+ALTER TABLE tasks ADD COLUMN selection_context TEXT;
+`;
+
 export const MIGRATIONS: Migration[] = [
   { version: 1, name: 'core-schema', sql: CORE_SCHEMA },
   { version: 2, name: 'fts5-search', sql: FTS_SCHEMA },
   { version: 3, name: 'task-branch', sql: TASK_BRANCH_SCHEMA },
   { version: 4, name: 'goal-driven-mode', sql: GOAL_DRIVEN_SCHEMA },
+  { version: 5, name: 'task-selection-context', sql: TASK_SELECTION_CONTEXT_SCHEMA },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

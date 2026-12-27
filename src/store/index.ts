@@ -108,6 +108,7 @@ export interface TaskRow {
   goal_ids_json: string;
   goalIds: string[];
   spec_markdown: string | null;
+  selection_context: string | null;
   verify_profiles_json: string;
   verifyProfiles: string[];
   cycle_num: number | null;
@@ -496,6 +497,7 @@ function hydrateTask(row: Row): TaskRow {
     goal_ids_json,
     goalIds: stringArray(goal_ids_json),
     spec_markdown: optStr(row.spec_markdown),
+    selection_context: optStr(row.selection_context),
     verify_profiles_json,
     verifyProfiles: stringArray(verify_profiles_json),
     cycle_num: row.cycle_num === null || row.cycle_num === undefined ? null : Number(row.cycle_num),
@@ -827,6 +829,8 @@ export class SymphonyStore {
     goal_ids_json?: string;
     specMarkdown?: string | null;
     spec_markdown?: string | null;
+    selectionContext?: string | null;
+    selection_context?: string | null;
     verifyProfiles?: string[];
     verify_profiles_json?: string;
     cycleNum?: number | null;
@@ -893,6 +897,7 @@ export class SymphonyStore {
         origin = ?,
         goal_ids_json = ?,
         spec_markdown = COALESCE(?, spec_markdown),
+        selection_context = COALESCE(?, selection_context),
         verify_profiles_json = ?,
         cycle_num = COALESCE(?, cycle_num),
         gap_key = COALESCE(?, gap_key),
@@ -925,6 +930,7 @@ export class SymphonyStore {
         origin,
         goalIdsJson,
         input.specMarkdown ?? input.spec_markdown ?? null,
+        input.selectionContext ?? input.selection_context ?? null,
         verifyProfilesJson,
         input.cycleNum ?? input.cycle_num ?? null,
         input.gapKey ?? input.gap_key ?? null,
@@ -957,19 +963,20 @@ export class SymphonyStore {
       );
     } else {
       this.db.prepare(`INSERT INTO tasks
-        (id, task_set, mode_scope, origin, goal_ids_json, spec_markdown, verify_profiles_json, cycle_num, gap_key,
+        (id, task_set, mode_scope, origin, goal_ids_json, spec_markdown, selection_context, verify_profiles_json, cycle_num, gap_key,
          planning_goals_sha256, planning_design_sha256, pre_protected_snapshot_json, finalizing_tree_sha,
          finalizing_non_protected_tree_sha, final_commit_tree_sha, final_non_protected_tree_sha,
          parent_id, phase, title, sort_order, status, assigned_role, human_override_json,
          implementation_plan, branch, task_file, base_sha, pre_task_ref, checkpoint_ref, approved_tree_sha,
          final_commit_sha, summary, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
         input.id,
         taskSet,
         modeScope,
         origin,
         goalIdsJson,
         input.specMarkdown ?? input.spec_markdown ?? null,
+        input.selectionContext ?? input.selection_context ?? null,
         verifyProfilesJson,
         input.cycleNum ?? input.cycle_num ?? null,
         input.gapKey ?? input.gap_key ?? null,
@@ -1029,7 +1036,7 @@ export class SymphonyStore {
 
   updateTask(id: string, taskSet: string, patch: Record<string, unknown>): void {
     const allowed = new Set([
-      'mode_scope', 'origin', 'goal_ids_json', 'spec_markdown', 'verify_profiles_json', 'cycle_num', 'gap_key',
+      'mode_scope', 'origin', 'goal_ids_json', 'spec_markdown', 'selection_context', 'verify_profiles_json', 'cycle_num', 'gap_key',
       'planning_goals_sha256', 'planning_design_sha256', 'pre_protected_snapshot_json',
       'finalizing_tree_sha', 'finalizing_non_protected_tree_sha', 'final_commit_tree_sha', 'final_non_protected_tree_sha',
       'parent_id', 'phase', 'title', 'sort_order', 'status', 'assigned_role', 'human_override_json',

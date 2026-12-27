@@ -3,12 +3,13 @@ import { confirmTreeExit, terminateWindowsTree } from '../process-tree.js';
 import { spawn, spawnSync } from 'node:child_process';
 import { basename, join } from 'node:path';
 import { assertAuxiliaryReadOnly } from '../advisor/index.js';
+import { RunCeilingError } from '../agent-session.js';
 import { runAgentSession } from '../agent-session.js';
 import { assertValidModelCatalog } from '../catalog.js';
 import type { CliOverrides, Config } from '../config.js';
 import { loadConfig } from '../config.js';
 import { createCheckpoint, currentBranch, dirtyFiles, gitAvailable, gitToplevel, headSha, reconcileStaleIndexLock, resolveBaselineRef, restoreCheckpoint } from '../git.js';
-import { loadGoalsDoc, resolveExecutionMode, resolveProtectedPaths, runGoalLoop } from '../goals/index.js';
+import { loadGoalsDoc, resolveEffectiveProtectedPaths, resolveExecutionMode, runGoalLoop } from '../goals/index.js';
 import { fireHook } from '../hooks.js';
 import type { Logger } from '../logger.js';
 import { notifySlack, slackProject } from '../slack.js';
@@ -107,7 +108,7 @@ export async function reconcileOrphans(
     if (run.mode === 'goals') {
       let parsedGoals;
       try { parsedGoals = loadGoalsDoc(paths.goals, { maxBytes: config.goals.maxGoalsBytes }); } catch { /* fallback to config paths */ }
-      protectedPaths = resolveProtectedPaths(paths, config, parsedGoals);
+      protectedPaths = resolveEffectiveProtectedPaths(paths, config, store, run.task_set, parsedGoals);
     }
     const deferToReplan = run.mode === 'goals' && opts.replan === true;
     for (const id of tasks) {
@@ -389,6 +390,11 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
       };
       result = mode === 'goals' ? await runGoalLoop(loopOpts) : await runRalphLoop(loopOpts);
     } catch (e) {
+      if (e instanceof RunCeilingError) {
+        store.updateRun(runId, { status: 'halted', halt_category: 'budget', halt_reason: e.message, ended_at: nowIso(), exit_code: 3 });
+        store.addEvent({ runId, taskSet, taskId: e.taskId ?? null, type: 'halt', level: 'error', message: `budget: ${e.message}` });
+        return 3;
+      }
       if (e instanceof UsageError) {
         store.updateRun(runId, { status: 'error', halt_category: 'preflight', halt_reason: e.message, ended_at: nowIso(), exit_code: e.exitCode });
         store.addEvent({ runId, taskSet, type: 'error', level: 'error', message: e.message });

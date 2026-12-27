@@ -333,11 +333,11 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (cmd === 'approve') {
     if (v.global === true) {
-      return approveCommand(paths, '__goals_global__', positionals[1], { approver: v.by, note: v.note, global: true, config, log, taskSet: v.set });
+      return approveCommand(paths, '__goals_global__', positionals[1], { approver: v.by, note: v.note, global: true, config, log, taskSet: v.set, cli });
     }
     const id = positionals[1];
     if (!id) throw new UsageError('approve: give a task/goal id or --global, e.g. symphony approve T05 [criterion] --by "name" or symphony approve G01 [criterion]');
-    return approveCommand(paths, id, positionals[2], { approver: v.by, note: v.note, config, log, taskSet: v.set });
+    return approveCommand(paths, id, positionals[2], { approver: v.by, note: v.note, config, log, taskSet: v.set, cli });
   }
   if (cmd === 'attention') {
     return attentionCommand(paths, log, v.json === true, v.set ?? 'default');

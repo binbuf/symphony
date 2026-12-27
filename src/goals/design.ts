@@ -2,7 +2,9 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import type { Config } from '../config.js';
+import { dirtyFiles, type ProtectedSnapshot } from '../git.js';
 import { rel, type Paths } from '../paths.js';
+import type { SymphonyStore, TaskRow } from '../store/index.js';
 import type { ParsedGoalsDoc } from './parser.js';
 
 export interface DesignDocEntry {
@@ -72,6 +74,90 @@ export function resolveProtectedPaths(paths: Paths, config: Config, goalsDoc?: P
     if (clean) out.add(clean);
   }
   return [...out].sort();
+}
+
+export function parsePersistedSnapshot(raw: string | null | undefined): ProtectedSnapshot | undefined {
+  if (!raw) return undefined;
+  try { return JSON.parse(raw) as ProtectedSnapshot; } catch { return undefined; }
+}
+
+/**
+ * Union of current protected paths and all paths/files persisted in a task's pre-task protected
+ * snapshot. Ensures recovery (`--replan`, crash recovery, failure isolation) never overwrites or
+ * unstages edits to a doc that was protected when the task started even if it was later removed
+ * from `designDocs`.
+ */
+export function unionProtectedPaths(currentProtected: string[], preProtected?: ProtectedSnapshot): string[] {
+  const merged = new Set<string>();
+  const add = (p: string) => {
+    const n = p.replace(/\\/g, '/').replace(/^\.?\//, '').replace(/\/+$/, '');
+    if (n) merged.add(n);
+  };
+  for (const p of currentProtected) add(p);
+  if (preProtected) {
+    for (const p of preProtected.paths ?? []) add(p);
+    for (const p of Object.keys(preProtected.entries ?? {})) add(p);
+  }
+  const sorted = [...merged].sort();
+  return sorted.filter((p) => !sorted.some((other) => other !== p && p.startsWith(`${other}/`)));
+}
+
+/**
+ * Return dirty (staged, unstaged, or untracked) repository paths that were protected in any prior
+ * task's persisted `pre_protected_snapshot_json`. Keeping these paths protected until the operator
+ * commits or reverts them prevents subsequent tasks (e.g. after `--replan` when a doc is removed
+ * from `designDocs`) from sweeping the operator's working draft into HEAD or clobbering their
+ * separately staged index entry.
+ */
+export function collectDirtyPreviouslyProtectedPaths(
+  root: string,
+  tasks: Pick<TaskRow, 'pre_protected_snapshot_json'>[],
+): string[] {
+  const historical = new Set<string>();
+  const addHist = (p: string) => {
+    const n = p.replace(/\\/g, '/').replace(/^\.?\//, '').replace(/\/+$/, '');
+    if (n) historical.add(n);
+  };
+  for (const t of tasks) {
+    const snap = parsePersistedSnapshot(t.pre_protected_snapshot_json);
+    if (!snap) continue;
+    for (const p of snap.paths ?? []) addHist(p);
+    for (const p of Object.keys(snap.entries ?? {})) addHist(p);
+  }
+  if (!historical.size) return [];
+  const histList = [...historical];
+  const matchesHistorical = (file: string): boolean =>
+    histList.some((p) => file === p || file.startsWith(`${p}/`));
+
+  const sticky = new Set<string>();
+  for (const line of dirtyFiles(root)) {
+    const raw = line.slice(3).trim();
+    const parts = raw.includes(' -> ') ? raw.split(' -> ') : [raw];
+    for (const part of parts) {
+      const f = part.trim().replace(/^"|"$/g, '').replace(/\\/g, '/').replace(/^\.?\//, '').replace(/\/+$/, '');
+      if (!f || f === '.symphony' || f.startsWith('.symphony/') || f === '.stop') continue;
+      if (matchesHistorical(f)) sticky.add(f);
+    }
+  }
+  return [...sticky].sort();
+}
+
+/**
+ * Shared effective protected-path resolution used by BOTH the Goal-Driven execution loop AND
+ * `symphony approve` (plus daemon recovery). Returns the union of currently configured protected
+ * planning paths and any still-dirty paths that were protected during prior goal-mode tasks.
+ */
+export function resolveEffectiveProtectedPaths(
+  paths: Paths,
+  config: Config,
+  store: Pick<SymphonyStore, 'listTasks'>,
+  taskSet: string,
+  goalsDoc?: ParsedGoalsDoc,
+): string[] {
+  const current = resolveProtectedPaths(paths, config, goalsDoc);
+  const goalTasks = store.listTasks(taskSet, { modeScope: 'goals' });
+  const stickyDirty = collectDirtyPreviouslyProtectedPaths(paths.root, goalTasks);
+  return unionProtectedPaths([...current, ...stickyDirty]);
 }
 
 /** Discover `docs/design/**` and configured extra design docs and compute a deterministic SHA-256 manifest. */

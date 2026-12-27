@@ -135,8 +135,9 @@ manages start/finish boundaries, bounded slices, tracked subtasks (`T05.1`, …)
 pending tasks only, and SQLite knowledge notes/handoffs. Context Packs are assembled just in time
 from SQLite (`decisions`, `knowledge_notes`, `steering`) under `context.memoryBudgetChars`.
 
-**Advisor mode** pairs an Author LLM with a read-only Advisor LLM for pre-execution plan review and
-post-execution verification. Post-review diffs `taskBaseSha..candidateTree` (in `checkpointMode: ref`
+**Advisor mode** pairs an Author LLM with a read-only Advisor LLM for pre-execution plan review
+(requiring mutual `AUTHOR_STATUS: SATISFIED` + Advisor `VERDICT: APPROVED` on the same draft hash)
+and post-execution verification. Post-review diffs `taskBaseSha..candidateTree` (in `checkpointMode: ref`
 this is the checkpoint ref tree, never an empty `..HEAD`), binds approval to `approved_tree_sha`, and
 invalidates approval if any file or ref drifts before final commit.
 
@@ -202,11 +203,13 @@ How it works:
    task.
 5. **Multi-Gate Stop Protocol & convergence**: `GOALS_MET` succeeds only when all `must` goals are
    explicitly `met` with evidence, deterministic verification and `GOALS.md` `version: 2` JSON
-   acceptance gates pass (with human approvals bound to `(nonProtectedTreeSha, evidenceHash,
+   acceptance gates pass (with batched human approvals bound to `(nonProtectedTreeSha, evidenceHash,
    goalsSha256, designManifestSha256)` via `symphony approve G01 <criterion>` / `--global`), required
    review passes cover the current tree with zero open blocking findings, and the read-only Advisor
-   Stop Audit returns `APPROVED`. Semantic progress (`ProgressVector`), A→B→A tree oscillation, and
-   independent stop-attempt caps prevent infinite loops.
+   Stop Audit returns `APPROVED`. Regression-aware semantic progress (`ProgressVector`), A→B→A tree
+   oscillation, independent stop-attempt caps, and provider-independent execution ceilings
+   (`limits.maxSessionsPerRun`, `limits.maxTokensPerRun` for unmetered providers such as Codex)
+   prevent runaway loops.
 
 Roadmap mode (`execution.mode: roadmap`, the default) remains fully isolated by `mode_scope`.
 

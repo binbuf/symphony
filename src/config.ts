@@ -167,6 +167,8 @@ export interface GitConfig {
 
 export interface LimitsConfig {
   maxTasksPerRun: number;
+  maxSessionsPerRun: number;
+  maxTokensPerRun: number;
   maxCostUsdPerRun: number;
   maxCostUsdPerTask: number;
   maxMinutesPerTask: number;
@@ -408,6 +410,8 @@ export const DEFAULTS: Config = {
   },
   limits: {
     maxTasksPerRun: 0,
+    maxSessionsPerRun: 0,
+    maxTokensPerRun: 0,
     maxCostUsdPerRun: 0,
     maxCostUsdPerTask: 0,
     maxMinutesPerTask: 0,
@@ -633,6 +637,8 @@ const gitSchema = z.strictObject({
 
 const limitsSchema = z.strictObject({
   maxTasksPerRun: nonNegInt.optional(),
+  maxSessionsPerRun: nonNegInt.optional(),
+  maxTokensPerRun: nonNegInt.optional(),
   maxCostUsdPerRun: nonNeg.optional(),
   maxCostUsdPerTask: nonNeg.optional(),
   maxMinutesPerTask: nonNeg.optional(),

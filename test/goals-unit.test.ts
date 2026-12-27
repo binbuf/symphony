@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { criterionEvidenceHash, type AcceptanceCriterion, type GateResult } from '../src/acceptance.js';
 import { assertAuxiliaryReadOnly, assertGoalModeConfig } from '../src/advisor/index.js';
 import { DEFAULTS, loadConfig } from '../src/config.js';
 import {
@@ -20,15 +21,20 @@ import {
 } from '../src/git.js';
 import {
   buildDesignManifest,
+  computeProgressVector,
   enqueuePostTaskReviewsInTx,
+  evaluateProgress,
   hasDeterministicStopVerification,
+  hasSemanticProgress,
   isArtPassApplicable,
   loadGoalsDoc,
   parseAndValidateGapResponse,
   parseGoalsDoc,
+  progressStateKey,
   resolveExecutionMode,
   resolveGoalVerifyPlan,
   resolveProtectedPaths,
+  validateTaskSpecMarkdown,
 } from '../src/goals/index.js';
 import { resolvePaths } from '../src/paths.js';
 import { validatePivotProposal } from '../src/ralph/pivot.js';
@@ -579,7 +585,9 @@ test('parseAndValidateGapResponse enforces strict 1:1 goal bijection, forbids mu
       addressesFindings: [],
       verifyProfiles: ['unit'],
       suggestedChecks: [],
-      specMarkdown: '# Do G01',
+      selectionRationale: 'Unblocks core G01 milestone first.',
+      alternativesDeferred: 'G02 and G03 depend on core module.',
+      specMarkdown: '## Goal\nDo G01.\n## Scope\nImplement G01.\n## Done when\nTests pass.',
     },
     lookahead: [],
   }), { activeGoals, allowedVerifyProfiles });
@@ -635,7 +643,9 @@ test('parseAndValidateGapResponse enforces strict 1:1 goal bijection, forbids mu
       addressesFindings: [],
       verifyProfiles: ['not_in_allowlist'],
       suggestedChecks: [],
-      specMarkdown: '# Work',
+      selectionRationale: 'Unblocks core G01 milestone first.',
+      alternativesDeferred: 'G02 and G03 come after G01.',
+      specMarkdown: '## Goal\nWork on G01.\n## Scope\nImplement G01.\n## Done when\nTests pass.',
     },
     lookahead: [],
   }), { activeGoals, allowedVerifyProfiles });
@@ -785,4 +795,415 @@ test('symphony.config.example.yaml loads cleanly via loadConfig with zero schema
   assert.equal(loaded.config.goals.codeReview.cadence, 'every_task');
   assert.equal(loaded.config.goals.artPass.cadence, 'on_ui_touch');
   assert.ok(loaded.config.goals.artPass.pathGlobs.length > 0);
+  assert.equal(loaded.config.limits.maxSessionsPerRun, 0);
+  assert.equal(loaded.config.limits.maxTokensPerRun, 0);
+});
+
+// ── 8. Regressions: P1 approval evidence hashing, P1 task quality/traceability, Rec #1 HITL blocking, Rec #2 convergence ──
+test('P1 #1 regression: criterionEvidenceHash uses only the latest matching evaluation per gate and ignores historical/old-hash rows', () => {
+  const criterion: AcceptanceCriterion = {
+    id: 'release_gate',
+    text: 'Tests pass and human signs off',
+    blocking: true,
+    gates: [
+      { kind: 'verify', command: 'npm test' },
+      { kind: 'human', approver: 'dan' },
+    ],
+  };
+  const makeGate = (status: 'pass' | 'fail', goalsSha256: string, designManifestSha256: string): GateResult => ({
+    criterionId: 'release_gate',
+    gate: 'verify',
+    status,
+    revision: { tree: 'tree-abc' },
+    evidence: [],
+    evaluator: { kind: 'harness', version: 'acceptance-v1', configRevision: 'cfg' },
+    createdAt: new Date().toISOString(),
+    command: 'npm test',
+    goalsSha256,
+    designManifestSha256,
+  });
+
+  const currentSingle = [makeGate('pass', 'goals-v2', 'design-v2')];
+  const repeatedWithHistory = [
+    makeGate('fail', 'goals-v1', 'design-v1'),
+    makeGate('fail', 'goals-v2', 'design-v2'),
+    makeGate('pass', 'goals-v2', 'design-v2'),
+    makeGate('pass', 'goals-v2', 'design-v2'),
+  ];
+  const reqHashes = { goalsSha256: 'goals-v2', designManifestSha256: 'design-v2' };
+
+  assert.equal(
+    criterionEvidenceHash(criterion, repeatedWithHistory, 'tree-abc', reqHashes),
+    criterionEvidenceHash(criterion, currentSingle, 'tree-abc', reqHashes),
+    'repeated stop evaluations and old requirement hashes must produce the exact same evidenceHash as a single current evaluation',
+  );
+
+  // If the latest evaluation for the current hashes changed to fail, the hash MUST change.
+  const laterFailed = [...repeatedWithHistory, makeGate('fail', 'goals-v2', 'design-v2')];
+  assert.notEqual(
+    criterionEvidenceHash(criterion, laterFailed, 'tree-abc', reqHashes),
+    criterionEvidenceHash(criterion, currentSingle, 'tree-abc', reqHashes),
+  );
+});
+
+test('P1 #3 & Rec #1 regression: parseAndValidateGapResponse rejects 1-char specs, nonexistent findings, untraced gapKeys, and premature local blocks', () => {
+  const parsed = parseGoalsDoc(validGoalsMd());
+  const activeGoals = toGoalRows(parsed);
+  const ctx = {
+    activeGoals,
+    allowedVerifyProfiles: ['unit'],
+    openFindingKeys: new Set(['real-finding']),
+  };
+  const validSpec = '## Goal\nImplement core parser cleanly.\n\n## Scope\nCreate src/core.ts and unit tests.\n\n## Done when\nUnit tests pass and export works.';
+  assert.deepEqual(validateTaskSpecMarkdown(validSpec), []);
+  assert.ok(validateTaskSpecMarkdown('x').length === 3, 'one-character spec must fail all three required sections');
+
+  // 1. One-character spec + nonexistent finding -> rejected!
+  const tinyAndBadFinding = parseAndValidateGapResponse(JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Attempt task',
+    goalStatuses: [
+      { id: 'G01', status: 'unmet', evidence: 'missing', remaining: 'all' },
+      { id: 'G02', status: 'unmet', evidence: 'missing', remaining: 'all' },
+      { id: 'G03', status: 'unmet', evidence: 'missing', remaining: 'all' },
+    ],
+    gaps: [{ key: 'g1', goalIds: ['G01'], severity: 'high', summary: 'missing' }],
+    nextTask: {
+      title: 'Bad task',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      gapKey: 'g1',
+      recommendedRole: 'workhorse',
+      addressesFindings: ['nonexistent-finding'],
+      verifyProfiles: [],
+      suggestedChecks: [],
+      selectionRationale: 'Attempting task on G01.',
+      alternativesDeferred: 'G02 deferred for now.',
+      specMarkdown: 'x',
+    },
+    lookahead: [],
+  }), ctx);
+  assert.equal(tinyAndBadFinding.ok, false);
+  const errStr = tinyAndBadFinding.errors.join(' | ');
+  assert.match(errStr, /## Goal/i);
+  assert.match(errStr, /## Scope/i);
+  assert.match(errStr, /## Done when/i);
+  assert.match(errStr, /nonexistent-finding/i);
+
+  // 2. Untraced gapKey (not present in gaps[]) -> rejected!
+  const untracedGap = parseAndValidateGapResponse(JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Do work',
+    goalStatuses: [
+      { id: 'G01', status: 'unmet', evidence: 'missing', remaining: 'all' },
+      { id: 'G02', status: 'unmet', evidence: 'missing', remaining: 'all' },
+      { id: 'G03', status: 'unmet', evidence: 'missing', remaining: 'all' },
+    ],
+    gaps: [{ key: 'real-gap', goalIds: ['G01'], severity: 'high', summary: 'missing' }],
+    nextTask: {
+      title: 'Untraced',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      gapKey: 'invented-gap',
+      recommendedRole: 'workhorse',
+      addressesFindings: [],
+      verifyProfiles: [],
+      suggestedChecks: [],
+      selectionRationale: 'Attempting untraced task.',
+      alternativesDeferred: 'G02 deferred for now.',
+      specMarkdown: validSpec,
+    },
+    lookahead: [],
+  }), ctx);
+  assert.equal(untracedGap.ok, false);
+  assert.match(untracedGap.errors.join(' '), /invented-gap.*gaps/i);
+
+  // 3. Deliberate HITL blocking: blocking the whole run when G02 [must] is still actionable (unmet) without blockScope:"global" -> rejected!
+  const lazyBlock = parseAndValidateGapResponse(JSON.stringify({
+    decision: 'blocked',
+    rationale: 'G01 needs an API key',
+    goalStatuses: [
+      { id: 'G01', status: 'blocked', evidence: 'missing key', remaining: 'need key' },
+      { id: 'G02', status: 'unmet', evidence: 'not started yet', remaining: 'independent work' },
+      { id: 'G03', status: 'unmet', evidence: 'optional', remaining: 'later' },
+    ],
+    gaps: [],
+    lookahead: [],
+    blockReason: 'G01 needs an API key',
+  }), ctx);
+  assert.equal(lazyBlock.ok, false);
+  assert.match(lazyBlock.errors.join(' '), /G02.*actionable|blockScope/i);
+
+  // 4. Local block + next_task for independent G02 -> accepted!
+  const localContinue = parseAndValidateGapResponse(JSON.stringify({
+    decision: 'next_task',
+    rationale: 'G01 is locally blocked; continue independent G02',
+    goalStatuses: [
+      { id: 'G01', status: 'blocked', evidence: 'missing API key', remaining: 'awaiting human key' },
+      { id: 'G02', status: 'unmet', evidence: 'independent work ready', remaining: 'build G02' },
+      { id: 'G03', status: 'deferred', evidence: 'optional', remaining: '' },
+    ],
+    gaps: [{ key: 'g2-core', goalIds: ['G02'], severity: 'high', summary: 'build independent G02' }],
+    nextTask: {
+      title: 'Implement independent G02',
+      origin: 'goal_gap',
+      goalIds: ['G02'],
+      gapKey: 'g2-core',
+      recommendedRole: 'workhorse',
+      addressesFindings: [],
+      verifyProfiles: ['unit'],
+      suggestedChecks: [],
+      selectionRationale: 'G02 is independent of blocked G01 and unblocks core milestone.',
+      alternativesDeferred: 'G01 blocked on external secret; G03 is optional.',
+      dependencies: [],
+      specMarkdown: validSpec,
+    },
+    lookahead: [],
+  }), ctx);
+  assert.equal(localContinue.ok, true);
+
+  // 5. Explicit global block with resumeInstructions -> accepted!
+  const globalBlock = parseAndValidateGapResponse(JSON.stringify({
+    decision: 'blocked',
+    rationale: 'Build toolchain unavailable for all goals',
+    goalStatuses: [
+      { id: 'G01', status: 'blocked', evidence: 'missing SDK', remaining: 'install SDK' },
+      { id: 'G02', status: 'unmet', evidence: 'also needs SDK', remaining: 'install SDK' },
+      { id: 'G03', status: 'deferred', evidence: 'optional', remaining: '' },
+    ],
+    gaps: [],
+    lookahead: [],
+    blockScope: 'global',
+    blockReason: 'Required native SDK is not installed on this host.',
+    resumeInstructions: 'Install SDK v2 and re-run `symphony run`.',
+  }), ctx);
+  assert.equal(globalBlock.ok, true);
+
+  // 6. P1 #2 regression: task targeting blocked G01 using a gap belonging exclusively to actionable G02 -> rejected!
+  const mismatchedBlocked = parseAndValidateGapResponse(JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Try working on G01 using G02 gap',
+    goalStatuses: [
+      { id: 'G01', status: 'blocked', evidence: 'waiting on external secret', remaining: 'need secret' },
+      { id: 'G02', status: 'unmet', evidence: 'ready to build', remaining: 'implement G02' },
+      { id: 'G03', status: 'deferred', evidence: 'optional', remaining: '' },
+    ],
+    gaps: [{ key: 'g2-gap', goalIds: ['G02'], severity: 'high', summary: 'G02 needs implementation' }],
+    nextTask: {
+      title: 'Misaligned task on blocked G01',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      gapKey: 'g2-gap',
+      recommendedRole: 'workhorse',
+      addressesFindings: [],
+      verifyProfiles: [],
+      suggestedChecks: [],
+      selectionRationale: 'Claims to advance G01.',
+      alternativesDeferred: 'G02 deferred.',
+      specMarkdown: validSpec,
+    },
+    lookahead: [],
+  }), ctx);
+  assert.equal(mismatchedBlocked.ok, false);
+  const mismatchErrs = mismatchedBlocked.errors.join(' | ');
+  assert.match(mismatchErrs, /do not match gap "g2-gap"/i, 'must reject mismatched gap-to-goal association');
+  assert.match(mismatchErrs, /exclusively blocked goal\(s\) \(G01\)/i, 'must reject task targeting exclusively blocked goals without actionable remediation');
+
+  // 7. Task targeting exclusively blocked G01 even with its own gap (no actionable remediation) -> rejected!
+  const blockedOnlyTask = parseAndValidateGapResponse(JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Try working on blocked G01',
+    goalStatuses: [
+      { id: 'G01', status: 'blocked', evidence: 'waiting on human approval', remaining: 'need approval' },
+      { id: 'G02', status: 'unmet', evidence: 'ready', remaining: 'build G02' },
+      { id: 'G03', status: 'deferred', evidence: 'optional', remaining: '' },
+    ],
+    gaps: [{ key: 'g1-blocked', goalIds: ['G01'], severity: 'high', summary: 'blocked on human' }],
+    nextTask: {
+      title: 'Blocked G01 task',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      gapKey: 'g1-blocked',
+      recommendedRole: 'workhorse',
+      addressesFindings: [],
+      verifyProfiles: [],
+      suggestedChecks: [],
+      selectionRationale: 'Attempt G01.',
+      alternativesDeferred: 'G02 deferred.',
+      specMarkdown: validSpec,
+    },
+    lookahead: [],
+  }), ctx);
+  assert.equal(blockedOnlyTask.ok, false);
+  assert.match(blockedOnlyTask.errors.join(' '), /exclusively blocked goal/i);
+
+  // 8. Missing mandatory selectionRationale / alternativesDeferred -> rejected!
+  const missingSelection = parseAndValidateGapResponse(JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Build G02',
+    goalStatuses: [
+      { id: 'G01', status: 'met', evidence: 'done', remaining: '' },
+      { id: 'G02', status: 'unmet', evidence: 'missing', remaining: 'build' },
+      { id: 'G03', status: 'deferred', evidence: 'optional', remaining: '' },
+    ],
+    gaps: [{ key: 'g2-gap', goalIds: ['G02'], severity: 'high', summary: 'build G02' }],
+    nextTask: {
+      title: 'Build G02',
+      origin: 'goal_gap',
+      goalIds: ['G02'],
+      gapKey: 'g2-gap',
+      recommendedRole: 'workhorse',
+      addressesFindings: [],
+      verifyProfiles: [],
+      suggestedChecks: [],
+      specMarkdown: validSpec,
+    },
+    lookahead: [],
+  }), ctx);
+  assert.equal(missingSelection.ok, false);
+  assert.match(missingSelection.errors.join(' '), /selectionRationale/i);
+  assert.match(missingSelection.errors.join(' '), /alternativesDeferred/i);
+
+  // 9. Final correction #2 regression: origin "goal_gap" with empty goalIds + valid review finding MUST be rejected
+  //    (cannot bypass blocked-goal checks or reset consecutiveReviewFixCycles)!
+  const ctxWithKinds = {
+    ...ctx,
+    openFindingKinds: new Map<string, 'code_review' | 'art_pass'>([['real-finding', 'code_review']]),
+  };
+  const disguisedReviewFix = parseAndValidateGapResponse(JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Fix review finding while claiming goal_gap',
+    goalStatuses: [
+      { id: 'G01', status: 'blocked', evidence: 'blocked', remaining: 'waiting' },
+      { id: 'G02', status: 'met', evidence: 'done', remaining: '' },
+      { id: 'G03', status: 'deferred', evidence: 'optional', remaining: '' },
+    ],
+    gaps: [{ key: 'real-finding', goalIds: [], severity: 'high', summary: 'review finding' }],
+    nextTask: {
+      title: 'Fix review finding disguised as goal_gap',
+      origin: 'goal_gap',
+      goalIds: [],
+      gapKey: 'real-finding',
+      recommendedRole: 'workhorse',
+      addressesFindings: ['real-finding'],
+      verifyProfiles: [],
+      suggestedChecks: [],
+      selectionRationale: 'Addresses open review finding.',
+      alternativesDeferred: 'No other work available.',
+      specMarkdown: validSpec,
+    },
+    lookahead: [],
+  }), ctxWithKinds);
+  assert.equal(disguisedReviewFix.ok, false);
+  assert.match(disguisedReviewFix.errors.join(' '), /origin "goal_gap" must reference at least one active goalId/i);
+
+  // 10. origin "goal_gap" targeting mix of [blocked, met] (zero actionable goals) -> rejected!
+  const mixedNonActionable = parseAndValidateGapResponse(JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Target blocked + met goals',
+    goalStatuses: [
+      { id: 'G01', status: 'blocked', evidence: 'blocked', remaining: 'waiting' },
+      { id: 'G02', status: 'met', evidence: 'done', remaining: '' },
+      { id: 'G03', status: 'deferred', evidence: 'optional', remaining: '' },
+    ],
+    gaps: [{ key: 'g-mix', goalIds: ['G01', 'G02'], severity: 'high', summary: 'non-actionable mix' }],
+    nextTask: {
+      title: 'Target non-actionable goals',
+      origin: 'goal_gap',
+      goalIds: ['G01', 'G02'],
+      gapKey: 'g-mix',
+      recommendedRole: 'workhorse',
+      addressesFindings: [],
+      verifyProfiles: [],
+      suggestedChecks: [],
+      selectionRationale: 'Claims to work on G01/G02.',
+      alternativesDeferred: 'G03 deferred.',
+      specMarkdown: validSpec,
+    },
+    lookahead: [],
+  }), ctxWithKinds);
+  assert.equal(mixedNonActionable.ok, false);
+  assert.match(mixedNonActionable.errors.join(' '), /actionable \("unmet" or "partial"\)/i);
+
+  // 11. Finding-only task with matching review origin ("code_review") -> accepted, while mismatched ("art_pass") -> rejected!
+  const wrongReviewOrigin = parseAndValidateGapResponse(JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Fix code_review finding with wrong origin',
+    goalStatuses: [
+      { id: 'G01', status: 'blocked', evidence: 'blocked', remaining: 'waiting' },
+      { id: 'G02', status: 'met', evidence: 'done', remaining: '' },
+      { id: 'G03', status: 'deferred', evidence: 'optional', remaining: '' },
+    ],
+    gaps: [{ key: 'real-finding', goalIds: [], severity: 'high', summary: 'review finding' }],
+    nextTask: {
+      title: 'Fix code review finding',
+      origin: 'art_pass',
+      goalIds: [],
+      gapKey: 'real-finding',
+      recommendedRole: 'art',
+      addressesFindings: ['real-finding'],
+      verifyProfiles: [],
+      suggestedChecks: [],
+      selectionRationale: 'Fix review finding.',
+      alternativesDeferred: 'None.',
+      specMarkdown: validSpec,
+    },
+    lookahead: [],
+  }), ctxWithKinds);
+  assert.equal(wrongReviewOrigin.ok, false);
+  assert.match(wrongReviewOrigin.errors.join(' '), /must reference at least one open "art_pass" finding/i);
+
+  const properReviewFix = parseAndValidateGapResponse(JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Fix code_review finding with proper origin',
+    goalStatuses: [
+      { id: 'G01', status: 'blocked', evidence: 'blocked', remaining: 'waiting' },
+      { id: 'G02', status: 'met', evidence: 'done', remaining: '' },
+      { id: 'G03', status: 'deferred', evidence: 'optional', remaining: '' },
+    ],
+    gaps: [{ key: 'real-finding', goalIds: [], severity: 'high', summary: 'review finding' }],
+    nextTask: {
+      title: 'Fix code review finding',
+      origin: 'code_review',
+      goalIds: [],
+      gapKey: 'real-finding',
+      recommendedRole: 'workhorse',
+      addressesFindings: ['real-finding'],
+      verifyProfiles: [],
+      suggestedChecks: [],
+      selectionRationale: 'Fix open high code_review finding.',
+      alternativesDeferred: 'G01 blocked, G02 met, G03 deferred.',
+      specMarkdown: validSpec,
+    },
+    lookahead: [],
+  }), ctxWithKinds);
+  assert.equal(properReviewFix.ok, true);
+});
+
+test('Rec #2 regression: evaluateProgress detects regressions separately and prevents lateral swaps or state flip-flops from resetting stagnation', () => {
+  const parsed = parseGoalsDoc(validGoalsMd());
+  const rows = (statuses: Record<string, string>) => toGoalRows(parsed).map((g) => ({ ...g, status: statuses[g.id] ?? g.status }));
+
+  const v1 = computeProgressVector(rows({ G01: 'unmet', G02: 'met', G03: 'unmet' }), [], 1);
+  // G01 improves (unmet -> partial) while mandatory G02 regresses (met -> partial): MUST NOT conceal regression!
+  const vRegress = computeProgressVector(rows({ G01: 'partial', G02: 'partial', G03: 'unmet' }), [], 1);
+  const evalReg = evaluateProgress(v1, vRegress, { targetGoalIds: ['G01'] });
+  assert.equal(evalReg.improved, false, 'regression in mandatory G02 must not be concealed by improvement in G01');
+  assert.equal(hasSemanticProgress(v1, vRegress), false);
+  assert.deepEqual(evalReg.regressedGoals, [{ id: 'G02', from: 'met', to: 'partial' }]);
+
+  // Flip-flopping back to a previously visited `(goalStatusVector, openBlockingKeySetHash)` state must NOT count as progress!
+  const vA = computeProgressVector(rows({ G01: 'partial', G02: 'unmet', G03: 'unmet' }), [], 1);
+  const vB = computeProgressVector(rows({ G01: 'unmet', G02: 'partial', G03: 'unmet' }), [], 1);
+  const visited = new Set<string>([progressStateKey(vA), progressStateKey(vB)]);
+  const evalFlip = evaluateProgress(vB, vA, { visitedStates: visited });
+  assert.equal(evalFlip.revisitedState, true);
+  assert.equal(evalFlip.improved, false, 'revisiting an earlier classification state must not reset stagnation');
+
+  // Genuine net progress without regression or revisit -> improved: true!
+  const vGood = computeProgressVector(rows({ G01: 'partial', G02: 'partial', G03: 'unmet' }), [], 1);
+  const evalGood = evaluateProgress(vA, vGood, { targetGoalIds: ['G02'], visitedStates: visited });
+  assert.equal(evalGood.improved, true);
+  assert.equal(evalGood.targetImproved, true);
+  assert.deepEqual(evalGood.regressedGoals, []);
 });

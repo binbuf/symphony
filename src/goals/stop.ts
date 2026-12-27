@@ -33,16 +33,41 @@ export function parseStopAuditVerdict(text: string): { verdict: StopAuditVerdict
   return { verdict: raw as StopAuditVerdict, feedback: text.trim() };
 }
 
+export interface PendingHumanApprovalItem {
+  scopeId: string;
+  criterionId: string;
+  text: string;
+  approver?: string;
+  command: string;
+  detail: string;
+}
+
 export interface StopProtocolResult {
   outcome: 'approved' | 'continue' | 'blocked' | 'halted';
   reason: string;
   verifyStatus: 'pass' | 'fail' | 'unconfigured_allowed' | 'not_run';
+  verifySummary?: string;
   stopAuditVerdict?: 'APPROVED' | 'NEEDS_WORK' | 'BLOCKED' | 'SKIPPED_BY_CONFIG';
   stopAuditFeedback?: string;
   advisorRejected?: boolean;
   passingGatesCount: number;
   approvedTreeSha?: string;
+  pendingApprovals?: PendingHumanApprovalItem[];
   halt?: { category: string; reason: string };
+}
+
+function quoteCliArg(value: string): string {
+  return /\s|["']/.test(value) ? JSON.stringify(value) : value;
+}
+
+/** Preserve `--mode goals`, `--set`, `--goals`, `--config` overrides in generated CLI commands. */
+export function formatGoalCliFlags(ctx: SharedRunCtx, opts: { includeMode?: boolean } = {}): string {
+  const parts: string[] = [];
+  if (opts.includeMode) parts.push('--mode goals');
+  if (ctx.taskSet && ctx.taskSet !== 'default') parts.push(`--set ${quoteCliArg(ctx.taskSet)}`);
+  if (ctx.cli?.goalsPath) parts.push(`--goals ${quoteCliArg(ctx.cli.goalsPath)}`);
+  if (ctx.cli?.configPath) parts.push(`--config ${quoteCliArg(ctx.cli.configPath)}`);
+  return parts.length ? ` ${parts.join(' ')}` : '';
 }
 
 function trackedRepoFiles(root: string): string[] {
@@ -175,7 +200,7 @@ export async function runStopProtocol(opts: {
         tags: ['stop_gate', 'verify'],
         importance: 3,
       });
-      return { outcome: 'continue', reason: detail, verifyStatus: 'fail', passingGatesCount };
+      return { outcome: 'continue', reason: detail, verifyStatus: 'fail', verifySummary: verifyLogs.join('\n'), passingGatesCount };
     }
     passingGatesCount += 1;
     qualifyingDeterministicPasses += 1;
@@ -185,15 +210,18 @@ export async function runStopProtocol(opts: {
   // - __goals_global__: always blocking
   // - must goals: always blocking
   // - should/nice goals: skipped when unmet/partial/deferred; evaluated when claimed `met`
+  // Collect ALL pending human approvals across every evaluated scope so the operator receives
+  // one complete approval checklist instead of N stop-start interruptions.
   const runVerifyFn = (cmd: string, timeoutMs: number, env?: Record<string, string>) => runVerify(paths.root, cmd, timeoutMs, env);
   const gateSummaries: string[] = [];
+  const pendingApprovals: PendingHumanApprovalItem[] = [];
 
   const evalSpec = async (
     scopeId: string,
     title: string,
     spec: NonNullable<ParsedGoalsDoc['globalAcceptance']>,
     optsSpec: { countsForStopVerification: boolean },
-  ): Promise<{ ok: boolean; pendingHuman?: string; reason?: string }> => {
+  ): Promise<{ ok: boolean; pendingItems: PendingHumanApprovalItem[]; reason?: string }> => {
     const ev = await evaluateAcceptance({
       paths,
       task: syntheticGateTask(scopeId, title),
@@ -221,19 +249,42 @@ export async function runStopProtocol(opts: {
       }
       gateSummaries.push(`${scopeId}/${r.criterionId}/${r.gate}:${r.status}`);
     }
-    if (ev.decision.accepted) return { ok: true };
+    if (ev.decision.accepted) return { ok: true, pendingItems: [] };
     if (ev.decision.status === 'pending_human') {
-      return { ok: false, pendingHuman: `${scopeId}: ${ev.decision.reasons.join('; ')}` };
+      const scopeFlag = scopeId === GLOBAL_ACCEPTANCE_SCOPE_ID ? '--global' : scopeId;
+      const cliFlags = formatGoalCliFlags(ctx);
+      const pendingItems: PendingHumanApprovalItem[] = [];
+      for (const cd of ev.decision.criteria) {
+        if (!cd.blocking || cd.status !== 'pending_human') continue;
+        const humanGate = criterionById.get(cd.id)?.gates.find((g) => g.kind === 'human');
+        const humanRes = cd.results.find((r) => r.gate === 'human');
+        const byPart = humanGate?.approver ? ` --by ${JSON.stringify(humanGate.approver)}` : ' --by "<name>"';
+        pendingItems.push({
+          scopeId,
+          criterionId: cd.id,
+          text: cd.text,
+          ...(humanGate?.approver ? { approver: humanGate.approver } : {}),
+          command: `symphony approve ${scopeFlag} ${cd.id}${byPart}${cliFlags}`,
+          detail: humanRes?.details ?? cd.reason ?? 'waiting for human approval',
+        });
+      }
+      return { ok: false, pendingItems };
     }
-    return { ok: false, reason: `${scopeId}: ${ev.decision.reasons.join('; ')}` };
+    return { ok: false, pendingItems: [], reason: `${scopeId}: ${ev.decision.reasons.join('; ')}` };
   };
+
+  const buildVerifySummary = () => [
+    ...verifyLogs,
+    ...(gateSummaries.length ? [`Acceptance gates: ${gateSummaries.join(', ')}`] : []),
+  ].join('\n');
 
   if (goalsDoc.globalAcceptance) {
     const r = await evalSpec(GLOBAL_ACCEPTANCE_SCOPE_ID, 'Global Stop Criteria', goalsDoc.globalAcceptance, { countsForStopVerification: true });
-    if (r.pendingHuman) return { outcome: 'blocked', reason: `waiting for human approval: ${r.pendingHuman}`, verifyStatus: 'fail', passingGatesCount };
-    if (!r.ok) {
+    if (r.pendingItems.length) {
+      pendingApprovals.push(...r.pendingItems);
+    } else if (!r.ok) {
       store.addNote({ taskSet, category: 'blocker', title: 'Global acceptance gate failed', content: r.reason ?? 'global gate failed', tags: ['stop_gate'], importance: 3 });
-      return { outcome: 'continue', reason: r.reason ?? 'global acceptance gate failed', verifyStatus: 'fail', passingGatesCount };
+      return { outcome: 'continue', reason: r.reason ?? 'global acceptance gate failed', verifyStatus: 'fail', verifySummary: buildVerifySummary(), passingGatesCount };
     }
   }
 
@@ -245,27 +296,27 @@ export async function runStopProtocol(opts: {
       continue;
     }
     const r = await evalSpec(parsedGoal.id, parsedGoal.title, parsedGoal.acceptance, { countsForStopVerification: parsedGoal.priority === 'must' });
-    if (r.pendingHuman) {
-      return { outcome: 'blocked', reason: `waiting for human approval on ${parsedGoal.id}: ${r.pendingHuman}`, verifyStatus: 'fail', passingGatesCount };
-    }
-    if (!r.ok) {
+    if (r.pendingItems.length) {
+      pendingApprovals.push(...r.pendingItems);
+    } else if (!r.ok) {
       const msg = parsedGoal.priority === 'must'
         ? `Mandatory goal ${parsedGoal.id} acceptance gate failed: ${r.reason}`
         : `Optional goal ${parsedGoal.id} was claimed "met" but failed its acceptance gate (fix it or reclassify as partial/deferred): ${r.reason}`;
       store.addNote({ taskSet, category: 'blocker', title: `Goal ${parsedGoal.id} gate failed`, content: msg, tags: ['stop_gate', parsedGoal.id], importance: 3 });
-      return { outcome: 'continue', reason: msg, verifyStatus: 'fail', passingGatesCount };
+      return { outcome: 'continue', reason: msg, verifyStatus: 'fail', verifySummary: buildVerifySummary(), passingGatesCount };
     }
   }
 
-  // Enforce runtime passing deterministic evidence when requireVerificationOnStop is true:
-  // existence of a gate (e.g. a failing non-blocking gate) is never sufficient without at least one
-  // qualifying passing deterministic check.
+  // Enforce runtime passing deterministic evidence when requireVerificationOnStop is true BEFORE
+  // running final reviews or asking humans for sign-off.
   if (config.goals.requireVerificationOnStop && qualifyingDeterministicPasses === 0) {
     const msg = 'cannot confirm GOALS_MET: requireVerificationOnStop is true, but zero qualifying deterministic checks passed; configure verify.command, add a passing blocking verify/metric/visual gate on global or [must] goals, or set goals.requireVerificationOnStop: false';
-    return { outcome: 'blocked', reason: msg, verifyStatus: 'fail', passingGatesCount };
+    return { outcome: 'blocked', reason: msg, verifyStatus: 'fail', verifySummary: buildVerifySummary(), passingGatesCount };
   }
 
   // ── Gate 3: Durable Final Code Review & Art Pass Coverage ──────────────────
+  // Run final automated reviews BEFORE requesting human approvals so any blocking review findings
+  // are fixed autonomously first rather than invalidating a human sign-off afterwards.
   const ensurePassCoverage = async (kind: 'code_review' | 'art_pass'): Promise<{ ok: boolean; halt?: { category: string; reason: string }; pass?: ReviewPassRow }> => {
     const cfg = kind === 'art_pass' ? config.goals.artPass : config.goals.codeReview;
     if (!cfg.enabled || cfg.cadence === 'off') return { ok: true };
@@ -337,7 +388,7 @@ export async function runStopProtocol(opts: {
       readOnlyEvidenceMode: evidenceMode(config, cfg.role),
     });
     if (!ran.ok) {
-      return { ok: false, halt: { category: 'review_unavailable', reason: `${kind} before stop failed: ${ran.error ?? 'unavailable'}` } };
+      return { ok: false, halt: { category: ran.haltCategory ?? 'review_unavailable', reason: `${kind} before stop failed: ${ran.error ?? 'unavailable'}` } };
     }
     addEvent(ctx, {
       type: kind,
@@ -350,14 +401,40 @@ export async function runStopProtocol(opts: {
   for (const kind of ['code_review', 'art_pass'] as const) {
     const cov = await ensurePassCoverage(kind);
     if (!cov.ok) {
-      return { outcome: 'halted', reason: cov.halt!.reason, verifyStatus, passingGatesCount, halt: cov.halt };
+      return { outcome: 'halted', reason: cov.halt!.reason, verifyStatus, verifySummary: buildVerifySummary(), passingGatesCount, halt: cov.halt };
     }
   }
 
   const blockingFindings = openBlockingFindings(store, taskSet, config);
   if (blockingFindings.length) {
     const detail = `Cannot accept GOALS_MET: ${blockingFindings.length} open blocking review finding(s): ${blockingFindings.slice(0, 5).map((f) => `${f.finding_key}[${f.severity}]`).join(', ')}`;
-    return { outcome: 'continue', reason: detail, verifyStatus, passingGatesCount };
+    return { outcome: 'continue', reason: detail, verifyStatus, verifySummary: buildVerifySummary(), passingGatesCount };
+  }
+
+  // Batch all outstanding human approvals together AFTER automated verification & reviews are clean.
+  if (pendingApprovals.length > 0) {
+    const scopeSummary = pendingApprovals.map((p) => `${p.scopeId}/${p.criterionId}`).join(', ');
+    const resumeFlags = formatGoalCliFlags(ctx, { includeMode: true });
+    const lines = pendingApprovals.map((p) =>
+      `- ${p.scopeId}/${p.criterionId}: ${p.text} (${p.detail}) -> run \`${p.command}\``,
+    );
+    const msg = `waiting for ${pendingApprovals.length} human approval${pendingApprovals.length === 1 ? '' : 's'} (${scopeSummary}) at tree ${nonProtectedTreeSha.slice(0, 12)}:\n${lines.join('\n')}\nThen resume with \`symphony run${resumeFlags}\`.`;
+    store.addNote({
+      taskSet,
+      category: 'handoff',
+      title: `Pending human approvals (${pendingApprovals.length})`,
+      content: msg,
+      tags: ['pending_human', 'stop_gate'],
+      importance: 3,
+    });
+    return {
+      outcome: 'blocked',
+      reason: msg,
+      verifyStatus: 'fail',
+      verifySummary: buildVerifySummary(),
+      passingGatesCount,
+      pendingApprovals,
+    };
   }
 
   // ── Gate 4: Two-Key Advisor Stop Audit (or explicit SKIPPED_BY_CONFIG) ──────
@@ -401,8 +478,9 @@ export async function runStopProtocol(opts: {
         outcome: 'halted',
         reason: `Advisor stop audit unavailable: ${auditRes.error ?? 'session failed'}`,
         verifyStatus,
+        verifySummary: buildVerifySummary(),
         passingGatesCount,
-        halt: { category: 'advisor_unavailable', reason: `Advisor stop audit unavailable: ${auditRes.error ?? 'session failed'}` },
+        halt: { category: auditRes.haltCategory ?? 'advisor_unavailable', reason: `Advisor stop audit unavailable: ${auditRes.error ?? 'session failed'}` },
       };
     }
     const parsed = parseStopAuditVerdict(auditRes.text);
@@ -430,6 +508,7 @@ export async function runStopProtocol(opts: {
         outcome: 'continue',
         reason: `Advisor Stop Audit returned NEEDS_WORK: ${squash(stopAuditFeedback, 300)}`,
         verifyStatus,
+        verifySummary: buildVerifySummary(),
         stopAuditVerdict,
         stopAuditFeedback,
         advisorRejected: true,
@@ -441,6 +520,7 @@ export async function runStopProtocol(opts: {
         outcome: 'blocked',
         reason: `Advisor Stop Audit returned BLOCKED: ${squash(stopAuditFeedback, 300)}`,
         verifyStatus,
+        verifySummary: buildVerifySummary(),
         stopAuditVerdict,
         stopAuditFeedback,
         passingGatesCount,
@@ -495,6 +575,7 @@ export async function runStopProtocol(opts: {
     outcome: 'approved',
     reason: `GOALS_MET confirmed (${stopAuditVerdict})`,
     verifyStatus,
+    verifySummary: buildVerifySummary(),
     stopAuditVerdict,
     stopAuditFeedback,
     passingGatesCount,

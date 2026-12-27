@@ -554,8 +554,17 @@ export function criterionEvidenceHash(
   revisionTree: string,
   reqHashes?: { goalsSha256?: string; designManifestSha256?: string },
 ): string {
-  const evidence = results
-    .filter((r) => r.criterionId === criterion.id && r.gate !== 'human' && r.revision.tree === revisionTree)
+  // Keep only the latest matching evaluation per non-human gate kind (in results order, oldest -> newest),
+  // matching `decideAcceptance`. Historical rows from repeated stop evaluations or older requirement
+  // hashes must never accumulate into the approval hash and make approvals permanently stale.
+  const latestByGate = new Map<SupportedGateKind, GateResult>();
+  for (const r of results) {
+    if (r.criterionId !== criterion.id || r.gate === 'human' || r.revision.tree !== revisionTree) continue;
+    if (reqHashes?.goalsSha256 !== undefined && (r.goalsSha256 ?? '') !== reqHashes.goalsSha256) continue;
+    if (reqHashes?.designManifestSha256 !== undefined && (r.designManifestSha256 ?? '') !== reqHashes.designManifestSha256) continue;
+    latestByGate.set(r.gate, r);
+  }
+  const evidence = [...latestByGate.values()]
     .map((r) => ({ gate: r.gate, status: r.status, command: r.command ?? '' }))
     .sort((a, b) => `${a.gate}\0${a.command}`.localeCompare(`${b.gate}\0${b.command}`));
   return createHash('sha256')
@@ -1012,6 +1021,8 @@ export async function evaluateAcceptance(o: EvaluateAcceptanceOptions): Promise<
     ...(outcome.exitCode !== undefined ? { exitCode: outcome.exitCode } : {}),
     ...(outcome.value !== undefined ? { value: outcome.value } : {}),
     ...(outcome.samples !== undefined ? { samples: outcome.samples } : {}),
+    ...(o.goalsSha256 !== undefined ? { goalsSha256: o.goalsSha256 } : {}),
+    ...(o.designManifestSha256 !== undefined ? { designManifestSha256: o.designManifestSha256 } : {}),
     details: outcome.details,
   });
 

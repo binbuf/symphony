@@ -20,7 +20,7 @@ import { buildContextPack } from '../ralph/context.js';
 import {
   addEvent,
   checkLoopControlsAndBudgets,
-  collectDirtyPreviouslyProtectedPaths,
+  checkRunCeilings,
   evidenceMode,
   finalizeTaskOutcome,
   haltResult,
@@ -39,11 +39,11 @@ import type { GoalRow, ReviewPassRow, TaskRow } from '../store/index.js';
 import type { Task } from '../tasks.js';
 import { UsageError, atomicWriteSync, ensureDir, nowIso, squash, stamp } from '../util.js';
 import { runVerify } from '../verify.js';
-import { buildDesignManifest, renderDesignContext, resolveProtectedPaths, summarizeGoalChanges } from './design.js';
+import { buildDesignManifest, renderDesignContext, resolveEffectiveProtectedPaths, summarizeGoalChanges } from './design.js';
 import { buildGapAnalysisPrompt, runLiveGapAnalysis } from './gap.js';
 import { loadGoalsDoc, type ParsedGoalsDoc } from './parser.js';
 import { enqueuePostTaskReviewsInTx, executeReviewPass, openBlockingFindings } from './review.js';
-import { runStopProtocol } from './stop.js';
+import { formatGoalCliFlags, runStopProtocol } from './stop.js';
 import { resolveGoalVerifyPlan } from './verify.js';
 
 export const GLOBAL_STEERING_KEY = '__global__';
@@ -53,9 +53,20 @@ export interface ProgressVector {
   goalStatusMap: Record<string, string>;
   mustMetCount: number;
   totalMetCount: number;
+  mustRankSum: number;
+  totalRankSum: number;
   openBlockingCount: number;
   openBlockingKeySetHash: string;
   passingGatesCount: number;
+}
+
+export interface ProgressEvaluation {
+  improved: boolean;
+  regressedGoals: Array<{ id: string; from: string; to: string }>;
+  advancedGoals: Array<{ id: string; from: string; to: string }>;
+  targetImproved: boolean;
+  revisitedState: boolean;
+  stateKey: string;
 }
 
 const GOAL_RANK: Record<string, number> = {
@@ -66,6 +77,10 @@ const GOAL_RANK: Record<string, number> = {
   met: 3,
 };
 
+export function progressStateKey(v: Pick<ProgressVector, 'goalStatusVector' | 'openBlockingKeySetHash'>): string {
+  return `${v.goalStatusVector}|${v.openBlockingKeySetHash}`;
+}
+
 export function computeProgressVector(
   activeGoals: GoalRow[],
   blockingKeys: string[],
@@ -75,8 +90,13 @@ export function computeProgressVector(
   const goalStatusMap: Record<string, string> = {};
   let mustMetCount = 0;
   let totalMetCount = 0;
+  let mustRankSum = 0;
+  let totalRankSum = 0;
   for (const g of sortedGoals) {
     goalStatusMap[g.id] = g.status;
+    const rank = GOAL_RANK[g.status] ?? 1;
+    totalRankSum += rank;
+    if (g.priority === 'must') mustRankSum += rank;
     if (g.status === 'met') {
       totalMetCount += 1;
       if (g.priority === 'must') mustMetCount += 1;
@@ -89,24 +109,80 @@ export function computeProgressVector(
     goalStatusMap,
     mustMetCount,
     totalMetCount,
+    mustRankSum,
+    totalRankSum,
     openBlockingCount: sortedKeys.length,
     openBlockingKeySetHash: createHash('sha256').update(JSON.stringify(sortedKeys)).digest('hex'),
     passingGatesCount,
   };
 }
 
-/** True iff `next` strictly improved over `prev` in goals, blocking findings, or passing gates. */
-export function hasSemanticProgress(prev: ProgressVector, next: ProgressVector): boolean {
-  if (next.mustMetCount > prev.mustMetCount) return true;
-  if (next.totalMetCount > prev.totalMetCount) return true;
-  if (next.openBlockingCount < prev.openBlockingCount) return true;
-  if (next.passingGatesCount > prev.passingGatesCount) return true;
-  for (const [id, status] of Object.entries(next.goalStatusMap)) {
-    const prevRank = GOAL_RANK[prev.goalStatusMap[id] ?? 'unmet'] ?? 1;
-    const nextRank = GOAL_RANK[status] ?? 1;
-    if (nextRank > prevRank) return true;
+/**
+ * Evaluate progress between two assessments:
+ * - Detects goal regressions separately so improvement in one goal never conceals regression in another.
+ * - Rejects net regressions (must-goal drops or total rank drops) as non-progress.
+ * - Rejects revisited `(goalStatusVector, openBlockingKeySetHash)` states so reclassification flip-flops
+ *   cannot reset stagnation counters.
+ */
+export function evaluateProgress(
+  prev: ProgressVector,
+  next: ProgressVector,
+  opts: { targetGoalIds?: string[]; visitedStates?: ReadonlySet<string> } = {},
+): ProgressEvaluation {
+  const regressedGoals: Array<{ id: string; from: string; to: string }> = [];
+  const advancedGoals: Array<{ id: string; from: string; to: string }> = [];
+  const allIds = new Set([...Object.keys(prev.goalStatusMap), ...Object.keys(next.goalStatusMap)]);
+  for (const id of [...allIds].sort()) {
+    if (!(id in next.goalStatusMap)) continue;
+    const from = prev.goalStatusMap[id] ?? 'unmet';
+    const to = next.goalStatusMap[id];
+    const prevRank = GOAL_RANK[from] ?? 1;
+    const nextRank = GOAL_RANK[to] ?? 1;
+    if (nextRank < prevRank) regressedGoals.push({ id, from, to });
+    else if (nextRank > prevRank) advancedGoals.push({ id, from, to });
   }
-  return false;
+
+  const targetSet = new Set(opts.targetGoalIds ?? []);
+  const targetImproved = advancedGoals.some((g) => targetSet.has(g.id));
+  const stateKey = progressStateKey(next);
+  const revisitedState = Boolean(opts.visitedStates?.has(stateKey));
+
+  // Any drop in mandatory goal satisfaction/rank or net total rank is a regression, not progress.
+  const mustRegressed = next.mustMetCount < prev.mustMetCount || next.mustRankSum < prev.mustRankSum;
+  const netRankDropped = next.totalRankSum < prev.totalRankSum;
+  // Lateral swap (one goal improved while another regressed with zero net rank gain) is not progress
+  // unless blocking findings or passing gates strictly improved without any mandatory regression.
+  const lateralGoalSwap = regressedGoals.length > 0 && next.totalRankSum <= prev.totalRankSum && next.mustMetCount <= prev.mustMetCount;
+
+  const hasNonGoalGain = next.openBlockingCount < prev.openBlockingCount || next.passingGatesCount > prev.passingGatesCount;
+  const hasNetGoalGain = !mustRegressed && !netRankDropped && !lateralGoalSwap && (
+    next.mustMetCount > prev.mustMetCount
+    || next.totalMetCount > prev.totalMetCount
+    || next.totalRankSum > prev.totalRankSum
+    || (advancedGoals.length > 0 && regressedGoals.length === 0)
+  );
+
+  // If the entire `(goalStatusVector, openBlockingKeySetHash)` state was already visited in an earlier
+  // assessment (flip-flop reclassification), only a brand-new passing gate count can qualify as progress.
+  const improved = !mustRegressed && !netRankDropped && (
+    revisitedState
+      ? next.passingGatesCount > prev.passingGatesCount
+      : (hasNetGoalGain || hasNonGoalGain)
+  );
+
+  return {
+    improved,
+    regressedGoals,
+    advancedGoals,
+    targetImproved,
+    revisitedState,
+    stateKey,
+  };
+}
+
+/** True iff `next` strictly improved over `prev` without concealing regressions or flip-flopping. */
+export function hasSemanticProgress(prev: ProgressVector, next: ProgressVector): boolean {
+  return evaluateProgress(prev, next).improved;
 }
 
 function syncGoalsToStore(ctx: SharedRunCtx, doc: ParsedGoalsDoc, designSha256: string): { activeGoals: GoalRow[]; changeDiff?: string } {
@@ -206,12 +282,8 @@ function toDynamicTaskObject(row: TaskRow): Task {
  */
 export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult> {
   const flags = opts.flags ?? {};
-  const computeProtectedPaths = (doc: ParsedGoalsDoc): string[] => {
-    const current = resolveProtectedPaths(opts.paths, opts.config, doc);
-    const goalTasks = opts.store.listTasks(opts.taskSet, { modeScope: 'goals' });
-    const stickyDirty = collectDirtyPreviouslyProtectedPaths(opts.paths.root, goalTasks);
-    return unionProtectedPaths([...current, ...stickyDirty]);
-  };
+  const computeProtectedPaths = (doc: ParsedGoalsDoc): string[] =>
+    resolveEffectiveProtectedPaths(opts.paths, opts.config, opts.store, opts.taskSet, doc);
 
   let goalsDoc = loadGoalsDoc(opts.paths.goals, { maxBytes: opts.config.goals.maxGoalsBytes });
   let manifest = buildDesignManifest(opts.paths, opts.config, goalsDoc);
@@ -305,11 +377,12 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         activeGoals: dryGoals,
         allowedVerifyProfiles: Object.keys(ctx.config.verify.profiles),
         openFindingKeys: new Set(openFindings.map((f) => f.finding_key)),
+        openFindingKinds: new Map(openFindings.map((f) => [f.finding_key, f.pass_kind])),
       },
       taskId: 'gap_1',
     });
     if (!gapRes.ok || !gapRes.response) {
-      return haltResult(ctx, { category: 'planner_unavailable', reason: gapRes.error ?? 'Live Gap Analysis unavailable' }, 3, 0);
+      return haltResult(ctx, { category: gapRes.haltCategory ?? 'planner_unavailable', reason: gapRes.error ?? 'Live Gap Analysis unavailable' }, 3, 0);
     }
     const decision = gapRes.response;
     ctx.log.info(`dry-run (goals): decision=${decision.decision}`);
@@ -368,6 +441,11 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         ctx.store.updateReviewPass(pass.id, { status: 'superseded', summary: 'worktree tree changed before pending review executed' });
         continue;
       }
+      const reviewCeiling = checkRunCeilings(ctx, pass.source_task_id ?? undefined);
+      if (reviewCeiling) {
+        await slackNotify(ctx, 'budgetExceeded', 'Run budget/ceiling exceeded', [reviewCeiling.reason]);
+        return haltResult(ctx, reviewCeiling, 3, budgetState.processed);
+      }
       const role = pass.pass_kind === 'art_pass' ? ctx.config.goals.artPass.role : ctx.config.goals.codeReview.role;
       const ran = await executeReviewPass({
         root: ctx.paths.root,
@@ -382,7 +460,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         readOnlyEvidenceMode: evidenceMode(ctx.config, role),
       });
       if (!ran.ok) {
-        return haltResult(ctx, { category: 'review_unavailable', reason: `${pass.pass_kind} failed: ${ran.error ?? 'unavailable'}`, taskId: pass.source_task_id ?? undefined }, 3, budgetState.processed);
+        return haltResult(ctx, { category: ran.haltCategory ?? 'review_unavailable', reason: `${pass.pass_kind} failed: ${ran.error ?? 'unavailable'}`, taskId: pass.source_task_id ?? undefined }, 3, budgetState.processed);
       }
       addEvent(ctx, {
         taskId: pass.source_task_id ?? undefined,
@@ -400,6 +478,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
   };
 
   // ── Step 0a: Unfinished synthesized tasks (finalizing reconciliation, --replan, stale-plan check, resume) ──
+  let latestVerifySummary: string | undefined;
   const allGoalTasks = ctx.store.listTasks(ctx.taskSet, { modeScope: 'goals' }).filter((t) => !t.parent_id);
   const unfinished = allGoalTasks.filter((t) => !['done', 'accepted', 'superseded'].includes(t.status));
 
@@ -502,7 +581,8 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         addEvent(ctx, { taskId: ut.id, type: 'goals_changed', message: `superseded stale pending task ${ut.id} because GOALS.md/design docs changed` });
         continue;
       }
-      const msg = `stale_plan_requirements_changed: unfinished task ${ut.id} (${ut.status}) was synthesized against older GOALS.md/design docs. Run \`symphony run --replan\` to supersede ${ut.id} while keeping doc edits, or revert doc edits before resuming.`;
+      const cliFlags = formatGoalCliFlags(ctx, { includeMode: true });
+      const msg = `stale_plan_requirements_changed: unfinished task ${ut.id} (${ut.status}) was synthesized against older GOALS.md/design docs. Run \`symphony run --replan${cliFlags}\` to supersede ${ut.id} while keeping doc edits, or revert doc edits before resuming.`;
       addEvent(ctx, { taskId: ut.id, type: 'blocked', level: 'error', message: msg });
       return { exitCode: 2, status: 'error', processed: 0, reason: msg };
     }
@@ -530,6 +610,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     const outcome = await runTask(ctx, resumedTask, {
       preReviewMode: ctx.config.goals.preReviewMode,
       verifyPlan,
+      ...(ut.selection_context ? { selectionContext: ut.selection_context } : {}),
       onFinalizeInTx: (info) => {
         const changed = changedFilesSince(ctx.paths.root, info.baseSha, ctx.exclude);
         enqueuePostTaskReviewsInTx({
@@ -551,6 +632,9 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
       },
     });
     const terminal = await finalizeTaskOutcome(ctx, resumedTask, outcome, budgetState);
+    if (outcome.verifySummary) {
+      latestVerifySummary = `After resumed task ${ut.id} (${outcome.kind}${outcome.nonProtectedTreeSha ? `, tree ${outcome.nonProtectedTreeSha.slice(0, 10)}` : ''}):\n${outcome.verifySummary}`;
+    }
     if (terminal) return terminal;
     if ((effectiveMaxCycles > 0 && budgetState.processed >= effectiveMaxCycles)
       || (maxTasks > 0 && budgetState.processed >= maxTasks)) {
@@ -562,10 +646,9 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
   const revHalt = await drainPendingReviews();
   if (revHalt) return revHalt;
 
-  // ── Step 0c: Optional Cycle 1 Baseline Verify (non-fatal evidence) ──────────
-  let baselineVerifySummary: string | undefined;
+  // ── Step 0c: Optional Cycle 1 Baseline Verify (non-fatal evidence; refreshed after every task) ──
   let lastPassingGatesCount = 0;
-  if (ctx.config.goals.baselineVerifyOnStart) {
+  if (!latestVerifySummary && ctx.config.goals.baselineVerifyOnStart) {
     const basePlan = resolveGoalVerifyPlan(ctx.config, ctx.paths.root, { goalsDoc });
     if (basePlan.baseline.length) {
       const lines: string[] = [];
@@ -574,9 +657,9 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         if (r.ok) lastPassingGatesCount += 1;
         lines.push(`[${step.label}] ${step.command}: ${r.ok ? 'pass' : `fail (exit ${r.code ?? 'none'})`}${r.output ? ` — ${squash(r.output, 240)}` : ''}`);
       }
-      baselineVerifySummary = lines.join('\n');
+      latestVerifySummary = `Initial baseline verify (before tasks):\n${lines.join('\n')}`;
     } else {
-      baselineVerifySummary = 'No verify command configured or inferred yet (greenfield / unconfigured baseline).';
+      latestVerifySummary = 'No verify command configured or inferred yet (greenfield / unconfigured baseline).';
     }
   }
 
@@ -592,6 +675,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
   let taskExecutedSinceLastAssessment = false;
   let lastTaskExecutedInfo: { gapKey: string; goalIds: string[]; role: string } | undefined;
   const gapRepeatCounts = new Map<string, number>();
+  const visitedProgressStates = new Set<string>();
   const visitedTrees = new Set<string>();
   const startTree = worktreeRevision(ctx.paths.root, ctx.exclude)?.tree;
   if (startTree) visitedTrees.add(startTree);
@@ -643,7 +727,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
       repoMap: ctx.config.context.repoMap ? buildRepoMap(ctx.paths.root) : '',
       gitLog: git(ctx.paths.root, ['log', '-n', '15', '--oneline']).stdout,
       gitStatus: git(ctx.paths.root, ['status', '--short']).stdout,
-      baselineVerifySummary,
+      latestVerifySummary,
       completedTasks: allGoalTasksNow,
       recentReviews,
       openFindings,
@@ -666,11 +750,12 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         activeGoals,
         allowedVerifyProfiles: Object.keys(ctx.config.verify.profiles),
         openFindingKeys: new Set(openFindings.map((f) => f.finding_key)),
+        openFindingKinds: new Map(openFindings.map((f) => [f.finding_key, f.pass_kind])),
       },
       taskId: `gap_${assessmentNum}`,
     });
     if (!gapRes.ok || !gapRes.response) {
-      return haltResult(ctx, { category: 'planner_unavailable', reason: gapRes.error ?? 'Live Gap Analysis unavailable' }, 3, budgetState.processed);
+      return haltResult(ctx, { category: gapRes.haltCategory ?? 'planner_unavailable', reason: gapRes.error ?? 'Live Gap Analysis unavailable' }, 3, budgetState.processed);
     }
 
     const decision = gapRes.response;
@@ -717,8 +802,11 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
 
     // ── Branch 1: BLOCKED ────────────────────────────────────────────────────
     if (decision.decision === 'blocked') {
-      const reason = decision.blockReason || decision.rationale;
-      ctx.store.addDecision({ taskSet: ctx.taskSet, kind: 'gap_decision', summary: 'Gap Analysis returned BLOCKED', rationale: squash(reason, 500) });
+      const baseReason = decision.blockReason || decision.rationale;
+      const reason = decision.resumeInstructions
+        ? `${baseReason} (resume: ${decision.resumeInstructions})`
+        : baseReason;
+      ctx.store.addDecision({ taskSet: ctx.taskSet, kind: 'gap_decision', summary: `Gap Analysis returned BLOCKED (${decision.blockScope ?? 'global'})`, rationale: squash(reason, 500) });
       addEvent(ctx, { type: 'blocked', level: 'error', message: `Goal run blocked by Gap Analysis: ${squash(reason, 300)}` });
       await slackNotify(ctx, 'taskBlocked', 'Goal run blocked', [reason]);
       return { exitCode: 2, status: 'error', processed: budgetState.processed, reason };
@@ -742,6 +830,9 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         completedTasks: ctx.store.listTasks(ctx.taskSet, { modeScope: 'goals' }).filter((t) => !t.parent_id && ['done', 'accepted'].includes(t.status)),
       });
       lastPassingGatesCount = Math.max(lastPassingGatesCount, stopRes.passingGatesCount);
+      if (stopRes.verifySummary) {
+        latestVerifySummary = `After stop verification (assessment #${assessmentNum}, status=${stopRes.verifyStatus}):\n${stopRes.verifySummary}`;
+      }
       ctx.store.updateGapAssessment(assessmentRowId, {
         verify_status: stopRes.verifyStatus,
         ...(stopRes.stopAuditVerdict ? { stop_audit_verdict: stopRes.stopAuditVerdict } : {}),
@@ -796,19 +887,40 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     ctx.store.updateGapAssessment(assessmentRowId, { progress_vector_json: JSON.stringify(currentProgress) });
 
     if (taskExecutedSinceLastAssessment && previousProgress) {
-      const improved = hasSemanticProgress(previousProgress, currentProgress);
-      if (improved) {
+      const progressEval = evaluateProgress(previousProgress, currentProgress, {
+        targetGoalIds: lastTaskExecutedInfo?.goalIds,
+        visitedStates: visitedProgressStates,
+      });
+      if (progressEval.regressedGoals.length > 0) {
+        const regText = progressEval.regressedGoals.map((g) => `${g.id} (${g.from} -> ${g.to})`).join(', ');
+        addEvent(ctx, { type: 'goal_regression', level: 'warning', message: `Goal regression detected after last task: ${regText}` });
+        ctx.store.addNote({
+          taskSet: ctx.taskSet,
+          category: 'blocker',
+          title: `Goal regression detected at assessment #${assessmentNum}`,
+          content: `Regressed goals: ${regText}. Repair regressions before expanding scope.`,
+          tags: ['regression', ...progressEval.regressedGoals.map((g) => g.id)],
+          importance: 3,
+        });
+      }
+      if (progressEval.revisitedState && !progressEval.improved) {
+        addEvent(ctx, { type: 'warning', level: 'warning', message: `Reclassification returned to previously visited goal state (${currentProgress.goalStatusVector}); stagnation counter not reset` });
+      }
+      if (progressEval.improved) {
         noProgressStreak = 0;
-        if (lastTaskExecutedInfo) gapRepeatCounts.delete(lastTaskExecutedInfo.gapKey);
+        if (lastTaskExecutedInfo && (progressEval.targetImproved || currentProgress.openBlockingCount < previousProgress.openBlockingCount)) {
+          gapRepeatCounts.delete(lastTaskExecutedInfo.gapKey);
+        }
       } else {
         noProgressStreak += 1;
         if (ctx.config.goals.maxNoProgressCycles > 0 && noProgressStreak >= ctx.config.goals.maxNoProgressCycles) {
-          const msg = `no_measurable_progress: ${noProgressStreak} consecutive completed task(s) produced zero improvement in goals, blocking findings, or passing gates`;
+          const msg = `no_measurable_progress: ${noProgressStreak} consecutive completed task(s) produced zero net improvement in goals, blocking findings, or passing gates${progressEval.regressedGoals.length ? ` (regressions: ${progressEval.regressedGoals.map((g) => `${g.id}:${g.from}->${g.to}`).join(', ')})` : ''}`;
           addEvent(ctx, { type: 'blocked', level: 'error', message: msg });
           return { exitCode: 2, status: 'error', processed: budgetState.processed, reason: msg };
         }
       }
     }
+    visitedProgressStates.add(progressStateKey(currentProgress));
     previousProgress = currentProgress;
     taskExecutedSinceLastAssessment = false;
 
@@ -850,6 +962,14 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     // Materialize synthesized task D{nn} in SQLite + gitignored `.symphony/runs/tasks/D{nn}.md`.
     const taskId = ctx.store.nextDynamicTaskId(ctx.taskSet);
     const cycleNum = tasksExecuted + 1;
+    const selectionContext = [
+      `Gap Analysis rationale: ${decision.rationale}`,
+      `Why highest-value next action: ${next.selectionRationale}`,
+      `Alternatives deferred: ${next.alternativesDeferred}`,
+      next.dependencies.length ? `Dependencies: ${next.dependencies.join(', ')}` : '',
+      next.goalIds.length ? `Targeted goals: ${next.goalIds.join(', ')}` : '',
+      next.addressesFindings.length ? `Addressed review findings: ${next.addressesFindings.join(', ')}` : '',
+    ].filter(Boolean).join('\n');
     const taskRow = ctx.store.upsertTask({
       id: taskId,
       taskSet: ctx.taskSet,
@@ -857,6 +977,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
       origin: next.origin,
       goalIds: next.goalIds,
       specMarkdown: next.specMarkdown,
+      selectionContext,
       verifyProfiles: next.verifyProfiles,
       cycleNum,
       gapKey: next.gapKey,
@@ -873,8 +994,13 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     try {
       const archiveDir = join(ctx.paths.runs, 'tasks');
       ensureDir(archiveDir);
+      const selectionBlock = [
+        `## Selection Rationale\n${next.selectionRationale}`,
+        `## Alternatives Deferred\n${next.alternativesDeferred}`,
+        next.dependencies.length ? `## Dependencies\n${next.dependencies.map((d) => `- ${d}`).join('\n')}` : '',
+      ].filter(Boolean).join('\n\n');
       const header = `---\nid: ${taskId}\norigin: ${next.origin}\ngoals: [${next.goalIds.join(', ')}]\ngapKey: ${next.gapKey}\nrole: ${assignedRole}\ncycle: ${cycleNum}\n---\n# ${taskId} — ${next.title}\n\n`;
-      atomicWriteSync(join(archiveDir, `${taskId}.md`), `${header}${next.specMarkdown}\n`);
+      atomicWriteSync(join(archiveDir, `${taskId}.md`), `${header}${selectionBlock}\n\n${next.specMarkdown}\n`);
     } catch { /* non-fatal archive write */ }
 
     const dynTask = toDynamicTaskObject(taskRow);
@@ -888,6 +1014,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
       preReviewMode: ctx.config.goals.preReviewMode,
       verifyPlan,
       suggestedChecks: next.suggestedChecks,
+      selectionContext,
       onFinalizeInTx: (info) => {
         const changed = changedFilesSince(ctx.paths.root, info.baseSha, ctx.exclude);
         const completedCount = ctx.store.listTasks(ctx.taskSet, { modeScope: 'goals' }).filter((t) => !t.parent_id && ['done', 'accepted'].includes(t.status)).length;
@@ -909,6 +1036,10 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         });
       },
     });
+
+    if (outcome.verifySummary) {
+      latestVerifySummary = `After ${taskId} (${outcome.kind}${outcome.nonProtectedTreeSha ? `, tree ${outcome.nonProtectedTreeSha.slice(0, 10)}` : ''}):\n${outcome.verifySummary}`;
+    }
 
     const terminal = await finalizeTaskOutcome(ctx, dynTask, outcome, budgetState);
     if (terminal) return terminal;

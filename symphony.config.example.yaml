@@ -156,6 +156,8 @@ git:
 
 limits:
   maxTasksPerRun: 0
+  maxSessionsPerRun: 0           # Independent session ceiling across all providers (including unmetered providers like Codex)
+  maxTokensPerRun: 0             # Independent token ceiling (input + output + reasoning) across all sessions in a run
   maxCostUsdPerRun: 0
   maxCostUsdPerTask: 0
   maxMinutesPerTask: 0           # Excludes flex wait time

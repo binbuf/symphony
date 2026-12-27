@@ -252,6 +252,7 @@ export interface ExecuteReviewPassResult {
   blockingOpenCount: number;
   costUsd: number;
   error?: string;
+  haltCategory?: string;
 }
 
 /** Execute one pending durable `review_passes` row and atomically persist completion + findings. */
@@ -297,13 +298,14 @@ export async function executeReviewPass(opts: {
   totalCost += res.costUsd ?? 0;
 
   if (!res.ok) {
-    store.updateReviewPass(pass.id, { status: 'failed', summary: res.error ?? 'review session unavailable' });
+    store.updateReviewPass(pass.id, { status: res.haltCategory === 'budget' ? 'pending' : 'failed', summary: res.error ?? 'review session unavailable' });
     return {
       ok: false,
       pass: store.getReviewPass(pass.id)!,
       blockingOpenCount: openBefore.filter((f) => isBlockingSeverity(f.severity, minBlocking)).length,
       costUsd: totalCost,
       error: res.error ?? `${pass.pass_kind} session unavailable`,
+      ...(res.haltCategory ? { haltCategory: res.haltCategory } : {}),
     };
   }
 
@@ -318,13 +320,14 @@ export async function executeReviewPass(opts: {
     });
     totalCost += retry.costUsd ?? 0;
     if (!retry.ok) {
-      store.updateReviewPass(pass.id, { status: 'failed', summary: retry.error ?? 'review repair session unavailable' });
+      store.updateReviewPass(pass.id, { status: retry.haltCategory === 'budget' ? 'pending' : 'failed', summary: retry.error ?? 'review repair session unavailable' });
       return {
         ok: false,
         pass: store.getReviewPass(pass.id)!,
         blockingOpenCount: openBefore.filter((f) => isBlockingSeverity(f.severity, minBlocking)).length,
         costUsd: totalCost,
         error: retry.error ?? `${pass.pass_kind} repair session unavailable`,
+        ...(retry.haltCategory ? { haltCategory: retry.haltCategory } : {}),
       };
     }
     parsed = parseReviewPassOutput(retry.text);

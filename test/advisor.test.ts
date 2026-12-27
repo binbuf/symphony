@@ -164,3 +164,109 @@ test('advisor pre-review exhaustion reports exhausted and unavailable sessions f
   assert.equal(parseAuthorOutput('Doc\nAUTHOR_STATUS: SATISFIED').status, 'SATISFIED');
   assert.equal(parseAdvisorOutput('ok\nADVISOR_STATUS: REVISE').status, 'REVISE');
 });
+
+test('advisor pre-review requires mutual SATISFIED + APPROVED on same draft hash and evaluates task selection', async () => {
+  // 1. Author emits REVISE while Advisor emits APPROVED -> MUST NOT approve prematurely!
+  let roundCalls = 0;
+  let sawSelectionRubric = false;
+  let sawSelectionContext = false;
+  const mutualRunner = async (req: { kind: string; prompt: string }) => {
+    roundCalls += 1;
+    if (req.kind === 'author_review') {
+      if (roundCalls === 1) {
+        return { ok: true, text: 'Draft v1\nAUTHOR_STATUS: REVISE' };
+      }
+      // Round 2: Author makes a substantive revision and marks SATISFIED -> Advisor must re-approve the NEW hash!
+      return { ok: true, text: 'Draft v2 with extra error handling\nAUTHOR_STATUS: SATISFIED' };
+    }
+    // advisor_pre
+    if (/task selection/i.test(req.prompt)) sawSelectionRubric = true;
+    if (/Why highest-value: unlocks G01/i.test(req.prompt)) sawSelectionContext = true;
+    return { ok: true, text: 'Looks solid.\nVERDICT: APPROVED' };
+  };
+  const res = await runAdvisorPreReview({
+    config: { ...DEFAULTS, advisor: { ...DEFAULTS.advisor, maxPreRounds: 3 } },
+    runSession: mutualRunner,
+    taskId: 'D01',
+    taskSpec: '## Goal\nShip core.\n## Scope\nsrc/core.ts\n## Done when\nTests pass.',
+    contextPack: 'ctx',
+    goal: 'Ship v1',
+    mode: 'full',
+    evaluateTaskSelection: true,
+    selectionContext: 'Why highest-value: unlocks G01; alternatives deferred: polish',
+  });
+  assert.equal(res.approved, true);
+  assert.equal(res.rounds, 2, 'must continue to round 2 when Author reported REVISE in round 1');
+  assert.equal(res.plan, 'Draft v2 with extra error handling');
+  assert.equal(res.history.filter((h) => h.role === 'advisor').length, 2, 'Advisor must re-confirm after substantive draft revision');
+  assert.equal(sawSelectionRubric, true, 'Advisor prompt must explicitly evaluate task selection');
+  assert.equal(sawSelectionContext, true, 'Advisor prompt must include task selection rationale');
+
+  // 2. If Author stays REVISE until maxPreRounds, pre-review stays unapproved (exhausted) even if Advisor says APPROVED.
+  const neverSatisfied = await runAdvisorPreReview({
+    config: { ...DEFAULTS, advisor: { ...DEFAULTS.advisor, maxPreRounds: 2 } },
+    runSession: async (req) => ({
+      ok: true,
+      text: req.kind === 'author_review' ? 'Still drafting\nAUTHOR_STATUS: REVISE' : 'Fine\nVERDICT: APPROVED',
+    }),
+    taskId: 'D02',
+    taskSpec: 'spec',
+    contextPack: 'ctx',
+    goal: 'goal',
+    mode: 'full',
+  });
+  assert.equal(neverSatisfied.approved, false);
+  assert.equal(neverSatisfied.exhausted, true);
+  assert.equal(neverSatisfied.rounds, 2);
+
+  // 3. P1 #3 regression: Round 2 Author prompt MUST contain the complete current draft, and a bare
+  //    `AUTHOR_STATUS: SATISFIED` (empty draft, no CONFIRM_DRAFT_SHA) MUST NOT falsely establish alignment!
+  const promptsSeen: string[] = [];
+  let bareAuthorCalls = 0;
+  const bareSatisfied = await runAdvisorPreReview({
+    config: { ...DEFAULTS, advisor: { ...DEFAULTS.advisor, maxPreRounds: 2 } },
+    runSession: async (req) => {
+      if (req.kind === 'author_review') {
+        promptsSeen.push(req.prompt);
+        bareAuthorCalls += 1;
+        return bareAuthorCalls === 1
+          ? { ok: true, text: 'Draft v1 complete plan\nAUTHOR_STATUS: REVISE' }
+          : { ok: true, text: 'AUTHOR_STATUS: SATISFIED' }; // bare status without draft or CONFIRM_DRAFT_SHA!
+      }
+      return { ok: true, text: 'Approved.\nVERDICT: APPROVED' };
+    },
+    taskId: 'D03',
+    taskSpec: 'spec',
+    contextPack: 'ctx',
+    goal: 'goal',
+    mode: 'full',
+  });
+  assert.equal(promptsSeen.length, 2);
+  assert.match(promptsSeen[1], /Current draft plan \(sha256 [a-f0-9]{12}\):\nDraft v1 complete plan/, 'Round 2 Author prompt must include the complete current draft');
+  assert.equal(bareSatisfied.approved, false, 'bare AUTHOR_STATUS: SATISFIED without draft body or matching CONFIRM_DRAFT_SHA must NOT establish alignment');
+  assert.equal(bareSatisfied.exhausted, true);
+
+  // 4. Explicit CONFIRM_DRAFT_SHA matching the displayed current draft establishes alignment cleanly without losing plan text.
+  let confirmCalls = 0;
+  const confirmed = await runAdvisorPreReview({
+    config: { ...DEFAULTS, advisor: { ...DEFAULTS.advisor, maxPreRounds: 2 } },
+    runSession: async (req) => {
+      if (req.kind === 'author_review') {
+        confirmCalls += 1;
+        if (confirmCalls === 1) return { ok: true, text: 'Draft v1 complete plan\nAUTHOR_STATUS: REVISE' };
+        const m = /Current draft plan \(sha256 ([a-f0-9]{12})\):/.exec(req.prompt);
+        assert.ok(m, 'Round 2 Author prompt must expose current draft sha prefix');
+        return { ok: true, text: `CONFIRM_DRAFT_SHA: ${m[1]}\nAUTHOR_STATUS: SATISFIED` };
+      }
+      return { ok: true, text: 'Approved.\nVERDICT: APPROVED' };
+    },
+    taskId: 'D04',
+    taskSpec: 'spec',
+    contextPack: 'ctx',
+    goal: 'goal',
+    mode: 'full',
+  });
+  assert.equal(confirmed.approved, true);
+  assert.equal(confirmed.rounds, 2);
+  assert.equal(confirmed.plan, 'Draft v1 complete plan', 'plan must remain intact when confirmed via CONFIRM_DRAFT_SHA');
+});

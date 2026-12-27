@@ -4,7 +4,7 @@ import { acceptanceExcludes, appendApproval, criterionEvidenceHash, parseAccepta
 import { DEFAULTS, type CliOverrides, type Config } from './config.js';
 import { ADR_TEMPLATE, DESIGN_README, GOALS_TEMPLATE, ROADMAP_TEMPLATE, TASK_TEMPLATE, docsContract } from './contract.js';
 import { commitPrefix, commitsForTask, ensureGitignore, git, worktreeRevision } from './git.js';
-import { buildDesignManifest, loadGoalsDoc, resolveExecutionMode, resolveProtectedPaths } from './goals/index.js';
+import { buildDesignManifest, loadGoalsDoc, resolveEffectiveProtectedPaths, resolveExecutionMode } from './goals/index.js';
 import type { Logger } from './logger.js';
 import { rel, stopIgnoreEntry, type Paths } from './paths.js';
 import { canonicalId, parseRoadmap, patchRoadmapFile, statusFromMarkers } from './roadmap.js';
@@ -198,9 +198,13 @@ export function statusCommand(paths: Paths, config: Config, log: Logger, json: b
     const byId = new Map(rows.map((r) => [r.id, r]));
     const sessions = store.listSessions({ taskSet });
     const roleCosts = new Map<string, number>();
+    let unmeteredSessions = 0;
+    let totalTokens = 0;
     for (const s of sessions) {
       const key = s.role ?? s.kind;
       roleCosts.set(key, (roleCosts.get(key) ?? 0) + Number(s.cost_usd ?? 0));
+      if (s.cost_usd === null || s.cost_usd === undefined) unmeteredSessions += 1;
+      totalTokens += Number(s.input_tokens ?? 0) + Number(s.output_tokens ?? 0) + Number(s.reasoning_tokens ?? 0);
     }
     const goals = displayMode === 'goals' ? store.listGoals(taskSet) : [];
     const openFindings = displayMode === 'goals' ? store.listReviewFindings({ taskSet, status: 'open' }) : [];
@@ -214,6 +218,8 @@ export function statusCommand(paths: Paths, config: Config, log: Logger, json: b
       byId,
       roleCosts: Object.fromEntries(roleCosts),
       sessionCount: sessions.length,
+      unmeteredSessions,
+      totalTokens,
       goals,
       openFindings,
       reviewPasses,
@@ -221,6 +227,10 @@ export function statusCommand(paths: Paths, config: Config, log: Logger, json: b
       goalState,
     };
   });
+
+  const unmeteredNote = data.unmeteredSessions > 0
+    ? ` (+${data.unmeteredSessions} unmetered session${data.unmeteredSessions === 1 ? '' : 's'}${data.totalTokens > 0 ? `, ${data.totalTokens} tok` : ''})`
+    : (data.totalTokens > 0 ? ` (${data.totalTokens} tok)` : '');
 
   if (data.displayMode === 'goals') {
     if (json) {
@@ -236,11 +246,12 @@ export function statusCommand(paths: Paths, config: Config, log: Logger, json: b
         openFindings: data.openFindings,
         tasks: data.rows,
         roleCosts: data.roleCosts,
+        usage: { sessions: data.sessionCount, unmeteredSessions: data.unmeteredSessions, totalTokens: data.totalTokens },
       }, null, 2));
       return 0;
     }
     if (data.run) {
-      log.plain(`run ${data.run.id} [goals] · ${data.run.status}${data.run.halt_category ? ` · ${data.run.halt_category}: ${data.run.halt_reason ?? ''}` : ''} · ${fmtCost(data.run.total_cost_usd)}`);
+      log.plain(`run ${data.run.id} [goals] · ${data.run.status}${data.run.halt_category ? ` · ${data.run.halt_category}: ${data.run.halt_reason ?? ''}` : ''} · ${fmtCost(data.run.total_cost_usd)}${unmeteredNote}`);
     }
     const must = data.goals.filter((g) => g.priority === 'must');
     const should = data.goals.filter((g) => g.priority === 'should');
@@ -268,7 +279,7 @@ export function statusCommand(paths: Paths, config: Config, log: Logger, json: b
     }
     const done = data.rows.filter((r) => ['done', 'accepted'].includes(r.status)).length;
     const roleSummary = Object.entries(data.roleCosts).filter(([, v]) => v > 0).map(([k, v]) => `${k} ${fmtCost(v)}`).join(' · ');
-    log.plain(`\n${done}/${data.rows.length} dynamic tasks done · ${fmtCost(data.run?.total_cost_usd ?? 0)}${roleSummary ? ` · ${roleSummary}` : ''}${activeSet ? ` · task set ${activeSet}` : ''}`);
+    log.plain(`\n${done}/${data.rows.length} dynamic tasks done · ${fmtCost(data.run?.total_cost_usd ?? 0)}${unmeteredNote}${roleSummary ? ` · ${roleSummary}` : ''}${activeSet ? ` · task set ${activeSet}` : ''}`);
     return 0;
   }
 
@@ -281,11 +292,12 @@ export function statusCommand(paths: Paths, config: Config, log: Logger, json: b
       run: data.run ?? null,
       tasks: tasks.map((t) => ({ ...t, state: data.byId.get(t.id) ?? null })),
       roleCosts: data.roleCosts,
+      usage: { sessions: data.sessionCount, unmeteredSessions: data.unmeteredSessions, totalTokens: data.totalTokens },
     }, null, 2));
     return 0;
   }
   if (data.run) {
-    log.plain(`run ${data.run.id} · ${data.run.status}${data.run.halt_category ? ` · ${data.run.halt_category}: ${data.run.halt_reason ?? ''}` : ''} · ${fmtCost(data.run.total_cost_usd)}`);
+    log.plain(`run ${data.run.id} · ${data.run.status}${data.run.halt_category ? ` · ${data.run.halt_category}: ${data.run.halt_reason ?? ''}` : ''} · ${fmtCost(data.run.total_cost_usd)}${unmeteredNote}`);
   }
   if (roadmapError) log.warn(roadmapError);
   if (!tasks.length && data.rows.length) {
@@ -478,18 +490,28 @@ export function approveCommand(
   paths: Paths,
   rawId: string,
   criterionId: string | undefined,
-  opts: { approver?: string; note?: string; global?: boolean; config?: Config; log: Logger; taskSet?: string },
+  opts: { approver?: string; note?: string; global?: boolean; config?: Config; log: Logger; taskSet?: string; cli?: CliOverrides },
 ): number {
   const { log } = opts;
   const taskSet = opts.taskSet ?? 'default';
   const cfg = opts.config ?? DEFAULTS;
+  const quoteArg = (v: string) => (/\s|["']/.test(v) ? JSON.stringify(v) : v);
+  const cliFlagParts: string[] = [];
+  if (taskSet !== 'default') cliFlagParts.push(`--set ${quoteArg(taskSet)}`);
+  if (opts.cli?.goalsPath) cliFlagParts.push(`--goals ${quoteArg(opts.cli.goalsPath)}`);
+  if (opts.cli?.configPath) cliFlagParts.push(`--config ${quoteArg(opts.cli.configPath)}`);
+  const approveFlags = cliFlagParts.length ? ` ${cliFlagParts.join(' ')}` : '';
+  const goalRunFlags = [
+    '--mode goals',
+    ...cliFlagParts,
+  ];
+  const resumeSuffix = ` ${goalRunFlags.join(' ')}`;
 
   // Goal-mode approval: `symphony approve G01 [criterion]` or `symphony approve --global [criterion]`
   const goalId = opts.global || rawId === '__goals_global__' ? '__goals_global__' : parseGoalId(rawId);
   if (goalId) {
     if (!existsSync(paths.goals)) throw new UsageError(`approve ${goalId}: ${rel(paths.root, paths.goals)} does not exist`);
     const parsed = loadGoalsDoc(paths.goals);
-    const protectedPaths = resolveProtectedPaths(paths, cfg, parsed);
     const designManifest = buildDesignManifest(paths, cfg, parsed);
     const spec = goalId === '__goals_global__'
       ? parsed.globalAcceptance
@@ -502,6 +524,7 @@ export function approveCommand(
     }
     const humanCriteria = spec.criteria.filter((c) => c.gates.some((g) => g.kind === 'human'));
     return withStore(paths, (store) => {
+      const protectedPaths = resolveEffectiveProtectedPaths(paths, cfg, store, taskSet, parsed);
       if (!criterionId) {
         if (!humanCriteria.length) throw new UsageError(`approve ${goalId}: acceptance contract has no human gate`);
         const results = readGateResults(paths, goalId, { store, taskSet });
@@ -516,7 +539,7 @@ export function approveCommand(
           const approver = c.gates.find((g) => g.kind === 'human')?.approver;
           log.plain(`  ${c.id} [${status}]${approver ? ` (approver: ${approver})` : ''} — ${c.text}`);
         }
-        log.plain(`run: symphony approve ${goalId === '__goals_global__' ? '--global' : goalId} <criterion> --by "<name>"`);
+        log.plain(`run: symphony approve ${goalId === '__goals_global__' ? '--global' : goalId} <criterion> --by "<name>"${approveFlags}`);
         return 0;
       }
       const criterion = humanCriteria.find((c) => c.id === criterionId);
@@ -552,7 +575,7 @@ export function approveCommand(
         ...(opts.note?.trim() ? { note: opts.note.trim() } : {}),
       }, { store, taskSet });
       log.info(`${goalId}: approved ${criterion.id} by ${approver} at tree ${revision.tree.slice(0, 12)} (goals ${parsed.sha256.slice(0, 8)}, design ${designManifest.sha256.slice(0, 8)})`);
-      log.info(`approval recorded in SQLite (${rel(paths.root, paths.db)}); re-run \`symphony run\` to complete stop verification`);
+      log.info(`approval recorded in SQLite (${rel(paths.root, paths.db)}); re-run \`symphony run${resumeSuffix}\` to complete stop verification`);
       return 0;
     });
   }

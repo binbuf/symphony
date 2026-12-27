@@ -66,6 +66,60 @@ export interface AgentSessionHandle {
   kill(reason: KillReason): void;
 }
 
+/** Error thrown centrally before launching any provider session when a run ceiling is reached. */
+export class RunCeilingError extends Error {
+  readonly category = 'budget' as const;
+  readonly taskId?: string;
+  constructor(message: string, taskId?: string) {
+    super(message);
+    this.name = 'RunCeilingError';
+    this.taskId = taskId;
+  }
+}
+
+/**
+ * Enforce run-wide cost, session-count, and token ceilings centrally BEFORE launching any provider
+ * session (covering execution, retries, verify repairs, nudges, pre/post reviews, gap analyses,
+ * durable review passes, and stop audits).
+ */
+export function assertRunCeilings(
+  store: SymphonyStore,
+  runId: string,
+  config: Config,
+  taskId?: string | null,
+): void {
+  if (config.limits.maxCostUsdPerRun > 0) {
+    const run = store.getRun(runId);
+    if (run && run.total_cost_usd >= config.limits.maxCostUsdPerRun) {
+      throw new RunCeilingError(
+        `run cost $${run.total_cost_usd.toFixed(4)} reached maxCostUsdPerRun (${config.limits.maxCostUsdPerRun})`,
+        taskId ?? undefined,
+      );
+    }
+  }
+  if (config.limits.maxSessionsPerRun > 0 || config.limits.maxTokensPerRun > 0) {
+    const rows = store.listSessions({ runId });
+    let unmeteredSessions = 0;
+    let totalTokens = 0;
+    for (const s of rows) {
+      if (s.cost_usd === null || s.cost_usd === undefined) unmeteredSessions += 1;
+      totalTokens += Number(s.input_tokens ?? 0) + Number(s.output_tokens ?? 0) + Number(s.reasoning_tokens ?? 0);
+    }
+    if (config.limits.maxSessionsPerRun > 0 && rows.length >= config.limits.maxSessionsPerRun) {
+      throw new RunCeilingError(
+        `run session count ${rows.length} reached maxSessionsPerRun (${config.limits.maxSessionsPerRun}; unmetered=${unmeteredSessions}, tokens=${totalTokens})`,
+        taskId ?? undefined,
+      );
+    }
+    if (config.limits.maxTokensPerRun > 0 && totalTokens >= config.limits.maxTokensPerRun) {
+      throw new RunCeilingError(
+        `run token usage ${totalTokens} reached maxTokensPerRun (${config.limits.maxTokensPerRun}; sessions=${rows.length}, unmetered=${unmeteredSessions})`,
+        taskId ?? undefined,
+      );
+    }
+  }
+}
+
 /** Fail closed when an auxiliary provider cannot enforce read-only execution. */
 export function assertReadOnlyProvider(provider: Provider): void {
   if (provider.readOnlyEnforcement === 'flags' || provider.readOnlyEnforcement === 'evidence') return;
@@ -116,6 +170,9 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
   const provider = getProvider(spec.providerName);
   const readOnly = opts.readOnly === true || spec.readOnly === true;
   if (readOnly) assertReadOnlyProvider(provider);
+  if (opts.store && opts.runId) {
+    assertRunCeilings(opts.store, opts.runId, opts.config, opts.taskId);
+  }
 
   const id = newSessionId(opts.kind);
   const runsDir = opts.paths.runs;
@@ -243,6 +300,10 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
       });
       if (opts.runId) {
         if (outcome.costUsd !== undefined) opts.store.addRunCost(opts.runId, outcome.costUsd);
+        const totalTokens = (outcome.usage?.inputTokens ?? 0) + (outcome.usage?.outputTokens ?? 0) + (outcome.usage?.reasoningTokens ?? 0);
+        const usageNote = outcome.costUsd !== undefined
+          ? ` ($${outcome.costUsd.toFixed(4)})`
+          : ` (unmetered${totalTokens > 0 ? `, ${totalTokens} tok` : ''})`;
         opts.store.addEvent({
           runId: opts.runId,
           taskSet: opts.taskSet ?? 'default',
@@ -250,11 +311,25 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
           sessionId: id,
           type: status === 'ok' ? 'status' : 'error',
           level: status === 'ok' ? 'info' : 'error',
-          message: `${opts.kind} session finished: ${status}${outcome.costUsd !== undefined ? ` ($${outcome.costUsd.toFixed(4)})` : ''}${summary ? ` — ${squash(summary, 200)}` : ''}`,
+          message: `${opts.kind} session finished: ${status}${usageNote}${summary ? ` — ${squash(summary, 200)}` : ''}`,
         });
+        if (outcome.costUsd === undefined && (opts.config.limits.maxCostUsdPerRun > 0 || opts.config.limits.maxCostUsdPerTask > 0)) {
+          opts.store.addEvent({
+            runId: opts.runId,
+            taskSet: opts.taskSet ?? 'default',
+            taskId: opts.taskId ?? null,
+            sessionId: id,
+            type: 'unmetered_usage',
+            level: 'warning',
+            message: `provider "${effectiveSpec.providerName}" did not report USD cost for ${opts.kind} session ${id}${totalTokens > 0 ? ` (${totalTokens} tokens)` : ''}; dollar ceilings cannot bound unmetered providers — configure limits.maxSessionsPerRun or limits.maxTokensPerRun`,
+          });
+        }
       }
     }
-    opts.log?.info(`${opts.kind} session ${id} finished: ${outcome.result.ok ? 'ok' : (outcome.result.errorSubtype ?? 'failed')}${outcome.costUsd !== undefined ? ` · $${outcome.costUsd.toFixed(4)}` : ''}`);
+    const logUsage = outcome.costUsd !== undefined
+      ? ` · $${outcome.costUsd.toFixed(4)}`
+      : ` · unmetered${outcome.usage ? ` (${(outcome.usage.inputTokens ?? 0) + (outcome.usage.outputTokens ?? 0) + (outcome.usage.reasoningTokens ?? 0)} tok)` : ''}`;
+    opts.log?.info(`${opts.kind} session ${id} finished: ${outcome.result.ok ? 'ok' : (outcome.result.errorSubtype ?? 'failed')}${logUsage}`);
     return {
       id,
       outcome,
