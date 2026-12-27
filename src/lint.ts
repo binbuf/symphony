@@ -1,8 +1,9 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseAcceptanceSpec } from './acceptance.js';
-import { PROVIDER_NAMES } from './config.js';
+import { PROVIDER_NAMES, type ExecutionMode } from './config.js';
 import { gitToplevel } from './git.js';
+import { parseGoalsDoc } from './goals/parser.js';
 import type { ProviderName } from './providers/types.js';
 import { rel, type Paths } from './paths.js';
 import { parseRoadmap, taskIdOrder, type Roadmap } from './roadmap.js';
@@ -74,7 +75,7 @@ export function docsTree(paths: Paths): string[] {
   return out;
 }
 
-export function lintDocs(paths: Paths, opts: { design?: boolean; skipDirs?: string[]; provider?: ProviderName } = {}): LintReport {
+export function lintDocs(paths: Paths, opts: { design?: boolean; skipDirs?: string[]; provider?: ProviderName; mode?: ExecutionMode } = {}): LintReport {
   const design = opts.design !== false;
   const f: Finding[] = [];
   const add = (level: LintLevel, code: string, message: string, path?: string) => f.push({ level, code, message, path });
@@ -82,6 +83,7 @@ export function lintDocs(paths: Paths, opts: { design?: boolean; skipDirs?: stri
   const d = {
     docs: rel(paths.root, paths.docs),
     roadmap: rel(paths.root, paths.roadmap),
+    goals: rel(paths.root, paths.goals),
     progress: rel(paths.root, paths.progress),
     tasks: rel(paths.root, paths.tasksDir),
     design: rel(paths.root, paths.designDir),
@@ -93,6 +95,37 @@ export function lintDocs(paths: Paths, opts: { design?: boolean; skipDirs?: stri
   if (!gitToplevel(paths.root)) add('error', 'git', 'project is not a git repository (run: git init); the harness commits after every task');
   const gi = join(paths.root, '.gitignore');
   if (!existsSync(gi) || !readFileSync(gi, 'utf8').split(/\r?\n/).some((l) => l.trim() === '.symphony/')) add('warn', 'gitignore', '.gitignore does not list .symphony/', '.gitignore');
+
+  if (opts.mode === 'auto' && existsSync(paths.roadmap) && existsSync(paths.goals)) {
+    add('error', 'mode-ambiguous', `execution.mode is "auto" and both ${d.roadmap} and ${d.goals} exist; set execution.mode to "roadmap" or "goals"`);
+  }
+
+  const effectiveMode = opts.mode === 'goals' || (opts.mode === 'auto' && existsSync(paths.goals) && !existsSync(paths.roadmap))
+    ? 'goals'
+    : 'roadmap';
+
+  if (effectiveMode === 'goals') {
+    if (!existsSync(paths.goals)) {
+      add('error', 'goals-missing', `${d.goals} is missing (run: symphony init --mode goals)`, d.goals);
+    } else {
+      const parsed = parseGoalsDoc(readFileSync(paths.goals, 'utf8'));
+      taskCount = parsed.goals.length;
+      for (const err of parsed.errors) add('error', 'goals-invalid', err, d.goals);
+      for (const warn of parsed.warnings) add('warn', 'goals-warn', warn, d.goals);
+      for (const g of parsed.goals) {
+        for (const ref of g.designRefs) {
+          if (!existsSync(join(paths.root, ref))) {
+            add('warn', 'design-ref-missing', `goal ${g.id} references missing design doc "${ref}"`, d.goals);
+          }
+        }
+      }
+      if (!parsed.nonGoals.trim()) add('info', 'non-goals-empty', 'GOALS.md has no "## Non-Goals" section (recommended to prevent gold-plating)', d.goals);
+    }
+    if (!existsSync(paths.designDir)) add('warn', 'design-missing', `${d.design}/ does not exist; architecture docs live there`);
+    else if (!readdirSync(paths.designDir).some((n) => /\.md$/i.test(n))) add('warn', 'design-empty', `${d.design}/ has no architecture docs yet`);
+    if (!existsSync(paths.adrDir)) add('info', 'adr-missing', `${d.adr}/ does not exist`);
+    return { findings: f, candidates, taskCount, ok: !f.some((x) => x.level === 'error') };
+  }
 
   if (!existsSync(paths.docs)) {
     add('error', 'docs-missing', candidates.length

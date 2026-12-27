@@ -1,12 +1,22 @@
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {
+  appendFileSync, closeSync, existsSync, fsyncSync, mkdtempSync, openSync,
+  readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { UsageError } from './util.js';
 
 export interface GitResult { code: number; stdout: string; stderr: string }
 
-export function gitWithEnv(root: string, args: string[], env: NodeJS.ProcessEnv): GitResult {
-  const r = spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', timeout: 120_000, env: { ...process.env, ...env } });
+export function gitWithEnv(root: string, args: string[], env: NodeJS.ProcessEnv, input?: string): GitResult {
+  const r = spawnSync('git', ['-C', root, ...args], {
+    encoding: 'utf8',
+    timeout: 120_000,
+    env: { ...process.env, ...env },
+    ...(input !== undefined ? { input } : {}),
+  });
   return { code: r.status ?? (r.error ? 127 : 1), stdout: (r.stdout ?? '').trim(), stderr: (r.stderr ?? r.error?.message ?? '').trim() };
 }
 
@@ -29,6 +39,21 @@ export function headSha(root: string): string | undefined {
   return r.code === 0 && r.stdout ? r.stdout : undefined;
 }
 
+/**
+ * Resolve a user-supplied git ref (e.g. `HEAD`, branch name, tag, or commit/tree SHA) to an
+ * immutable 40+ char hex SHA. Resolves commits/tags via `^{commit}` first, falling back to
+ * `^{tree}` (e.g. `EMPTY_TREE_SHA`). Returns undefined when the ref is empty or invalid.
+ */
+export function resolveBaselineRef(root: string, ref: string): string | undefined {
+  const trimmed = ref.trim();
+  if (!trimmed) return undefined;
+  const commitRes = git(root, ['rev-parse', '--verify', '--quiet', `${trimmed}^{commit}`]);
+  if (commitRes.code === 0 && /^[0-9a-f]{40,}$/i.test(commitRes.stdout)) return commitRes.stdout;
+  const treeRes = git(root, ['rev-parse', '--verify', '--quiet', `${trimmed}^{tree}`]);
+  if (treeRes.code === 0 && /^[0-9a-f]{40,}$/i.test(treeRes.stdout)) return treeRes.stdout;
+  return undefined;
+}
+
 /** Current branch name; works on an unborn branch (before the first commit) and reports detached HEAD. */
 export function currentBranch(root: string): string {
   const sym = git(root, ['symbolic-ref', '--short', '-q', 'HEAD']);
@@ -38,8 +63,29 @@ export function currentBranch(root: string): string {
 }
 
 export function dirtyFiles(root: string): string[] {
-  const r = git(root, ['status', '--porcelain']);
-  return r.code === 0 && r.stdout ? r.stdout.split('\n').filter(Boolean) : [];
+  const r = spawnSync('git', ['-C', root, '-c', 'core.quotePath=false', 'status', '--porcelain', '--untracked-files=all'], { encoding: 'utf8' });
+  if (r.status !== 0 || !r.stdout) return [];
+  return r.stdout.replace(/\r\n/g, '\n').split('\n').filter((line) => line.length > 0);
+}
+
+/**
+ * Return file-level dirty paths (staged, unstaged, or untracked) excluding harness files
+ * (`.symphony/`, `.stop`) and any paths covered by `protectedPaths`.
+ */
+export function nonProtectedDirtyFiles(root: string, protectedPaths: string[]): string[] {
+  const norm = normalizeRelPaths(protectedPaths);
+  const isProtected = (file: string) => norm.some((p) => file === p || file.startsWith(`${p}/`));
+  const out = new Set<string>();
+  for (const line of dirtyFiles(root)) {
+    const raw = line.slice(3).trim();
+    const parts = raw.includes(' -> ') ? raw.split(' -> ') : [raw];
+    for (const part of parts) {
+      const f = part.trim().replace(/^"|"$/g, '').replace(/\\/g, '/').replace(/^\.?\//, '').replace(/\/+$/, '');
+      if (!f || f === '.symphony' || f.startsWith('.symphony/') || f === '.stop') continue;
+      if (!isProtected(f)) out.add(f);
+    }
+  }
+  return [...out].sort();
 }
 
 /** Untracked files that are not already ignored (relative to `root`, forward slashes). */
@@ -72,7 +118,13 @@ export const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
  * "ignored paths" error in repositories whose .gitignore lists .symphony/. Excluded paths are removed
  * from the temporary index afterwards instead.
  */
-function stageWorktree(root: string, dir: string, exclude: string[]): boolean {
+function normalizeRelPaths(paths: string[] | undefined): string[] {
+  return [...new Set((paths ?? [])
+    .map((p) => p.replace(/\\/g, '/').replace(/^\.?\//, '').replace(/\/+$/, ''))
+    .filter(Boolean))];
+}
+
+function stageWorktree(root: string, dir: string, exclude: string[], opts: { preserveHeadFor?: string[] } = {}): boolean {
   const env = { GIT_INDEX_FILE: join(dir, 'index') };
   // Start from HEAD so tracked files which now match ignore rules remain tracked.
   const head = headSha(root);
@@ -82,11 +134,25 @@ function stageWorktree(root: string, dir: string, exclude: string[]): boolean {
   }
   if (gitWithEnv(root, ['read-tree', head ?? '--empty'], env).code !== 0) return false;
   if (gitWithEnv(root, ['add', '-A'], env).code !== 0) return false;
-  const paths = [...new Set(['.symphony', '.stop', ...exclude]
-    .map((p) => p.replace(/\\/g, '/').replace(/^\.?\//, ''))
-    .filter(Boolean))];
-  if (!paths.length) return true;
-  return gitWithEnv(root, ['rm', '-r', '--cached', '--ignore-unmatch', '--', ...paths], env).code === 0;
+  const paths = normalizeRelPaths(['.symphony', '.stop', ...exclude]);
+  if (paths.length) {
+    if (gitWithEnv(root, ['rm', '-r', '--cached', '--ignore-unmatch', '--', ...paths], env).code !== 0) return false;
+  }
+  // For protected human-authored paths, keep HEAD's exact tracked blobs (never deleting tracked
+  // planning docs and never sweeping in dirty/uncommitted operator edits).
+  const preserve = normalizeRelPaths(opts.preserveHeadFor);
+  if (preserve.length) {
+    if (gitWithEnv(root, ['rm', '-r', '--cached', '--ignore-unmatch', '--', ...preserve], env).code !== 0) return false;
+    if (head) {
+      const listed = git(root, ['-c', 'core.quotePath=false', 'ls-tree', '-r', head, '--', ...preserve]);
+      if (listed.code !== 0) return false;
+      if (listed.stdout) {
+        const upd = gitWithEnv(root, ['update-index', '--index-info'], env, `${listed.stdout}\n`);
+        if (upd.code !== 0) return false;
+      }
+    }
+  }
+  return true;
 }
 
 export function worktreeRevision(root: string, exclude: string[] = []): WorktreeRevision | undefined {
@@ -104,6 +170,324 @@ export function worktreeRevision(root: string, exclude: string[] = []): Worktree
       try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
     }
   }
+}
+
+/**
+ * Full commit tree (`commitTreeSha`): preserves HEAD's exact blobs for `preserveHeadFor`
+ * (protected human-authored planning docs) while capturing all non-protected worktree changes.
+ * Always use this (never the excluded assessment tree) for `commitExactTree` and `HEAD^{tree}`.
+ */
+export function commitTreeRevision(root: string, preserveHeadFor: string[] = []): WorktreeRevision | undefined {
+  const commit = headSha(root);
+  let dir: string | undefined;
+  try {
+    dir = mkdtempSync(join(tmpdir(), 'symphony-commit-tree-'));
+    if (!stageWorktree(root, dir, [], { preserveHeadFor })) return undefined;
+    const tree = gitWithEnv(root, ['write-tree'], { GIT_INDEX_FILE: join(dir, 'index') });
+    return tree.code === 0 && tree.stdout ? { tree: tree.stdout, commit, dirty: dirtyFiles(root).length > 0 } : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (dir) {
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+  }
+}
+
+// ── Protected document snapshots & lock-first atomic index preservation ───────
+
+export interface ProtectedPathEntry {
+  exists: boolean;
+  worktreeSha256: string | null;
+  indexBlobSha: string | null;
+  indexMode: string | null;
+}
+
+export interface ProtectedSnapshot {
+  paths: string[];
+  entries: Record<string, ProtectedPathEntry>;
+}
+
+function collectFilesUnder(root: string, relTarget: string, out: Set<string>): void {
+  const absTarget = join(root, relTarget);
+  if (!existsSync(absTarget)) return;
+  let st;
+  try { st = statSync(absTarget); } catch { return; }
+  if (st.isFile()) {
+    out.add(relTarget.replace(/\\/g, '/'));
+    return;
+  }
+  if (!st.isDirectory()) return;
+  for (const name of readdirSync(absTarget).sort()) {
+    if (name === '.git' || name === '.symphony') continue;
+    collectFilesUnder(root, `${relTarget}/${name}`, out);
+  }
+}
+
+function parseStageOutput(stdout: string): Map<string, { mode: string; sha: string; rawLine: string }> {
+  const map = new Map<string, { mode: string; sha: string; rawLine: string }>();
+  for (const line of stdout.split('\n')) {
+    if (!line) continue;
+    const tab = line.indexOf('\t');
+    if (tab < 0) continue;
+    const meta = line.slice(0, tab).trim().split(/\s+/);
+    const file = line.slice(tab + 1).replace(/\\/g, '/');
+    if (meta.length >= 2 && file) {
+      map.set(file, { mode: meta[0], sha: meta[1], rawLine: line });
+    }
+  }
+  return map;
+}
+
+/** Capture working-tree hashes AND staged index blobs for all files under `protectedPaths`. */
+export function snapshotProtectedDocs(root: string, protectedPaths: string[]): ProtectedSnapshot {
+  const norm = normalizeRelPaths(protectedPaths);
+  const files = new Set<string>();
+  for (const p of norm) collectFilesUnder(root, p, files);
+  const stagedMap = norm.length
+    ? parseStageOutput(git(root, ['-c', 'core.quotePath=false', 'ls-files', '--stage', '--', ...norm]).stdout)
+    : new Map<string, { mode: string; sha: string; rawLine: string }>();
+  for (const f of stagedMap.keys()) files.add(f);
+  const entries: Record<string, ProtectedPathEntry> = {};
+  for (const file of [...files].sort()) {
+    const abs = join(root, file);
+    let exists = false;
+    let worktreeSha256: string | null = null;
+    try {
+      if (existsSync(abs) && statSync(abs).isFile()) {
+        exists = true;
+        worktreeSha256 = createHash('sha256').update(readFileSync(abs)).digest('hex');
+      }
+    } catch { /* ignore */ }
+    const staged = stagedMap.get(file);
+    entries[file] = {
+      exists,
+      worktreeSha256,
+      indexBlobSha: staged?.sha ?? null,
+      indexMode: staged?.mode ?? null,
+    };
+  }
+  return { paths: norm, entries };
+}
+
+/** Return sorted relative paths whose worktree content or staged index state changed between snapshots. */
+export function diffProtectedSnapshots(before: ProtectedSnapshot, after: ProtectedSnapshot): string[] {
+  const keys = new Set([...Object.keys(before.entries), ...Object.keys(after.entries)]);
+  const changed: string[] = [];
+  for (const k of [...keys].sort()) {
+    const a = before.entries[k];
+    const b = after.entries[k];
+    if (!a || !b
+      || a.exists !== b.exists
+      || a.worktreeSha256 !== b.worktreeSha256
+      || a.indexBlobSha !== b.indexBlobSha
+      || a.indexMode !== b.indexMode) {
+      changed.push(k);
+    }
+  }
+  return changed;
+}
+
+/** Resolve the real Git index path (works in standard repos and git worktrees). */
+export function realGitIndexPath(root: string): string {
+  const r = git(root, ['rev-parse', '--git-path', 'index']);
+  if (r.code !== 0 || !r.stdout) throw new UsageError(`could not resolve git index path: ${r.stderr}`, 4);
+  return isAbsolute(r.stdout) ? r.stdout : resolve(root, r.stdout);
+}
+
+const INDEX_LOCK_PREFIX = 'SYMPHONY_INDEX_LOCK v1 ';
+const INDEX_LOCK_RE = /^SYMPHONY_INDEX_LOCK v1 pid=(\d+) run=([^\s]+)\r?\n?$/;
+
+function pidAliveSimple(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
+}
+
+function isExpectedRefreshDirty(res: GitResult): boolean {
+  if (res.code === 0) return true;
+  if (res.code !== 1) return false;
+  if (/\b(?:fatal|error):/i.test(res.stderr)) return false;
+  const lines = res.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
+  return lines.every((l) => /: needs update$/i.test(l));
+}
+
+function renameWithRetry(from: string, to: string): void {
+  const maxAttempts = process.platform === 'win32' ? 8 : 1;
+  let lastErr: unknown;
+  for (let i = 0; i < maxAttempts; i++) {
+    try {
+      renameSync(from, to);
+      return;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      lastErr = e;
+      if (process.platform === 'win32' && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && i + 1 < maxAttempts) {
+        const until = Date.now() + 25 * (i + 1);
+        while (Date.now() < until) { /* brief synchronous backoff for transient AV/reader lock */ }
+        continue;
+      }
+      throw e;
+    }
+  }
+  throw lastErr;
+}
+
+export interface AtomicIndexOptions {
+  runId?: string;
+  /** Test hook: invoked right after lock acquisition + staged read, before swapping the index. */
+  onLockHeld?: (lockPath: string) => void;
+  /** Test hook: simulate a crash right before atomic rename (leaves sentinel index.lock behind). */
+  faultBeforeSwap?: boolean;
+}
+
+/**
+ * Lock-first crash-safe replacement of `.git/index` that preserves live staged entries for
+ * `preserveIndexFor` throughout. Never runs `git reset -q` or `git read-tree` on the real index.
+ */
+export function atomicReplaceIndexPreserving(
+  root: string,
+  baseTreeSha: string,
+  preserveIndexFor: string[] = [],
+  opts: AtomicIndexOptions = {},
+): { ok: boolean; error?: string } {
+  const preserve = normalizeRelPaths(preserveIndexFor);
+  const runId = (opts.runId ?? 'manual').replace(/\s+/g, '_');
+  const realIndex = realGitIndexPath(root);
+  const lockPath = `${realIndex}.lock`;
+  const tmpIndex = join(dirname(realIndex), `index.symphony-${runId}-${process.pid}-${Date.now().toString(36)}.tmp`);
+
+  let lockAcquired = false;
+  let fd: number | undefined;
+  try {
+    // 1. Acquire `<git-dir>/index.lock` FIRST (O_CREAT | O_EXCL) BEFORE reading staged entries.
+    try {
+      fd = openSync(lockPath, 'wx');
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST') {
+        return { ok: false, error: `git index is locked (${lockPath}); refusing to overwrite another process's lock` };
+      }
+      throw e;
+    }
+    lockAcquired = true;
+    const sentinel = `${INDEX_LOCK_PREFIX}pid=${process.pid} run=${runId}\n`;
+    writeSync(fd, sentinel, 0, 'utf8');
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+
+    // 2. Capture live staged entries for protected paths INSIDE the held lock.
+    const staged = preserve.length
+      ? git(root, ['-c', 'core.quotePath=false', 'ls-files', '--stage', '--', ...preserve])
+      : { code: 0, stdout: '', stderr: '' };
+    if (staged.code !== 0) {
+      return { ok: false, error: `git ls-files --stage failed: ${staged.stderr}` };
+    }
+    opts.onLockHeld?.(lockPath);
+
+    // 3. Build the complete replacement index in a sibling temp file.
+    const env = { GIT_INDEX_FILE: tmpIndex };
+    const rt = gitWithEnv(root, ['read-tree', baseTreeSha], env);
+    if (rt.code !== 0) return { ok: false, error: `git read-tree failed: ${rt.stderr}` };
+    if (preserve.length) {
+      const rm = gitWithEnv(root, ['rm', '-r', '--cached', '--ignore-unmatch', '--', ...preserve], env);
+      if (rm.code !== 0) return { ok: false, error: `git rm --cached failed: ${rm.stderr}` };
+      if (staged.stdout) {
+        const upd = gitWithEnv(root, ['update-index', '--index-info'], env, `${staged.stdout}\n`);
+        if (upd.code !== 0) return { ok: false, error: `git update-index --index-info failed: ${upd.stderr}` };
+      }
+    }
+    // Refresh stat cache in the isolated temp index; exit 1 with `<path>: needs update` is expected
+    // whenever intentionally unstaged edits exist on protectedPaths.
+    const refresh = gitWithEnv(root, ['update-index', '--unmerged', '--refresh'], env);
+    if (!isExpectedRefreshDirty(refresh)) {
+      return { ok: false, error: `git update-index --refresh failed (exit ${refresh.code}): ${refresh.stderr || refresh.stdout}` };
+    }
+
+    if (opts.faultBeforeSwap) {
+      // Test hook: intentionally leave sentinel lockPath + tmpIndex behind to simulate crash before rename.
+      lockAcquired = false;
+      return { ok: false, error: 'simulated crash before atomic index swap' };
+    }
+
+    // Fsync tmpIndex before atomically replacing realIndex.
+    const tmpFd = openSync(tmpIndex, 'r+');
+    try { fsyncSync(tmpFd); } finally { closeSync(tmpFd); }
+    renameWithRetry(tmpIndex, realIndex);
+    // Release lock after atomic replacement.
+    unlinkSync(lockPath);
+    lockAcquired = false;
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: (e as Error).message };
+  } finally {
+    if (fd !== undefined) { try { closeSync(fd); } catch { /* ignore */ } }
+    if (!opts.faultBeforeSwap) {
+      try { if (existsSync(tmpIndex)) unlinkSync(tmpIndex); } catch { /* ignore */ }
+    }
+    if (lockAcquired) {
+      try { unlinkSync(lockPath); } catch { /* ignore */ }
+    }
+  }
+}
+
+/**
+ * Safely recover a stale `<git-dir>/index.lock` left behind by a crashed Symphony daemon.
+ * NEVER removes foreign, empty, Git `DIRC`, or live-PID locks (fails closed with exit 4).
+ */
+export function reconcileStaleIndexLock(
+  root: string,
+  isCrashedRun: (runId: string) => boolean,
+): { recovered: boolean; runId?: string; pid?: number } {
+  const realIndex = realGitIndexPath(root);
+  const lockPath = `${realIndex}.lock`;
+  if (!existsSync(lockPath)) return { recovered: false };
+
+  let raw: Buffer;
+  try { raw = readFileSync(lockPath); }
+  catch (e) {
+    throw new UsageError(`cannot inspect git index lock ${lockPath}: ${(e as Error).message}`, 4);
+  }
+  const text = raw.toString('utf8');
+  const m = INDEX_LOCK_RE.exec(text);
+  if (!m) {
+    throw new UsageError(
+      `git index lock ${lockPath} exists and does not belong to Symphony (empty, Git DIRC, or foreign process). Confirm no other git process is running, then remove it manually.`,
+      4,
+    );
+  }
+  const pid = Number(m[1]);
+  const runId = m[2];
+  if (pidAliveSimple(pid)) {
+    throw new UsageError(
+      `git index lock ${lockPath} is held by a live Symphony process (pid ${pid}, run ${runId}); refusing to remove it.`,
+      4,
+    );
+  }
+  if (!isCrashedRun(runId)) {
+    throw new UsageError(
+      `git index lock ${lockPath} references unrecognized run ${runId} (pid ${pid}); refusing to remove it automatically.`,
+      4,
+    );
+  }
+  // Re-verify lock content right before unlinking.
+  const verify = readFileSync(lockPath, 'utf8');
+  if (verify !== text) {
+    throw new UsageError(`git index lock ${lockPath} changed during recovery; refusing to remove it.`, 4);
+  }
+  unlinkSync(lockPath);
+  // Clean up any leftover sibling temp index files for the dead run.
+  const dir = dirname(realIndex);
+  const prefix = `index.symphony-${runId}-`;
+  try {
+    for (const name of readdirSync(dir)) {
+      if (name.startsWith(prefix) && name.endsWith('.tmp')) {
+        try { unlinkSync(join(dir, name)); } catch { /* ignore */ }
+      }
+    }
+  } catch { /* ignore */ }
+  return { recovered: true, runId, pid };
 }
 
 /**
@@ -144,12 +528,12 @@ export function createCheckpoint(
   root: string,
   taskId: string,
   label: string,
-  opts: { exclude?: string[]; message?: string; captureIndex?: boolean } = {},
+  opts: { exclude?: string[]; preserveHeadFor?: string[]; message?: string; captureIndex?: boolean } = {},
 ): GitCheckpoint | undefined {
   let dir: string | undefined;
   try {
     dir = mkdtempSync(join(tmpdir(), 'symphony-checkpoint-'));
-    if (!stageWorktree(root, dir, ['.stop', ...(opts.exclude ?? [])])) return undefined;
+    if (!stageWorktree(root, dir, ['.stop', ...(opts.exclude ?? [])], { preserveHeadFor: opts.preserveHeadFor })) return undefined;
     const tree = gitWithEnv(root, ['write-tree'], { GIT_INDEX_FILE: join(dir, 'index') });
     if (tree.code !== 0 || !tree.stdout) return undefined;
     const parent = headSha(root);
@@ -176,14 +560,67 @@ export function createCheckpoint(
   }
 }
 
+export interface RestoreCheckpointOptions {
+  /** Human-authored protected paths that must never be overwritten on disk or unstaged in the index. */
+  skipPaths?: string[];
+  /** Default false: abort restoration if `skipPaths` drifted from `preProtectedSnapshot`. True for explicit `--replan`. */
+  allowProtectedDrift?: boolean;
+  preProtectedSnapshot?: ProtectedSnapshot;
+  runId?: string;
+}
+
+/** Build a tree equal to `baseTree` on non-skipped paths and equal to live disk files on `skipPaths`. */
+function overlayWorktreeSkipPaths(root: string, baseTree: string, skipPaths: string[], dir: string): string | undefined {
+  const skip = normalizeRelPaths(skipPaths);
+  const env = { GIT_INDEX_FILE: join(dir, 'target-index') };
+  if (gitWithEnv(root, ['read-tree', baseTree], env).code !== 0) return undefined;
+  if (!skip.length) {
+    const wt = gitWithEnv(root, ['write-tree'], env);
+    return wt.code === 0 && wt.stdout ? wt.stdout : undefined;
+  }
+  if (gitWithEnv(root, ['rm', '-r', '--cached', '--ignore-unmatch', '--', ...skip], env).code !== 0) return undefined;
+  const liveFiles = new Set<string>();
+  for (const p of skip) collectFilesUnder(root, p, liveFiles);
+  const infoLines: string[] = [];
+  for (const file of [...liveFiles].sort()) {
+    const abs = join(root, file);
+    const hashed = git(root, ['hash-object', '-w', '--', abs]);
+    if (hashed.code !== 0 || !hashed.stdout) return undefined;
+    let mode = '100644';
+    try {
+      if (process.platform !== 'win32' && (statSync(abs).mode & 0o111) !== 0) mode = '100755';
+    } catch { /* default 100644 */ }
+    infoLines.push(`${mode} ${hashed.stdout} 0\t${file}`);
+  }
+  if (infoLines.length) {
+    if (gitWithEnv(root, ['update-index', '--index-info'], env, `${infoLines.join('\n')}\n`).code !== 0) return undefined;
+  }
+  const wt = gitWithEnv(root, ['write-tree'], env);
+  return wt.code === 0 && wt.stdout ? wt.stdout : undefined;
+}
+
 /**
- * Replace the worktree with a checkpoint's tree. `.symphony/` and the pause sentinel are preserved.
+ * Replace the worktree with a checkpoint's tree. `.symphony/`, the pause sentinel, and any
+ * `skipPaths` (protected human-authored docs) are preserved on disk and in the staged index.
  * Never call this when there may be external edits the harness did not make; the caller is responsible
- * for checking. Returns false when Git refuses.
+ * for checking. Returns false when Git refuses or protected drift is disallowed.
  */
-export function restoreCheckpoint(root: string, ref: string, saved?: GitCheckpoint, expectedBranch?: string): boolean {
+export function restoreCheckpoint(
+  root: string,
+  ref: string,
+  saved?: GitCheckpoint,
+  expectedBranch?: string,
+  opts: RestoreCheckpointOptions = {},
+): boolean {
+  const skipPaths = normalizeRelPaths(opts.skipPaths);
+  if (skipPaths.length && opts.preProtectedSnapshot && !opts.allowProtectedDrift) {
+    const live = snapshotProtectedDocs(root, skipPaths);
+    if (diffProtectedSnapshots(opts.preProtectedSnapshot, live).length > 0) return false;
+  }
   const target = git(root, ['rev-parse', '--verify', `${ref}^{commit}`]);
   if (target.code !== 0 || !target.stdout) return false;
+  const targetRefTree = git(root, ['rev-parse', `${target.stdout}^{tree}`]);
+  if (targetRefTree.code !== 0 || !targetRefTree.stdout) return false;
   const history = git(root, ['rev-list', '--parents', '-1', target.stdout]);
   const parent = history.stdout.split(' ')[1];
   if (history.code !== 0 || parent !== headSha(root)) return false;
@@ -196,6 +633,28 @@ export function restoreCheckpoint(root: string, ref: string, saved?: GitCheckpoi
   const dir = mkdtempSync(join(tmpdir(), 'symphony-restore-'));
   try {
     const env = { GIT_INDEX_FILE: join(dir, 'index') };
+    if (skipPaths.length) {
+      // Build full worktree tree (live skipPaths + live non-protected) and target tree (live skipPaths + ref non-protected)
+      // so `read-tree -m -u` touches zero bytes of `skipPaths` on disk!
+      if (!stageWorktree(root, dir, [])) return false;
+      const currentFull = gitWithEnv(root, ['write-tree'], env);
+      if (currentFull.code !== 0 || !currentFull.stdout) return false;
+      if (saved) {
+        const currentCommit = commitTreeRevision(root, skipPaths)?.tree;
+        if (currentCommit !== saved.tree && currentFull.stdout !== saved.tree) return false;
+      }
+      if (expectedBranch !== undefined && currentBranch(root) !== expectedBranch) return false;
+      if (headSha(root) !== parent) return false;
+      const overlaidTarget = overlayWorktreeSkipPaths(root, targetRefTree.stdout, skipPaths, dir);
+      if (!overlaidTarget) return false;
+      if (gitWithEnv(root, ['read-tree', '-m', '-u', currentFull.stdout, overlaidTarget], env).code !== 0) return false;
+      if (index.code === 0 && index.stdout) {
+        const swapped = atomicReplaceIndexPreserving(root, index.stdout, skipPaths, { runId: opts.runId });
+        if (!swapped.ok) return false;
+      }
+      return worktreeRevision(root)?.tree === overlaidTarget;
+    }
+
     if (!stageWorktree(root, dir, [])) return false;
     const current = gitWithEnv(root, ['write-tree'], env);
     if (current.code !== 0 || !current.stdout || (saved && current.stdout !== saved.tree)) return false;
@@ -203,7 +662,7 @@ export function restoreCheckpoint(root: string, ref: string, saved?: GitCheckpoi
     if (headSha(root) !== parent) return false;
     if (gitWithEnv(root, ['read-tree', '-m', '-u', current.stdout, target.stdout], env).code !== 0) return false;
     if (index.code === 0 && git(root, ['read-tree', index.stdout]).code !== 0) return false;
-    return worktreeRevision(root)?.tree === git(root, ['rev-parse', `${target.stdout}^{tree}`]).stdout;
+    return worktreeRevision(root)?.tree === targetRefTree.stdout;
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -368,8 +827,20 @@ export function commitPrefix(template: string, id: string): string | undefined {
   return `${before}${id}${next === -1 ? after : after.slice(0, next)}`;
 }
 
-/** `git add -A && git commit` when the tree is dirty. Never pushes. */
-export function commitAll(root: string, message: string, log?: (m: string) => void, opts: { autoIgnoreUntracked?: boolean; extraIgnore?: string[]; expectedBranch?: string } = {}): CommitOutcome {
+/** `git add -A && git commit` when the tree is dirty. When `preserveHeadFor` is set, builds `commitTreeSha` in an isolated temp index and delegates to `commitExactTree` so `.git/index` and protected docs are never mutated in place. Never pushes. */
+export function commitAll(
+  root: string,
+  message: string,
+  log?: (m: string) => void,
+  opts: {
+    autoIgnoreUntracked?: boolean;
+    extraIgnore?: string[];
+    expectedBranch?: string;
+    preserveHeadFor?: string[];
+    preserveIndexFor?: string[];
+    runId?: string;
+  } = {},
+): CommitOutcome {
   if (opts.expectedBranch !== undefined) {
     const branch = currentBranch(root);
     if (branch !== opts.expectedBranch) {
@@ -379,6 +850,18 @@ export function commitAll(root: string, message: string, log?: (m: string) => vo
   const guard = guardGitignore(root, { enabled: opts.autoIgnoreUntracked, extra: opts.extraIgnore });
   if (guard.added.length && log) log(`auto-ignored ephemeral/secret files via .gitignore: ${guard.added.join(', ')}`);
   if (guard.committed.length && log) log(`committing ${guard.committed.length} untracked file(s): ${guard.committed.slice(0, 8).join(', ')}${guard.committed.length > 8 ? ', …' : ''}`);
+
+  const preserveHead = normalizeRelPaths(opts.preserveHeadFor);
+  const preserveIdx = normalizeRelPaths(opts.preserveIndexFor ?? opts.preserveHeadFor);
+  if (preserveHead.length || preserveIdx.length) {
+    const rev = commitTreeRevision(root, preserveHead);
+    if (!rev) return { status: 'failed', detail: 'could not compute protected commit tree' };
+    return commitExactTree(root, rev.tree, message, {
+      expectedBranch: opts.expectedBranch,
+      preserveIndexFor: preserveIdx,
+      runId: opts.runId,
+    });
+  }
 
   const files = dirtyFiles(root);
   if (files.length === 0) return { status: 'clean' };
@@ -391,12 +874,17 @@ export function commitAll(root: string, message: string, log?: (m: string) => vo
 }
 
 /**
- * Commit an already-approved tree hash onto the current branch without staging or rewriting the
- * worktree. Used after Advisor tree-bound approval so finalization cannot introduce unreviewed
- * changes through `.gitignore` updates or fresh `git add -A` staging. The resulting `HEAD^{tree}`
- * is exactly `tree`. Returns `clean` when HEAD already points at a commit with that tree.
+ * Commit an already-approved full commit tree (`commitTreeSha`) onto the current branch without
+ * staging or rewriting the worktree. When `preserveIndexFor` is set, updates `.git/index` via
+ * lock-first `atomicReplaceIndexPreserving` instead of `git reset -q` so staged protected edits
+ * survive crashes at every instruction.
  */
-export function commitExactTree(root: string, tree: string, message: string, opts: { expectedBranch?: string } = {}): CommitOutcome {
+export function commitExactTree(
+  root: string,
+  tree: string,
+  message: string,
+  opts: { expectedBranch?: string; preserveIndexFor?: string[]; runId?: string } = {},
+): CommitOutcome {
   if (opts.expectedBranch !== undefined) {
     const branch = currentBranch(root);
     if (branch !== opts.expectedBranch) {
@@ -408,7 +896,14 @@ export function commitExactTree(root: string, tree: string, message: string, opt
   }
   const head = headSha(root);
   const headTree = head ? git(root, ['rev-parse', `${head}^{tree}`]).stdout : undefined;
-  if (head && headTree === tree) return { status: 'clean' };
+  const preserveIdx = normalizeRelPaths(opts.preserveIndexFor);
+  if (head && headTree === tree) {
+    if (preserveIdx.length) {
+      const swap = atomicReplaceIndexPreserving(root, tree, preserveIdx, { runId: opts.runId });
+      if (!swap.ok) return { status: 'failed', detail: `atomic index sync failed: ${swap.error}` };
+    }
+    return { status: 'clean' };
+  }
 
   const args = ['-c', 'user.name=symphony', '-c', 'user.email=symphony@localhost', 'commit-tree', tree];
   if (head) args.push('-p', head);
@@ -426,10 +921,15 @@ export function commitExactTree(root: string, tree: string, message: string, opt
   if (upd.code !== 0) {
     return { status: 'failed', detail: `git update-ref ${ref}: ${(upd.stderr || upd.stdout).slice(0, 300)}` };
   }
-  // Keep the real index in sync with the new HEAD; the worktree already matches the committed tree.
-  const reset = git(root, ['reset', '-q']);
-  if (reset.code !== 0) {
-    return { status: 'failed', detail: `git reset after exact-tree commit: ${(reset.stderr || reset.stdout).slice(0, 300)}` };
+  // Keep the real index in sync with the new HEAD without ever losing staged protected entries.
+  if (preserveIdx.length) {
+    const swap = atomicReplaceIndexPreserving(root, tree, preserveIdx, { runId: opts.runId });
+    if (!swap.ok) return { status: 'failed', detail: `atomic index swap after exact-tree commit failed: ${swap.error}` };
+  } else {
+    const reset = git(root, ['reset', '-q']);
+    if (reset.code !== 0) {
+      return { status: 'failed', detail: `git reset after exact-tree commit: ${(reset.stderr || reset.stdout).slice(0, 300)}` };
+    }
   }
   const files = headTree
     ? git(root, ['diff', '--name-only', headTree, tree]).stdout.split('\n').filter(Boolean).length

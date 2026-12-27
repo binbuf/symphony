@@ -61,8 +61,8 @@ function cleanDraft(text: string): string {
  * Fail-closed check for every active auxiliary role: if its provider cannot enforce read-only flags
  * or tool-disabled evidence-only mode, preflight/daemon startup must exit 4.
  */
-export function assertAuxiliaryReadOnly(config: Config, extraRoles: ModelRoleName[] = []): void {
-  const roles = new Set<ModelRoleName>(extraRoles);
+export function activeAuxiliaryRoles(config: Config, opts: { mode?: 'roadmap' | 'goals'; extraRoles?: ModelRoleName[] } = {}): ModelRoleName[] {
+  const roles = new Set<ModelRoleName>(opts.extraRoles ?? []);
   if (config.advisor.enabled) {
     roles.add(config.advisor.authorRole);
     roles.add(config.advisor.advisorRole);
@@ -70,6 +70,30 @@ export function assertAuxiliaryReadOnly(config: Config, extraRoles: ModelRoleNam
   if (config.ralph.enabled) roles.add(config.ralph.managerRole);
   if (config.timeoutCheck.enabled) roles.add(config.timeoutCheck.role);
   if (config.watch.enabled) roles.add(config.watch.role);
+  const goalActive = opts.mode === 'goals' || (opts.mode === undefined && config.execution.mode === 'goals');
+  if (goalActive) {
+    roles.add(config.goals.plannerRole);
+    if (config.goals.codeReview.enabled && config.goals.codeReview.cadence !== 'off') roles.add(config.goals.codeReview.role);
+    if (config.goals.artPass.enabled && config.goals.artPass.cadence !== 'off') roles.add(config.goals.artPass.role);
+    if (config.goals.requireAdvisorStopApproval) roles.add(config.goals.stopAuditRole);
+  }
+  return [...roles];
+}
+
+/** Fail closed (exit 4) on contradictory goals-mode configuration (e.g. two-key stop without advisor). */
+export function assertGoalModeConfig(config: Config): void {
+  if (config.goals.requireAdvisorStopApproval && !config.advisor.enabled) {
+    throw new UsageError(
+      'goals.requireAdvisorStopApproval is true but advisor.enabled is false; either enable advisor or explicitly set goals.requireAdvisorStopApproval: false to allow single-key stops.',
+      4,
+    );
+  }
+}
+
+export function assertAuxiliaryReadOnly(config: Config, extraRoles: ModelRoleName[] = [], opts: { mode?: 'roadmap' | 'goals' } = {}): void {
+  const goalActive = opts.mode === 'goals' || (opts.mode === undefined && config.execution.mode === 'goals');
+  if (goalActive) assertGoalModeConfig(config);
+  const roles = activeAuxiliaryRoles(config, { mode: opts.mode, extraRoles });
   const checked = new Map<string, Provider>();
   for (const role of roles) {
     const spec = resolveRole(config, role);
@@ -113,7 +137,7 @@ export interface PreReviewResult {
   history: Array<{ round: number; role: 'author' | 'advisor'; prompt: string; response: string; ok: boolean }>;
 }
 
-/** Author drafts, Advisor critiques, bounded by maxPreRounds. */
+/** Author drafts, Advisor critiques, bounded by maxPreRounds. Supports `advisor_only` skipping Round 1 Author when an initialDraft is supplied. */
 export async function runAdvisorPreReview(opts: {
   config: Config;
   runSession: AdvisorSessionRunner;
@@ -121,41 +145,46 @@ export async function runAdvisorPreReview(opts: {
   taskSpec: string;
   contextPack: string;
   goal: string;
+  mode?: 'full' | 'advisor_only';
+  initialDraft?: string;
 }): Promise<PreReviewResult> {
   const { config } = opts;
   const maxRounds = Math.max(1, config.advisor.maxPreRounds);
   const history: PreReviewResult['history'] = [];
-  let plan = '';
-  let authorStatus: AuthorStatus = 'REVISE';
+  let plan = opts.initialDraft?.trim() ?? '';
+  let authorStatus: AuthorStatus = opts.mode === 'advisor_only' && plan ? 'SATISFIED' : 'REVISE';
   let advisorFeedback = '';
   let approved = false;
   let rounds = 0;
 
   for (let round = 1; round <= maxRounds; round++) {
     rounds = round;
-    const authorPrompt = [
-      `You are the Author reviewing the design for task ${opts.taskId}.`,
-      `Holistic project goal:\n${opts.goal}`,
-      `Task specification:\n${opts.taskSpec}`,
-      `Structured context pack:\n${opts.contextPack}`,
-      advisorFeedback ? `Advisor feedback from the previous round:\n${advisorFeedback}` : 'This is the first drafting round.',
-      'Draft a concrete, implementation-ready plan against the live codebase and memory. Do not modify files.',
-      'End with exactly one line: AUTHOR_STATUS: SATISFIED or AUTHOR_STATUS: REVISE.',
-    ].join('\n\n');
-    const authorRes = await opts.runSession({
-      kind: 'author_review',
-      role: config.advisor.authorRole,
-      prompt: authorPrompt,
-      taskId: opts.taskId,
-      timeoutMin: config.advisor.timeoutMin,
-    });
-    history.push({ round, role: 'author', prompt: authorPrompt, response: authorRes.text, ok: authorRes.ok });
-    if (!authorRes.ok) {
-      return { approved: false, exhausted: true, rounds, plan, authorStatus: 'REVISE', advisorFeedback: authorRes.error ?? 'Author session unavailable', history };
+    const skipAuthor = round === 1 && opts.mode === 'advisor_only' && Boolean(plan);
+    if (!skipAuthor) {
+      const authorPrompt = [
+        `You are the Author reviewing the design for task ${opts.taskId}.`,
+        `Holistic project goal:\n${opts.goal}`,
+        `Task specification:\n${opts.taskSpec}`,
+        `Structured context pack:\n${opts.contextPack}`,
+        advisorFeedback ? `Advisor feedback from the previous round:\n${advisorFeedback}` : 'This is the first drafting round.',
+        'Draft a concrete, implementation-ready plan against the live codebase and memory. Do not modify files.',
+        'End with exactly one line: AUTHOR_STATUS: SATISFIED or AUTHOR_STATUS: REVISE.',
+      ].join('\n\n');
+      const authorRes = await opts.runSession({
+        kind: 'author_review',
+        role: config.advisor.authorRole,
+        prompt: authorPrompt,
+        taskId: opts.taskId,
+        timeoutMin: config.advisor.timeoutMin,
+      });
+      history.push({ round, role: 'author', prompt: authorPrompt, response: authorRes.text, ok: authorRes.ok });
+      if (!authorRes.ok) {
+        return { approved: false, exhausted: true, rounds, plan, authorStatus: 'REVISE', advisorFeedback: authorRes.error ?? 'Author session unavailable', history };
+      }
+      const parsedAuthor = parseAuthorOutput(authorRes.text);
+      plan = parsedAuthor.draft || plan;
+      authorStatus = parsedAuthor.status;
     }
-    const parsedAuthor = parseAuthorOutput(authorRes.text);
-    plan = parsedAuthor.draft || plan;
-    authorStatus = parsedAuthor.status;
 
     const advisorPrompt = [
       `You are the Advisor performing a strict read-only pre-execution review for task ${opts.taskId}.`,

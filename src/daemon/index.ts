@@ -7,13 +7,14 @@ import { runAgentSession } from '../agent-session.js';
 import { assertValidModelCatalog } from '../catalog.js';
 import type { CliOverrides, Config } from '../config.js';
 import { loadConfig } from '../config.js';
-import { createCheckpoint, currentBranch, dirtyFiles, gitAvailable, gitToplevel, headSha, restoreCheckpoint } from '../git.js';
+import { createCheckpoint, currentBranch, dirtyFiles, gitAvailable, gitToplevel, headSha, reconcileStaleIndexLock, resolveBaselineRef, restoreCheckpoint } from '../git.js';
+import { loadGoalsDoc, resolveExecutionMode, resolveProtectedPaths, runGoalLoop } from '../goals/index.js';
 import { fireHook } from '../hooks.js';
 import type { Logger } from '../logger.js';
 import { notifySlack, slackProject } from '../slack.js';
 import { WatchMonitor, runWatchDigest } from '../monitors/watch.js';
 import type { Paths } from '../paths.js';
-import { runRalphLoop, newRunControl, type RalphFlags, type RunControl } from '../ralph/index.js';
+import { parsePersistedSnapshot, runRalphLoop, newRunControl, unionProtectedPaths, type RalphFlags, type RunControl } from '../ralph/index.js';
 import { openStore, type SymphonyStore } from '../store/index.js';
 import { UsageError, ensureDir, nowIso, sleep, squash, stamp } from '../util.js';
 import { acquireDaemonLock, pidAlive, readDaemonLock, releaseDaemonLock } from './lock.js';
@@ -45,11 +46,24 @@ export interface ReconcileResult {
  * restore dirty worktrees according to `git.checkpointMode`.
  */
 export async function reconcileOrphans(
-  store: SymphonyStore, paths: Paths, config: Config, log?: Logger, recoveredRunId?: string,
+  store: SymphonyStore,
+  paths: Paths,
+  config: Config,
+  log?: Logger,
+  recoveredRunId?: string,
+  opts: { replan?: boolean } = {},
 ): Promise<ReconcileResult> {
   const out: ReconcileResult = { sessionsInterrupted: 0, tasksReset: 0, worktreesRecovered: 0 };
-  // Both --wait and lock recovery may already have marked the run as crashed.
-  // Keep unfinished recovery discoverable if this launcher is itself interrupted.
+  // Safely recover any stale Symphony-owned `.git/index.lock` (never removing foreign/empty/live locks).
+  if (gitAvailable() && gitToplevel(paths.root)) {
+    const idxRec = reconcileStaleIndexLock(paths.root, (deadRunId) => {
+      const r = store.getRun(deadRunId);
+      return Boolean(r && (!pidAlive(r.pid) || r.halt_category === 'daemon_crash' || deadRunId === recoveredRunId));
+    });
+    if (idxRec.recovered) {
+      log?.warn(`recovered stale Symphony git index.lock from dead pid ${idxRec.pid} (run ${idxRec.runId})`);
+    }
+  }
   const runs = new Map(store.listActiveRuns().map(r => [r.id, r]));
   const ids = new Set(store.orphanSessions().map(s => s.run_id));
   if (recoveredRunId) ids.add(recoveredRunId);
@@ -89,17 +103,44 @@ export async function reconcileOrphans(
       }
     }
 
+    let protectedPaths: string[] = [];
+    if (run.mode === 'goals') {
+      let parsedGoals;
+      try { parsedGoals = loadGoalsDoc(paths.goals, { maxBytes: config.goals.maxGoalsBytes }); } catch { /* fallback to config paths */ }
+      protectedPaths = resolveProtectedPaths(paths, config, parsedGoals);
+    }
+    const deferToReplan = run.mode === 'goals' && opts.replan === true;
     for (const id of tasks) {
       const t = store.getTask(id, run.task_set);
-      if (!t || !['running', 'advising', 'verifying'].includes(t.status)) continue;
-      if (config.git.checkpointMode === 'ref' && !t.parent_id && t.pre_task_ref && dirtyFiles(paths.root).length) {
+      if (!t || t.mode_scope !== (run.mode ?? 'roadmap')) continue;
+      // Leave `finalizing` tasks intact so Step 0a in runGoalLoop reconciles HEAD^{tree} === finalizing_tree_sha!
+      if (!['running', 'advising', 'verifying'].includes(t.status)) continue;
+      if (deferToReplan) {
+        // Explicit `--replan` routes protected-drift worktree recovery through runGoalLoop Step 0a's
+        // approved protected-drift recovery path (preserving working + staged protected docs).
+        store.addNote({
+          taskSet: run.task_set, taskId: id, category: 'handoff', importance: 3,
+          title: `Crash recovery deferred to --replan for ${id}`, tags: ['crash-recovery', 'replan'],
+          content: 'Daemon crashed mid-task; worktree recovery deferred to explicit --replan protected-drift recovery.',
+        });
+      } else if (config.git.checkpointMode === 'ref' && !t.parent_id && t.pre_task_ref && dirtyFiles(paths.root).length) {
         if (!t.branch || currentBranch(paths.root) !== t.branch) {
           throw new UsageError(`Cannot restore ${id}: checkout branch ownership changed`, 4);
         }
-        const saved = createCheckpoint(paths.root, id, `crash-${run.id}`);
+        const preProtected = parsePersistedSnapshot(t.pre_protected_snapshot_json);
+        const taskProtected = unionProtectedPaths(protectedPaths, preProtected);
+        const saved = createCheckpoint(paths.root, id, `crash-${run.id}`, {
+          ...(taskProtected.length ? { preserveHeadFor: taskProtected } : {}),
+        });
         if (!saved) throw new UsageError(`Cannot checkpoint interrupted work for ${id}; refusing restoration`, 4);
-        if (!restoreCheckpoint(paths.root, t.pre_task_ref, saved, t.branch)) {
-          throw new UsageError(`Cannot safely restore ${t.pre_task_ref}; interrupted work saved to ${saved.ref}`, 4);
+        if (!restoreCheckpoint(paths.root, t.pre_task_ref, saved, t.branch, {
+          ...(taskProtected.length ? { skipPaths: taskProtected, allowProtectedDrift: false, preProtectedSnapshot: preProtected } : {}),
+          runId: recoveredRunId ?? run.id,
+        })) {
+          const replanHint = taskProtected.length
+            ? ' If protected planning docs changed, run `symphony run --replan` to preserve doc edits and replan.'
+            : '';
+          throw new UsageError(`Cannot safely restore ${t.pre_task_ref}; interrupted work saved to ${saved.ref}.${replanHint}`, 4);
         }
         store.addNote({
           taskSet: run.task_set, taskId: id, category: 'handoff', importance: 3,
@@ -116,10 +157,18 @@ export async function reconcileOrphans(
       }
       store.updateTask(id, run.task_set, { status: 'pending', summary: 'recovered from daemon crash (attempt not counted)' });
       store.addEvent({ runId: run.id, taskSet: run.task_set, taskId: id, type: 'status', level: 'warning',
-        message: `task ${id} reset to pending after daemon crash (attempt not counted)` });
+        message: deferToReplan
+          ? `task ${id} reset to pending after daemon crash; deferring worktree recovery to --replan`
+          : `task ${id} reset to pending after daemon crash (attempt not counted)` });
       out.tasksReset++;
     }
+    // Reset any review_passes left `running` by this dead run back to `pending` so Step 0b finishes them BEFORE Gap Analysis!
+    const runningPasses = store.listReviewPasses({ taskSet: run.task_set, status: 'running' })
+      .filter((p) => p.run_id === run.id);
     store.transaction(() => {
+      for (const p of runningPasses) {
+        store.updateReviewPass(p.id, { status: 'pending', summary: 'reset to pending after daemon crash recovery' });
+      }
       for (const s of sessions) {
         store.updateSession(s.id, { status: 'interrupted', summary: s.summary ?? 'interrupted by daemon crash recovery', ended_at: nowIso() });
         store.addEvent({ runId: run.id, taskSet: s.task_set, taskId: s.task_id, sessionId: s.id,
@@ -193,11 +242,16 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
     lockAcquired = true;
 
     // Crash recovery + retention + stale control expiry before the first task.
-    await reconcileOrphans(store, paths, config, log, lock.recovered?.runId);
-    store.expireStaleControls(runId);
-    store.pruneEvents({ retentionDays: config.limits.streamRetentionDays, maxStreamRows: config.limits.maxStreamRows });
-    store.createRun({ id: runId, taskSet, pid: process.pid, branch: currentBranch(paths.root), status: 'running' });
-    if (config.slack.enabled) {
+    // Scope read-only dry-run suppression to goals mode so roadmap mode preserves orphan reaping on startup.
+    const mode = resolveExecutionMode(paths, config, { cli: opts.cli, taskSet });
+    const goalsDryRun = mode === 'goals' && opts.flags?.dryRun === true;
+    if (!goalsDryRun) {
+      await reconcileOrphans(store, paths, config, log, lock.recovered?.runId, { replan: opts.flags?.replan === true });
+      store.expireStaleControls(runId);
+      store.pruneEvents({ retentionDays: config.limits.streamRetentionDays, maxStreamRows: config.limits.maxStreamRows });
+    }
+    store.createRun({ id: runId, taskSet, mode, pid: process.pid, branch: currentBranch(paths.root), status: 'running' });
+    if (config.slack.enabled && !goalsDryRun) {
       void notifySlack(config.slack, {
         event: 'runStart',
         title: `Run ${runId} started`,
@@ -213,7 +267,7 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
     heartbeat.unref?.();
 
     // Watch monitor: critical-event debounce + hourly holistic SQLite digest.
-    if (config.watch.enabled) {
+    if (config.watch.enabled && !goalsDryRun) {
       const watchRunner = async (req: { kind: string; role: string; prompt: string; taskId?: string; timeoutMin?: number }) => {
         const res = await runAgentSession({
           paths,
@@ -321,7 +375,7 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
 
     let result;
     try {
-      result = await runRalphLoop({
+      const loopOpts = {
         paths,
         config,
         store,
@@ -332,7 +386,8 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
         log,
         control,
         signal: opts.signal,
-      });
+      };
+      result = mode === 'goals' ? await runGoalLoop(loopOpts) : await runRalphLoop(loopOpts);
     } catch (e) {
       if (e instanceof UsageError) {
         store.updateRun(runId, { status: 'error', halt_category: 'preflight', halt_reason: e.message, ended_at: nowIso(), exit_code: e.exitCode });
@@ -361,20 +416,22 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
       level: result.exitCode === 0 ? 'info' : 'error',
       message: `run ${runId} finished: ${finalStatus} (exit ${result.exitCode})${result.reason ? ` — ${squash(result.reason, 200)}` : ''}${result.halt ? ` — ${result.halt.category}: ${result.halt.reason}` : ''}`,
     });
-    store.pruneEvents({ retentionDays: config.limits.streamRetentionDays, maxStreamRows: config.limits.maxStreamRows });
-    fireHook(config, 'onRunEnd', {
-      SYMPHONY_ROOT: paths.root,
-      SYMPHONY_RUN: runId,
-      SYMPHONY_EXIT: String(result.exitCode),
-      SYMPHONY_STATUS: finalStatus,
-    }, (m) => log.warn(m));
-    if (config.slack.enabled) {
-      void notifySlack(config.slack, {
-        event: 'runEnd',
-        title: `Run ${runId} ${finalStatus} (exit ${result.exitCode})`,
-        project: slackProject(config.slack, paths.root),
-        lines: [result.halt ? `${result.halt.category}: ${result.halt.reason}` : (result.reason ?? '')].filter(Boolean),
-      }, {}, (m) => log.warn(m));
+    if (!goalsDryRun) {
+      store.pruneEvents({ retentionDays: config.limits.streamRetentionDays, maxStreamRows: config.limits.maxStreamRows });
+      fireHook(config, 'onRunEnd', {
+        SYMPHONY_ROOT: paths.root,
+        SYMPHONY_RUN: runId,
+        SYMPHONY_EXIT: String(result.exitCode),
+        SYMPHONY_STATUS: finalStatus,
+      }, (m) => log.warn(m));
+      if (config.slack.enabled) {
+        void notifySlack(config.slack, {
+          event: 'runEnd',
+          title: `Run ${runId} ${finalStatus} (exit ${result.exitCode})`,
+          project: slackProject(config.slack, paths.root),
+          lines: [result.halt ? `${result.halt.category}: ${result.halt.reason}` : (result.reason ?? '')].filter(Boolean),
+        }, {}, (m) => log.warn(m));
+      }
     }
     log.info(`run ${runId} finished in ${Math.round((Date.now() - started) / 1000)}s: ${finalStatus} (exit ${result.exitCode})`);
     return result.exitCode;
@@ -395,6 +452,7 @@ export interface PreflightOptions {
   paths: Paths;
   config: Config;
   cli?: CliOverrides;
+  taskSet?: string;
   log?: Logger;
   /** `doctor`/tests can skip git checks. */
   skipGit?: boolean;
@@ -408,10 +466,20 @@ export function runPreflight(opts: PreflightOptions): void {
     const top = gitToplevel(paths.root);
     if (!top) throw new UsageError(`${paths.root} is not inside a git repository (run git init)`, 4);
   }
+  const mode = resolveExecutionMode(paths, config, { cli, taskSet: opts.taskSet });
+  if (mode === 'goals') {
+    loadGoalsDoc(paths.goals, { maxBytes: config.goals.maxGoalsBytes });
+    if (!opts.skipGit && cli?.baseline !== undefined) {
+      const resolved = resolveBaselineRef(paths.root, cli.baseline);
+      if (!resolved) {
+        throw new UsageError(`--baseline "${cli.baseline}" is not a valid git commit or tree ref`, 4);
+      }
+    }
+  }
   if (!opts.skipCatalog) {
     assertValidModelCatalog(config, { cwd: paths.root });
   }
-  assertAuxiliaryReadOnly(config);
+  assertAuxiliaryReadOnly(config, [], { mode });
   const live = readDaemonLock(paths);
   if (!live && existsSync(paths.daemonLock)) {
     throw new UsageError(
@@ -633,7 +701,7 @@ export interface RunCliOptions {
 /** `symphony run`: always headless daemon; attach, wait, or detach without killing sessions. */
 export async function runCommand(opts: RunCliOptions): Promise<number> {
   const { paths, config, log } = opts;
-  runPreflight({ paths, config, cli: opts.cli, log });
+  runPreflight({ paths, config, cli: opts.cli, taskSet: opts.taskSet, log });
   const runId = newRunId();
   if (opts.foreground) {
     return runDaemon({ paths, config, cli: opts.cli, flags: opts.flags, runId, taskSet: opts.taskSet, log, foreground: true });

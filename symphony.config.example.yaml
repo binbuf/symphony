@@ -87,9 +87,48 @@ flex:
   # standardVariant: high
 
 execution:
+  mode: roadmap                  # roadmap (default) | goals | auto (fails closed if both ROADMAP.md and GOALS.md exist)
   autoApprove: true              # Applies ONLY to execution sessions; auxiliary sessions are always read-only
   onBlocked: stop                # stop | continue
   nudgeOnMissingResult: true
+
+goals:
+  plannerRole: author            # Read-only Live Gap Analysis & task synthesis role
+  preReviewMode: auto            # auto (advisor_only when planner===author, else full) | advisor_only | full | off
+  requireAdvisorStopApproval: true
+  stopAuditRole: advisor         # Read-only Advisor Stop Audit role
+  requireVerificationOnStop: true
+  designDocs: []                 # Extra human-owned design doc files/dirs (docs/GOALS.md + docs/design/ always protected)
+  inlineDesignBudgetChars: 24000
+  maxGoalsBytes: 32768
+  baselineVerifyOnStart: true
+  maxCycles: 20                  # Hard cap on synthesized tasks per run (0 = unlimited)
+  onMaxCycles: block             # block (exit 2, default) | pause (exit 0)
+  maxStopRejections: 2           # Max Advisor Stop Audit rejections before blocking
+  maxConsecutiveStopAttempts: 2  # Independent cap on repeated failed GOALS_MET stop attempts with 0 tasks
+  maxStopAttemptsPerRun: 6
+  maxReviewFixCycles: 2          # Cap on consecutive review-remediation cycles
+  maxSameGapRepeats: 2           # Block if identical gapKey repeats without progress
+  maxNoProgressCycles: 3         # Block if semantic ProgressVector makes no improvement for N consecutive assessments
+  timeoutMin: 15                 # Timeout for Gap Analysis, review passes, and Stop Audit sessions
+  codeReview:
+    enabled: true
+    role: advisor                # Must enforce read-only (fail closed)
+    cadence: every_task          # every_task | periodic | before_stop | off
+    everyNTasks: 1
+    minBlockingSeverity: high    # critical | high | medium | low
+  artPass:
+    enabled: true
+    role: art                    # Must enforce read-only (fail closed)
+    cadence: on_ui_touch         # on_ui_touch | every_task | periodic | before_stop | off
+    everyNTasks: 2
+    pathGlobs:
+      - "**/*.{tsx,jsx,vue,svelte,html,css,scss,less,svg,glsl,wgsl}"
+      - "**/styles/**"
+      - "**/ui/**"
+      - "**/components/**"
+      - "**/assets/**"
+    minBlockingSeverity: high    # critical | high | medium | low
 
 context:
   memoryBudgetChars: 10000
@@ -106,6 +145,7 @@ verify:
   repair: false
   repairAttempts: 1
   repairTimeoutMin: 45
+  profiles: {}                   # Human-authored allowlist of named verification profiles (e.g. unit: "npm test", e2e: "npm run test:e2e")
 
 git:
   commitPerSession: true
@@ -163,8 +203,12 @@ slack:
     budgetClose: true
     budgetExceeded: true
     halt: true
+    gapAnalysis: false
+    codeReview: true
+    artPass: true
+    goalsMet: true
     runEnd: true
 
 hooks: {}
-paths: {}
-taskSets: []
+paths: {}                        # Optional overrides including `goals: docs/GOALS.md`
+taskSets: []                     # Each entry may also set `mode: roadmap | goals | auto`

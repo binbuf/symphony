@@ -1,0 +1,503 @@
+import { evaluateAcceptance, type AcceptanceDecision } from '../acceptance.js';
+import type { AdvisorSessionRunner } from '../advisor/index.js';
+import type { Config } from '../config.js';
+import {
+  changedFilesSince,
+  commitTreeRevision,
+  git,
+  nonProtectedDirtyFiles,
+  worktreeRevision,
+} from '../git.js';
+import type { Logger } from '../logger.js';
+import type { Paths } from '../paths.js';
+import { addEvent, evidenceMode, slackNotify, type SharedRunCtx } from '../ralph/executor.js';
+import type { GoalRow, ReviewPassRow, SymphonyStore, TaskRow } from '../store/index.js';
+import type { Task } from '../tasks.js';
+import { nowIso, squash } from '../util.js';
+import { runVerify } from '../verify.js';
+import { buildDesignManifest, renderDesignContext } from './design.js';
+import type { GapAnalysisResponse } from './gap.js';
+import { GLOBAL_ACCEPTANCE_SCOPE_ID, loadGoalsDoc, type ParsedGoalsDoc } from './parser.js';
+import { executeReviewPass, isArtPassApplicable, openBlockingFindings } from './review.js';
+import { hasDeterministicStopVerification, resolveGoalVerifyPlan } from './verify.js';
+
+export type StopAuditVerdict = 'APPROVED' | 'NEEDS_WORK' | 'BLOCKED';
+
+export function parseStopAuditVerdict(text: string): { verdict: StopAuditVerdict | undefined; feedback: string } {
+  const re = /^\s*VERDICT\s*:\s*(APPROVED|NEEDS_WORK|NEEDS_CHANGES|BLOCKED)\b\s*$/gim;
+  const matches = [...text.matchAll(re)];
+  const last = matches[matches.length - 1];
+  if (!last) return { verdict: undefined, feedback: text.trim() };
+  let raw = last[1].toUpperCase();
+  if (raw === 'NEEDS_CHANGES') raw = 'NEEDS_WORK';
+  return { verdict: raw as StopAuditVerdict, feedback: text.trim() };
+}
+
+export interface StopProtocolResult {
+  outcome: 'approved' | 'continue' | 'blocked' | 'halted';
+  reason: string;
+  verifyStatus: 'pass' | 'fail' | 'unconfigured_allowed' | 'not_run';
+  stopAuditVerdict?: 'APPROVED' | 'NEEDS_WORK' | 'BLOCKED' | 'SKIPPED_BY_CONFIG';
+  stopAuditFeedback?: string;
+  advisorRejected?: boolean;
+  passingGatesCount: number;
+  approvedTreeSha?: string;
+  halt?: { category: string; reason: string };
+}
+
+function trackedRepoFiles(root: string): string[] {
+  const r = git(root, ['ls-files']);
+  return r.code === 0 && r.stdout ? r.stdout.split('\n').filter(Boolean).map((f) => f.replace(/\\/g, '/')) : [];
+}
+
+function syntheticGateTask(id: string, title: string): Task {
+  return { id, num: 0, title, phase: 'Goals', order: 0, meta: {} };
+}
+
+/**
+ * Multi-Gate "Good Enough" Stop Protocol:
+ * 1. Scorecard, drift & clean non-protected worktree pre-check.
+ * 2. Human-authored baseline verify + GOALS.md version:2 JSON acceptance gates
+ *    (strictly skipping unmet/partial/deferred optional goals; checking claimed-met optional goals;
+ *    enforcing `requireVerificationOnStop`; binding human approvals to all 4 hashes).
+ * 3. Durable Code Review & Art Pass coverage on exact `(nonProtectedTreeSha, goalsSha256, designManifestSha256)`.
+ * 4. Independent Two-Key Advisor Stop Audit (or explicit `SKIPPED_BY_CONFIG`) + final drift check.
+ */
+export async function runStopProtocol(opts: {
+  ctx: SharedRunCtx;
+  runner: AdvisorSessionRunner;
+  assessmentId: number;
+  cycleNum: number;
+  tasksExecuted: number;
+  maxCycles: number;
+  goalsDoc: ParsedGoalsDoc;
+  designSha256: string;
+  designContext: string;
+  activeGoals: GoalRow[];
+  assessment: GapAnalysisResponse;
+  goalSetBaseSha: string;
+  completedTasks: TaskRow[];
+}): Promise<StopProtocolResult> {
+  const { ctx, goalsDoc, designSha256, activeGoals, assessment, goalSetBaseSha } = opts;
+  const { store, config, paths, taskSet } = ctx;
+  let passingGatesCount = 0;
+
+  // ── Gate 1: Scorecard, drift & clean non-protected worktree pre-check ───────
+  const liveGoals = loadGoalsDoc(paths.goals, { maxBytes: config.goals.maxGoalsBytes });
+  const liveManifest = buildDesignManifest(paths, config, liveGoals);
+  if (liveGoals.sha256 !== goalsDoc.sha256 || liveManifest.sha256 !== designSha256) {
+    return {
+      outcome: 'continue',
+      reason: 'GOALS.md or docs/design/** changed since Gap Analysis; invalidating pending GOALS_MET',
+      verifyStatus: 'not_run',
+      passingGatesCount,
+    };
+  }
+
+  // Re-verify 1:1 bijection and every active `must` goal === 'met' with non-empty evidence.
+  const statusById = new Map(assessment.goalStatuses.map((g) => [g.id, g]));
+  for (const g of activeGoals) {
+    const entry = statusById.get(g.id);
+    if (!entry) {
+      return { outcome: 'continue', reason: `missing assessment for active goal ${g.id}`, verifyStatus: 'not_run', passingGatesCount };
+    }
+    if (g.priority === 'must' && (entry.status !== 'met' || !entry.evidence.trim())) {
+      return { outcome: 'continue', reason: `mandatory goal ${g.id} is "${entry.status}" without verified met evidence`, verifyStatus: 'not_run', passingGatesCount };
+    }
+  }
+
+  const dirtyNonProtected = nonProtectedDirtyFiles(paths.root, ctx.protectedPaths);
+  if (dirtyNonProtected.length) {
+    return {
+      outcome: 'blocked',
+      reason: `cannot confirm GOALS_MET with dirty non-protected worktree files: ${dirtyNonProtected.slice(0, 8).join(', ')}`,
+      verifyStatus: 'not_run',
+      passingGatesCount,
+    };
+  }
+
+  const nonProtectedRev = worktreeRevision(paths.root, ctx.exclude);
+  const commitRev = commitTreeRevision(paths.root, ctx.protectedPaths);
+  if (!nonProtectedRev || !commitRev) {
+    return {
+      outcome: 'halted',
+      reason: 'could not compute repository tree hashes for stop verification',
+      verifyStatus: 'not_run',
+      passingGatesCount,
+      halt: { category: 'git', reason: 'could not compute repository tree hashes for stop verification' },
+    };
+  }
+  const nonProtectedTreeSha = nonProtectedRev.tree;
+  const commitTreeSha = commitRev.tree;
+
+  // ── Gate 2: Human-authored verify + GOALS.md version:2 JSON acceptance gates ─
+  const verifyPlan = resolveGoalVerifyPlan(config, paths.root, { goalsDoc });
+  const hasDetCheck = hasDeterministicStopVerification(verifyPlan, goalsDoc);
+  let verifyStatus: StopProtocolResult['verifyStatus'] = 'pass';
+
+  if (!hasDetCheck) {
+    if (config.goals.requireVerificationOnStop) {
+      if (config.verify.infer && (opts.maxCycles === 0 || opts.tasksExecuted < opts.maxCycles)) {
+        const msg = 'No human-authored verify command, package.json test script, or deterministic GOALS.md acceptance gate exists yet; add a runnable test command or configure verify.command before GOALS_MET.';
+        store.addNote({
+          taskSet,
+          category: 'verify_tip',
+          title: 'Missing deterministic verification for GOALS_MET',
+          content: msg,
+          tags: ['stop_gate', 'verify'],
+          importance: 3,
+        });
+        return { outcome: 'continue', reason: msg, verifyStatus: 'fail', passingGatesCount };
+      }
+      return {
+        outcome: 'blocked',
+        reason: 'cannot confirm GOALS_MET without a deterministic verify command or acceptance gate; configure verify.command, add a test script, or explicitly set goals.requireVerificationOnStop: false',
+        verifyStatus: 'fail',
+        passingGatesCount,
+      };
+    }
+    verifyStatus = 'unconfigured_allowed';
+  }
+
+  // Execute global baseline verify steps.
+  let qualifyingDeterministicPasses = 0;
+  const verifyLogs: string[] = [];
+  for (const step of verifyPlan.baseline) {
+    const res = await runVerify(paths.root, step.command, Math.max(1000, Math.round(step.timeoutMin * 60_000)));
+    verifyLogs.push(`[${step.label}] ${step.command}: ${res.ok ? 'pass' : `fail (exit ${res.code ?? 'none'})`}`);
+    if (!res.ok) {
+      const detail = `Stop verification failed on "${step.command}" (exit ${res.code ?? 'none'}): ${squash(res.output, 400)}`;
+      store.addNote({
+        taskSet,
+        category: 'blocker',
+        title: `Stop verify failed: ${step.label}`,
+        content: detail,
+        tags: ['stop_gate', 'verify'],
+        importance: 3,
+      });
+      return { outcome: 'continue', reason: detail, verifyStatus: 'fail', passingGatesCount };
+    }
+    passingGatesCount += 1;
+    qualifyingDeterministicPasses += 1;
+  }
+
+  // Evaluate GOALS.md version:2 JSON acceptance specs:
+  // - __goals_global__: always blocking
+  // - must goals: always blocking
+  // - should/nice goals: skipped when unmet/partial/deferred; evaluated when claimed `met`
+  const runVerifyFn = (cmd: string, timeoutMs: number, env?: Record<string, string>) => runVerify(paths.root, cmd, timeoutMs, env);
+  const gateSummaries: string[] = [];
+
+  const evalSpec = async (
+    scopeId: string,
+    title: string,
+    spec: NonNullable<ParsedGoalsDoc['globalAcceptance']>,
+    optsSpec: { countsForStopVerification: boolean },
+  ): Promise<{ ok: boolean; pendingHuman?: string; reason?: string }> => {
+    const ev = await evaluateAcceptance({
+      paths,
+      task: syntheticGateTask(scopeId, title),
+      spec,
+      config,
+      taskBaseSha: goalSetBaseSha,
+      revision: nonProtectedRev,
+      log: ctx.log,
+      store,
+      taskSet,
+      goalsSha256: goalsDoc.sha256,
+      designManifestSha256: designSha256,
+      runVerify: runVerifyFn,
+      changedFiles: (base) => changedFilesSince(paths.root, base, ctx.exclude),
+      verifyRetries: config.verify.retries,
+    });
+    const criterionById = new Map(spec.criteria.map((c) => [c.id, c]));
+    for (const r of ev.results) {
+      if (r.status === 'pass') {
+        passingGatesCount += 1;
+        const crit = criterionById.get(r.criterionId);
+        if (optsSpec.countsForStopVerification && crit?.blocking !== false && r.gate !== 'diff' && r.gate !== 'human') {
+          qualifyingDeterministicPasses += 1;
+        }
+      }
+      gateSummaries.push(`${scopeId}/${r.criterionId}/${r.gate}:${r.status}`);
+    }
+    if (ev.decision.accepted) return { ok: true };
+    if (ev.decision.status === 'pending_human') {
+      return { ok: false, pendingHuman: `${scopeId}: ${ev.decision.reasons.join('; ')}` };
+    }
+    return { ok: false, reason: `${scopeId}: ${ev.decision.reasons.join('; ')}` };
+  };
+
+  if (goalsDoc.globalAcceptance) {
+    const r = await evalSpec(GLOBAL_ACCEPTANCE_SCOPE_ID, 'Global Stop Criteria', goalsDoc.globalAcceptance, { countsForStopVerification: true });
+    if (r.pendingHuman) return { outcome: 'blocked', reason: `waiting for human approval: ${r.pendingHuman}`, verifyStatus: 'fail', passingGatesCount };
+    if (!r.ok) {
+      store.addNote({ taskSet, category: 'blocker', title: 'Global acceptance gate failed', content: r.reason ?? 'global gate failed', tags: ['stop_gate'], importance: 3 });
+      return { outcome: 'continue', reason: r.reason ?? 'global acceptance gate failed', verifyStatus: 'fail', passingGatesCount };
+    }
+  }
+
+  for (const parsedGoal of goalsDoc.goals) {
+    if (!parsedGoal.acceptance) continue;
+    const assessed = statusById.get(parsedGoal.id);
+    if (parsedGoal.priority !== 'must' && assessed?.status !== 'met') {
+      gateSummaries.push(`${parsedGoal.id}:skipped(optional ${assessed?.status ?? 'unmet'})`);
+      continue;
+    }
+    const r = await evalSpec(parsedGoal.id, parsedGoal.title, parsedGoal.acceptance, { countsForStopVerification: parsedGoal.priority === 'must' });
+    if (r.pendingHuman) {
+      return { outcome: 'blocked', reason: `waiting for human approval on ${parsedGoal.id}: ${r.pendingHuman}`, verifyStatus: 'fail', passingGatesCount };
+    }
+    if (!r.ok) {
+      const msg = parsedGoal.priority === 'must'
+        ? `Mandatory goal ${parsedGoal.id} acceptance gate failed: ${r.reason}`
+        : `Optional goal ${parsedGoal.id} was claimed "met" but failed its acceptance gate (fix it or reclassify as partial/deferred): ${r.reason}`;
+      store.addNote({ taskSet, category: 'blocker', title: `Goal ${parsedGoal.id} gate failed`, content: msg, tags: ['stop_gate', parsedGoal.id], importance: 3 });
+      return { outcome: 'continue', reason: msg, verifyStatus: 'fail', passingGatesCount };
+    }
+  }
+
+  // Enforce runtime passing deterministic evidence when requireVerificationOnStop is true:
+  // existence of a gate (e.g. a failing non-blocking gate) is never sufficient without at least one
+  // qualifying passing deterministic check.
+  if (config.goals.requireVerificationOnStop && qualifyingDeterministicPasses === 0) {
+    const msg = 'cannot confirm GOALS_MET: requireVerificationOnStop is true, but zero qualifying deterministic checks passed; configure verify.command, add a passing blocking verify/metric/visual gate on global or [must] goals, or set goals.requireVerificationOnStop: false';
+    return { outcome: 'blocked', reason: msg, verifyStatus: 'fail', passingGatesCount };
+  }
+
+  // ── Gate 3: Durable Final Code Review & Art Pass Coverage ──────────────────
+  const ensurePassCoverage = async (kind: 'code_review' | 'art_pass'): Promise<{ ok: boolean; halt?: { category: string; reason: string }; pass?: ReviewPassRow }> => {
+    const cfg = kind === 'art_pass' ? config.goals.artPass : config.goals.codeReview;
+    if (!cfg.enabled || cfg.cadence === 'off') return { ok: true };
+
+    if (kind === 'art_pass' && cfg.cadence === 'on_ui_touch') {
+      const repoFiles = trackedRepoFiles(paths.root);
+      const applicable = isArtPassApplicable({ files: repoFiles, pathGlobs: config.goals.artPass.pathGlobs, goals: activeGoals });
+      if (!applicable) {
+        const existingSkipped = store.findCompletedReviewPass({
+          taskSet,
+          passKind: 'art_pass',
+          reviewedTreeSha: nonProtectedTreeSha,
+          goalsSha256: goalsDoc.sha256,
+          designManifestSha256: designSha256,
+          allowSkipped: true,
+        });
+        if (!existingSkipped) {
+          store.createReviewPass({
+            runId: ctx.runId,
+            taskSet,
+            cycleNum: opts.cycleNum,
+            passKind: 'art_pass',
+            triggerReason: 'before_stop',
+            baseSha: goalSetBaseSha,
+            reviewedTreeSha: nonProtectedTreeSha,
+            goalsSha256: goalsDoc.sha256,
+            designManifestSha256: designSha256,
+            status: 'skipped',
+            verdict: 'skipped_not_applicable',
+            summary: 'no art/UI paths in repo and no [art] goals',
+            completedAt: nowIso(),
+          });
+        }
+        return { ok: true };
+      }
+    }
+
+    const existing = store.findCompletedReviewPass({
+      taskSet,
+      passKind: kind,
+      reviewedTreeSha: nonProtectedTreeSha,
+      goalsSha256: goalsDoc.sha256,
+      designManifestSha256: designSha256,
+    });
+    if (existing) return { ok: true, pass: existing };
+
+    const pass = store.createReviewPass({
+      runId: ctx.runId,
+      taskSet,
+      cycleNum: opts.cycleNum,
+      passKind: kind,
+      triggerReason: 'before_stop',
+      baseSha: goalSetBaseSha,
+      reviewedTreeSha: nonProtectedTreeSha,
+      goalsSha256: goalsDoc.sha256,
+      designManifestSha256: designSha256,
+      status: 'pending',
+    });
+    const ran = await executeReviewPass({
+      root: paths.root,
+      store,
+      config,
+      runSession: opts.runner,
+      pass,
+      goalsDoc,
+      designContext: opts.designContext,
+      commitTreeSha,
+      protectedPaths: ctx.protectedPaths,
+      readOnlyEvidenceMode: evidenceMode(config, cfg.role),
+    });
+    if (!ran.ok) {
+      return { ok: false, halt: { category: 'review_unavailable', reason: `${kind} before stop failed: ${ran.error ?? 'unavailable'}` } };
+    }
+    addEvent(ctx, {
+      type: kind,
+      level: ran.blockingOpenCount > 0 ? 'warning' : 'info',
+      message: `final ${kind} on tree ${nonProtectedTreeSha.slice(0, 10)}: ${ran.pass.verdict} (new=${ran.pass.findings_new}, blocking=${ran.blockingOpenCount})`,
+    });
+    return { ok: true, pass: ran.pass };
+  };
+
+  for (const kind of ['code_review', 'art_pass'] as const) {
+    const cov = await ensurePassCoverage(kind);
+    if (!cov.ok) {
+      return { outcome: 'halted', reason: cov.halt!.reason, verifyStatus, passingGatesCount, halt: cov.halt };
+    }
+  }
+
+  const blockingFindings = openBlockingFindings(store, taskSet, config);
+  if (blockingFindings.length) {
+    const detail = `Cannot accept GOALS_MET: ${blockingFindings.length} open blocking review finding(s): ${blockingFindings.slice(0, 5).map((f) => `${f.finding_key}[${f.severity}]`).join(', ')}`;
+    return { outcome: 'continue', reason: detail, verifyStatus, passingGatesCount };
+  }
+
+  // ── Gate 4: Two-Key Advisor Stop Audit (or explicit SKIPPED_BY_CONFIG) ──────
+  let stopAuditVerdict: StopProtocolResult['stopAuditVerdict'] = 'SKIPPED_BY_CONFIG';
+  let stopAuditFeedback = 'goals.requireAdvisorStopApproval is false (explicit single-key stop)';
+
+  if (config.goals.requireAdvisorStopApproval) {
+    const reviewSummary = store.listReviewPasses({ taskSet, reviewedTreeSha: nonProtectedTreeSha })
+      .map((r) => `- ${r.pass_kind}: ${r.status}/${r.verdict ?? '-'} (new=${r.findings_new}, blocking=${r.blocking_open_count}) — ${r.summary ?? ''}`)
+      .join('\n');
+    const scorecardLines = assessment.goalStatuses.map((s) => {
+      const g = activeGoals.find((x) => x.id === s.id);
+      return `- ${s.id} [${g?.priority ?? 'must'}] => ${s.status}: ${s.evidence}${s.remaining ? ` (remaining: ${s.remaining})` : ''}`;
+    }).join('\n');
+    const commitLines = opts.completedTasks.map((t) => `- ${t.id} (${t.status}, ${t.final_commit_sha ?? '-'}) — ${t.title}`).join('\n');
+    const auditPrompt = [
+      'You are the independent Advisor performing a strict read-only Stop Audit (`goal_stop_audit`) before Symphony accepts GOALS_MET.',
+      `## GOALS.md\n${goalsDoc.raw}`,
+      `## Design Docs\n${opts.designContext}`,
+      `## Gap Analyzer's 1:1 Goal Scorecard\n${scorecardLines}`,
+      `## Gap Analyzer Rationale\n${assessment.rationale}`,
+      `## Deterministic Verification & Acceptance Evidence (verifyStatus=${verifyStatus})\n${verifyLogs.join('\n') || '(none)'}\n${gateSummaries.join(', ') || '(no goal gates)'}`,
+      `## Durable Review Passes on Tree ${nonProtectedTreeSha.slice(0, 12)}\n${reviewSummary || '(none)'}`,
+      `## Completed Synthesized Tasks\n${commitLines || '(none)'}`,
+      evidenceMode(config, config.goals.stopAuditRole)
+        ? 'All repository/shell tools are disabled; rely only on the evidence above.'
+        : 'Do NOT modify files. Inspect the live repository read-only to confirm claims are grounded.',
+      'Decide whether all [must] goals and stop criteria are genuinely satisfied "good enough" to stop the run.',
+      'End with exactly one line: VERDICT: APPROVED, VERDICT: NEEDS_WORK, or VERDICT: BLOCKED.',
+    ].join('\n\n');
+
+    const auditRes = await opts.runner({
+      kind: 'goal_stop_audit',
+      role: config.goals.stopAuditRole,
+      prompt: auditPrompt,
+      taskId: 'goal_stop_audit',
+      timeoutMin: config.goals.timeoutMin,
+    });
+    if (!auditRes.ok) {
+      return {
+        outcome: 'halted',
+        reason: `Advisor stop audit unavailable: ${auditRes.error ?? 'session failed'}`,
+        verifyStatus,
+        passingGatesCount,
+        halt: { category: 'advisor_unavailable', reason: `Advisor stop audit unavailable: ${auditRes.error ?? 'session failed'}` },
+      };
+    }
+    const parsed = parseStopAuditVerdict(auditRes.text);
+    stopAuditVerdict = parsed.verdict ?? 'NEEDS_WORK';
+    stopAuditFeedback = parsed.feedback;
+
+    if (stopAuditVerdict === 'NEEDS_WORK') {
+      store.addNote({
+        taskSet,
+        category: 'stop_rejection',
+        title: 'Advisor Stop Audit rejected GOALS_MET',
+        content: stopAuditFeedback,
+        tags: ['advisor', 'goal_stop_audit'],
+        importance: 3,
+      });
+      store.addDecision({
+        taskSet,
+        kind: 'goal_stop',
+        summary: 'Advisor Stop Audit returned NEEDS_WORK',
+        rationale: squash(stopAuditFeedback, 500),
+        affectedTasks: activeGoals.map((g) => g.id),
+      });
+      addEvent(ctx, { type: 'goal_stop_rejected', level: 'warning', message: `Advisor Stop Audit rejected GOALS_MET: ${squash(stopAuditFeedback, 240)}` });
+      return {
+        outcome: 'continue',
+        reason: `Advisor Stop Audit returned NEEDS_WORK: ${squash(stopAuditFeedback, 300)}`,
+        verifyStatus,
+        stopAuditVerdict,
+        stopAuditFeedback,
+        advisorRejected: true,
+        passingGatesCount,
+      };
+    }
+    if (stopAuditVerdict === 'BLOCKED') {
+      return {
+        outcome: 'blocked',
+        reason: `Advisor Stop Audit returned BLOCKED: ${squash(stopAuditFeedback, 300)}`,
+        verifyStatus,
+        stopAuditVerdict,
+        stopAuditFeedback,
+        passingGatesCount,
+      };
+    }
+  } else {
+    addEvent(ctx, { type: 'warning', level: 'warning', message: 'GOALS_MET accepted without Advisor Stop Audit (goals.requireAdvisorStopApproval=false)' });
+  }
+
+  // Final drift verification right before recording `goals_approved_tree_sha`.
+  const finalNonProtected = worktreeRevision(paths.root, ctx.exclude)?.tree;
+  const finalGoals = loadGoalsDoc(paths.goals, { maxBytes: config.goals.maxGoalsBytes });
+  const finalManifest = buildDesignManifest(paths, config, finalGoals);
+  if (finalNonProtected !== nonProtectedTreeSha || finalGoals.sha256 !== goalsDoc.sha256 || finalManifest.sha256 !== designSha256) {
+    return {
+      outcome: 'continue',
+      reason: 'Repository tree or planning docs drifted during stop audit; invalidating GOALS_MET approval',
+      verifyStatus,
+      stopAuditVerdict,
+      stopAuditFeedback,
+      passingGatesCount,
+    };
+  }
+
+  store.transaction(() => {
+    store.updateRun(ctx.runId, {
+      goals_approved_tree_sha: nonProtectedTreeSha,
+      goals_sha256: goalsDoc.sha256,
+      design_manifest_sha256: designSha256,
+    });
+    store.updateGapAssessment(opts.assessmentId, {
+      verify_status: verifyStatus,
+      stop_audit_verdict: stopAuditVerdict,
+      stop_audit_feedback: stopAuditFeedback,
+    });
+    store.addDecision({
+      taskSet,
+      kind: 'goal_stop',
+      summary: `GOALS_MET confirmed (${stopAuditVerdict}) at tree ${nonProtectedTreeSha.slice(0, 12)}`,
+      rationale: squash(stopAuditFeedback, 500),
+      affectedTasks: activeGoals.map((g) => g.id),
+    });
+  });
+
+  addEvent(ctx, { type: 'goals_met', message: `GOALS_MET confirmed (${stopAuditVerdict}) at tree ${nonProtectedTreeSha.slice(0, 12)}` });
+  await slackNotify(ctx, 'goalsMet', `Goals met (${stopAuditVerdict})`, [
+    `${activeGoals.filter((g) => g.priority === 'must').length} mandatory goals met`,
+    `tree ${nonProtectedTreeSha.slice(0, 12)}`,
+  ]);
+
+  return {
+    outcome: 'approved',
+    reason: `GOALS_MET confirmed (${stopAuditVerdict})`,
+    verifyStatus,
+    stopAuditVerdict,
+    stopAuditFeedback,
+    passingGatesCount,
+    approvedTreeSha: nonProtectedTreeSha,
+  };
+}

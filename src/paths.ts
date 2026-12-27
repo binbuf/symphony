@@ -6,6 +6,8 @@ export interface PathOverrides {
   /** Planning package directory. Default `docs/` (a legacy `.docs/` is honoured when present). */
   docs?: string;
   roadmap?: string;
+  /** Goal-driven execution spec (`docs/GOALS.md`). */
+  goals?: string;
   progress?: string;
   /** Per-task progress notes (`TNN.md`). Default `docs/progress/`. */
   progressDir?: string;
@@ -27,6 +29,8 @@ export interface Paths {
   root: string;
   docs: string;
   roadmap: string;
+  /** Goal-driven spec (`docs/GOALS.md`). */
+  goals: string;
   progress: string;
   /** Per-task progress notes (`TNN.md`), one file per task. */
   progressDir: string;
@@ -108,6 +112,7 @@ export function resolvePaths(rootOverride?: string, overrides: PathOverrides = {
     root,
     docs,
     roadmap: abs(root, overrides.roadmap ?? join(docs, 'ROADMAP.md')),
+    goals: abs(root, overrides.goals ?? join(docs, 'GOALS.md')),
     progress: abs(root, overrides.progress ?? join(docs, 'PROGRESS.md')),
     progressDir: abs(root, overrides.progressDir ?? join(docs, 'progress')),
     tasksDir,

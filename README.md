@@ -54,6 +54,11 @@ reference. Key sections:
   dependency-safe pivots, deterministic anti-thrash stall detection, caps).
 - **`advisor`**: read-only Author ↔ Advisor pre-review and post-review with revision-bound
   (`approved_tree_sha`) approvals.
+- **`goals`** *(v2.1)*: optional **Goal-Driven Execution Mode** (`execution.mode: goals`). Instead of
+  pre-defining `docs/ROADMAP.md` and `docs/tasks/*.md`, author `docs/GOALS.md` + `docs/design/**` and
+  let Symphony run a live Gap Analysis before the first task and after every completed task,
+  synthesizing bounded dynamic tasks (`D01`, `D02`, …) with durable `code_review` and `art_pass`
+  verification and a multi-gate stop protocol.
 - **`timeoutCheck`**: non-overlapping read-only LLM health checks with `(session_id, check_seq)`
   verdict fencing and checkpoint-preserving `kill_and_rerun`.
 - **`watch`**: critical-event-driven + hourly holistic SQLite digest.
@@ -73,20 +78,21 @@ reference. Key sections:
 ## Commands
 
 ```bash
-symphony run [--wait] [--detach|--no-tui] [--foreground] [flags]
+symphony run [--mode roadmap|goals|auto] [--goals PATH] [--baseline REF] [--replan] [--wait] [--detach|--no-tui] [--foreground] [flags]
 symphony start [flags]               # alias: run --detach
-symphony attach [--set NAME]         # Ink TUI (q / Ctrl-C detach; S opens Stop menu)
+symphony attach [--set NAME]         # Ink TUI (q / Ctrl-C detach; S opens Stop menu; g toggles Goals drawer)
 symphony stop [--wrap-up] [--force]  # graceful pause at next boundary / wrap up now / force stop
-symphony status [--json]             # run/task table + role-level cost attribution
-symphony logs [T05]
-symphony doctor                      # Node>=24 FTS5, git, providers, catalog, read-only, verify
-symphony lint
-symphony init                        # scaffold docs/ROADMAP.md, tasks/, design/, adr/ + YAML config
-symphony accept T05 [--note "..."]
-symphony approve T05 [criterion] [--by "name"] [--note "..."]
+symphony status [--json] [--mode M]  # run/task/goal status + role-level cost attribution
+symphony goals [--json] [--findings] # live Goal Scorecard, Gap Analysis history, reviews & open findings
+symphony logs [T05|D01]
+symphony doctor [--mode M]           # Node>=24 FTS5, git, providers, catalog, read-only, verify
+symphony lint [--mode M]
+symphony init [--mode roadmap|goals] # scaffold docs/ROADMAP.md or docs/GOALS.md + design/ + YAML config
+symphony accept T05|D01 [--note "..."]
+symphony approve T05|G01|--global [criterion] [--by "name"] [--note "..."]
 symphony attention [--json]
-symphony steer T05 "note" [--by "name"]
-symphony reset T05 [--revert] | --all
+symphony steer T05|D01|G01|--global "note" [--by "name"]
+symphony reset T05|D01 [--revert] | --all
 symphony clear-halt
 symphony memory search "<query>"
 symphony memory notes [--task T05] [--path src/]
@@ -96,7 +102,7 @@ symphony memory export [--out docs/SUMMARY.md]
 symphony advise <file.md> --out <final.md> [--max-rounds N] [--context a,b]
 symphony advise --query "..." --out <doc.md>
 symphony migrate [--no-seed]
-symphony brief
+symphony brief [--mode roadmap|goals]
 ```
 
 Exit codes: `0` done/paused · `1` unexpected error · `2` blocked/failed · `3` halted ·
@@ -158,6 +164,51 @@ Author and Advisor must both report `SATISFIED` on the **exact same draft SHA-25
 written (atomically, with an in-place backup). If `--max-rounds` is exhausted without agreement,
 `--out` is left untouched, the latest draft + open disagreements are written to
 `.symphony/runs/advise-<stamp>/unresolved-draft.md`, and Symphony exits `5`.
+
+## Goal-Driven Execution Mode (`execution.mode: goals`)
+
+When you want Symphony to plan and iterate directly from design docs and high-level goals rather than
+a pre-defined task list, initialize or configure Goal-Driven Mode:
+
+```bash
+symphony init --mode goals
+symphony doctor
+symphony run
+symphony goals          # inspect live Goal Scorecard, Gap Analysis history, reviews & open findings
+```
+
+How it works:
+
+1. **Human-owned protected documents**: `docs/GOALS.md`, `docs/design/**`, and any configured
+   `goals.designDocs` (and `GOALS.md` front matter `designDocs`) paths are strictly human-authored. Symphony never mutates them, never stages or commits operator
+   edits to them, and never overwrites working or staged edits during checkpoint restore (recovery uses
+   a lock-first atomic index swap that preserves protected index entries). If you edit protected docs
+   mid-task, Symphony checkpoints the interrupted code and blocks cleanly until you run
+   `symphony run --replan`.
+2. **Live Gap Analysis**: Before the first task and after every completed task (plus a mandatory final
+   assessment after the last permitted task), a read-only planner inspects the repo, `docs/GOALS.md`,
+   design specs, SQLite memory, and open review findings. It emits a strict 1:1 assessment of every
+   active goal and either synthesizes the single highest-leverage dynamic task (`D01`, `D02`, …,
+   archived under gitignored `.symphony/runs/tasks/D01.md` and SQLite `tasks.spec_markdown`) or
+   proposes `GOALS_MET`.
+3. **Shared Ralph + Advisor execution & additive verification**: Synthesized tasks run through the
+   same Ralph + Advisor pipeline (`preReviewMode: auto` uses `advisor_only` when the planner is
+   already the Author role, or `full` otherwise). Task verification is strictly **additive** over
+   human-authored baseline commands and allowlisted `verify.profiles` — planner-generated tasks can
+   never weaken or inject arbitrary verification shell commands.
+4. **Durable quality reviews**: Separate read-only `code_review` (default `every_task`) and `art_pass`
+   (default `on_ui_touch`, fail-closed read-only) passes are scheduled atomically with task completion
+   in SQLite (`review_passes` + `review_findings`) and drained after any crash before planning another
+   task.
+5. **Multi-Gate Stop Protocol & convergence**: `GOALS_MET` succeeds only when all `must` goals are
+   explicitly `met` with evidence, deterministic verification and `GOALS.md` `version: 2` JSON
+   acceptance gates pass (with human approvals bound to `(nonProtectedTreeSha, evidenceHash,
+   goalsSha256, designManifestSha256)` via `symphony approve G01 <criterion>` / `--global`), required
+   review passes cover the current tree with zero open blocking findings, and the read-only Advisor
+   Stop Audit returns `APPROVED`. Semantic progress (`ProgressVector`), A→B→A tree oscillation, and
+   independent stop-attempt caps prevent infinite loops.
+
+Roadmap mode (`execution.mode: roadmap`, the default) remains fully isolated by `mode_scope`.
 
 ## `timeoutCheck` & `watch`
 

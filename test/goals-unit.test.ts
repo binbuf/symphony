@@ -1,0 +1,788 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { assertAuxiliaryReadOnly, assertGoalModeConfig } from '../src/advisor/index.js';
+import { DEFAULTS, loadConfig } from '../src/config.js';
+import {
+  atomicReplaceIndexPreserving,
+  commitAll,
+  commitExactTree,
+  commitTreeRevision,
+  createCheckpoint,
+  EMPTY_TREE_SHA,
+  reconcileStaleIndexLock,
+  resolveBaselineRef,
+  restoreCheckpoint,
+  snapshotProtectedDocs,
+  worktreeRevision,
+} from '../src/git.js';
+import {
+  buildDesignManifest,
+  enqueuePostTaskReviewsInTx,
+  hasDeterministicStopVerification,
+  isArtPassApplicable,
+  loadGoalsDoc,
+  parseAndValidateGapResponse,
+  parseGoalsDoc,
+  resolveExecutionMode,
+  resolveGoalVerifyPlan,
+  resolveProtectedPaths,
+} from '../src/goals/index.js';
+import { resolvePaths } from '../src/paths.js';
+import { validatePivotProposal } from '../src/ralph/pivot.js';
+import { LATEST_SCHEMA_VERSION, openMemoryStore, openStore, type GoalRow } from '../src/store/index.js';
+import { MIGRATIONS } from '../src/store/schema.js';
+import { gitRepo, tempDir } from './helpers.js';
+
+const NODE_PASS = `${JSON.stringify(process.execPath)} -e "process.exit(0)"`;
+
+function gitOut(dir: string, args: string[]): string {
+  return execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' }).trim();
+}
+
+function validGoalsMd(extra = ''): string {
+  return `---
+verify: ${JSON.stringify(NODE_PASS)}
+designDocs:
+  - docs/design
+---
+# Project Goals
+
+## Intent
+Ship a reliable CLI tool.
+
+## Goals
+
+### G01 [must] Core implementation
+Implement core feature cleanly.
+
+\`\`\`symphony-acceptance
+{
+  "version": 2,
+  "criteria": [
+    {
+      "id": "core_diff",
+      "text": "Core file changed",
+      "blocking": true,
+      "gates": [{ "kind": "diff", "paths": ["src/"] }]
+    }
+  ]
+}
+\`\`\`
+
+### G02 Untitled priority defaults to must
+Must also work without explicit tag.
+
+### G03 [should] [art] Polished UI
+Optional visual polish.
+
+## Global Acceptance
+
+\`\`\`symphony-acceptance
+{
+  "version": 2,
+  "criteria": [
+    {
+      "id": "global_ok",
+      "text": "Global verify passes",
+      "blocking": true,
+      "gates": [{ "kind": "verify", "command": ${JSON.stringify(NODE_PASS)} }]
+    }
+  ]
+}
+\`\`\`
+${extra}
+`;
+}
+
+function toGoalRows(parsed: ReturnType<typeof parseGoalsDoc>): GoalRow[] {
+  return parsed.goals.map((g, i) => ({
+    id: g.id,
+    task_set: 'default',
+    priority: g.priority,
+    tags_json: JSON.stringify(g.tags),
+    tags: g.tags,
+    title: g.title,
+    description: g.description,
+    acceptance_json: g.acceptance ? JSON.stringify(g.acceptance) : null,
+    sort_order: i + 1,
+    status: 'unmet',
+    evidence_summary: null,
+    remaining_summary: null,
+    last_assessed_cycle: null,
+    content_hash: g.contentHash,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  }));
+}
+
+// ── 1. Config, Mode Resolution & Fail-Closed Preflight ────────────────────────
+test('execution.mode defaults to roadmap and mode: auto fails closed on ambiguity', () => {
+  const dir = tempDir('symphony-mode-');
+  const paths = resolvePaths(dir);
+  assert.equal(DEFAULTS.execution.mode, 'roadmap');
+  assert.equal(resolveExecutionMode(paths, DEFAULTS), 'roadmap');
+
+  mkdirSync(join(dir, 'docs'), { recursive: true });
+  writeFileSync(paths.roadmap, '# Roadmap\n\n- [ ] T01 — A\n');
+  writeFileSync(paths.goals, validGoalsMd());
+
+  const autoCfg = { ...DEFAULTS, execution: { ...DEFAULTS.execution, mode: 'auto' as const } };
+  assert.throws(
+    () => resolveExecutionMode(paths, autoCfg),
+    /both.*exist/i,
+    'auto mode must fail closed when both ROADMAP.md and GOALS.md exist',
+  );
+  assert.equal(resolveExecutionMode(paths, autoCfg, { cli: { mode: 'goals' } }), 'goals');
+  assert.equal(resolveExecutionMode(paths, autoCfg, { cli: { mode: 'roadmap' } }), 'roadmap');
+
+  // Goals-only directory resolves to goals in auto mode.
+  const dir2 = tempDir('symphony-mode-goals-');
+  const paths2 = resolvePaths(dir2);
+  mkdirSync(join(dir2, 'docs'), { recursive: true });
+  writeFileSync(paths2.goals, validGoalsMd());
+  assert.equal(resolveExecutionMode(paths2, autoCfg), 'goals');
+});
+
+test('fail-closed read-only enforcement for goal-mode roles including art and stop approval', () => {
+  const baseFake = {
+    ...DEFAULTS,
+    models: {
+      workhorse: { provider: 'fake' as const, model: 'test' },
+      art: { provider: 'cursor' as const, model: 'auto' }, // cursor has readOnlyEnforcement: 'none'
+      escalation: { provider: 'fake' as const, model: 'test' },
+      author: { provider: 'fake' as const, model: 'test' },
+      advisor: { provider: 'fake' as const, model: 'test' },
+      utility: { role: 'workhorse' as const },
+    },
+    advisor: { ...DEFAULTS.advisor, enabled: true },
+    watch: { ...DEFAULTS.watch, enabled: false },
+    timeoutCheck: { ...DEFAULTS.timeoutCheck, enabled: false },
+  };
+
+  // In roadmap mode, models.art is not an auxiliary read-only role, so this passes.
+  assert.doesNotThrow(() => assertAuxiliaryReadOnly(baseFake, [], { mode: 'roadmap' }));
+
+  // In goals mode with artPass enabled, cursor (readOnlyEnforcement: 'none') must fail closed with exit 4.
+  assert.throws(
+    () => assertAuxiliaryReadOnly(baseFake, [], { mode: 'goals' }),
+    (e: unknown) => (e as { exitCode?: number }).exitCode === 4 && /read-only/i.test(String(e)),
+  );
+
+  // requireAdvisorStopApproval: true with advisor.enabled: false must fail closed with exit 4.
+  const badStopCfg = {
+    ...baseFake,
+    models: { ...baseFake.models, art: { provider: 'fake' as const, model: 'test' } },
+    advisor: { ...DEFAULTS.advisor, enabled: false },
+    goals: { ...DEFAULTS.goals, requireAdvisorStopApproval: true },
+  };
+  assert.throws(
+    () => assertGoalModeConfig(badStopCfg),
+    (e: unknown) => (e as { exitCode?: number }).exitCode === 4 && /requireAdvisorStopApproval/i.test(String(e)),
+  );
+  assert.throws(
+    () => assertAuxiliaryReadOnly(badStopCfg, [], { mode: 'goals' }),
+    (e: unknown) => (e as { exitCode?: number }).exitCode === 4,
+  );
+});
+
+// ── 2. Strict GOALS.md Parser ─────────────────────────────────────────────────
+test('GOALS.md parser enforces version:2 JSON, section scoping, default must priority, and fails closed on YAML/duplicates', () => {
+  const parsed = parseGoalsDoc(validGoalsMd());
+  assert.deepEqual(parsed.errors, []);
+  assert.equal(parsed.goals.length, 3);
+  assert.equal(parsed.goals[0].id, 'G01');
+  assert.equal(parsed.goals[0].priority, 'must');
+  assert.ok(parsed.goals[0].acceptance);
+  assert.equal(parsed.goals[1].id, 'G02');
+  assert.equal(parsed.goals[1].priority, 'must', 'untagged goal must default to must');
+  assert.equal(parsed.goals[2].id, 'G03');
+  assert.equal(parsed.goals[2].priority, 'should');
+  assert.deepEqual(parsed.goals[2].tags, ['art']);
+  assert.ok(parsed.globalAcceptance);
+  assert.equal(parsed.globalAcceptance.criteria[0].id, 'global_ok');
+
+  // Rejects YAML inside symphony-acceptance (parseGoalsDoc records errors; loadGoalsDoc throws).
+  const badYaml = parseGoalsDoc(`# Goals\n\n## Goals\n\n### G01 [must] Bad YAML\n\n\`\`\`symphony-acceptance\nversion: 2\ncriteria: []\n\`\`\`\n`);
+  assert.ok(badYaml.errors.length > 0 && /JSON/i.test(badYaml.errors.join(' ')), `expected JSON error, got: ${badYaml.errors.join('; ')}`);
+
+  const dir = tempDir('symphony-bad-goals-');
+  const badFile = join(dir, 'GOALS.md');
+  writeFileSync(badFile, `# Goals\n\n## Goals\n\n### G01 [must] Bad YAML\n\n\`\`\`symphony-acceptance\nversion: 2\ncriteria: []\n\`\`\`\n`);
+  assert.throws(() => loadGoalsDoc(badFile), /JSON/i);
+
+  // Rejects >1 acceptance block per goal.
+  const twoPerGoal = parseGoalsDoc(`# Goals\n\n## Goals\n\n### G01 [must] Two blocks\n\n\`\`\`symphony-acceptance\n{"version":2,"criteria":[{"id":"a","text":"a","gates":[{"kind":"diff"}]}]}\n\`\`\`\n\n\`\`\`symphony-acceptance\n{"version":2,"criteria":[{"id":"b","text":"b","gates":[{"kind":"diff"}]}]}\n\`\`\`\n`);
+  assert.ok(twoPerGoal.errors.length > 0 && /one|multiple/i.test(twoPerGoal.errors.join(' ')), `got: ${twoPerGoal.errors.join('; ')}`);
+
+  // Rejects >1 global acceptance block.
+  const twoGlobal = parseGoalsDoc(validGoalsMd(`\n\`\`\`symphony-acceptance\n{"version":2,"criteria":[{"id":"g2","text":"g2","gates":[{"kind":"diff"}]}]}\n\`\`\`\n`));
+  assert.ok(twoGlobal.errors.length > 0 && /global|multiple|one/i.test(twoGlobal.errors.join(' ')), `got: ${twoGlobal.errors.join('; ')}`);
+
+  // Rejects duplicate goal IDs.
+  const dupIds = parseGoalsDoc(`# Goals\n\n## Goals\n\n### G01 [must] First\nA\n\n### G01 [must] Second\nB\n`);
+  assert.ok(dupIds.errors.length > 0 && /duplicate/i.test(dupIds.errors.join(' ')), `got: ${dupIds.errors.join('; ')}`);
+
+  // Rejects empty goals file.
+  const empty = parseGoalsDoc(`# Goals\n\nNo goals here.\n`);
+  assert.ok(empty.errors.length > 0, 'empty goals file must produce parser error');
+
+  // Regression Fix 2a: Empty `## Goals` with `## Non-Goals` must NEVER turn non-goals into mandatory goals!
+  const emptyGoalsWithNonGoals = parseGoalsDoc(`# Project\n\n## Goals\n\n## Non-Goals\n- Do not build mobile app\n- Do not support IE11\n`);
+  assert.equal(emptyGoalsWithNonGoals.goals.length, 0, 'non-goals must never be parsed as goals');
+  assert.ok(emptyGoalsWithNonGoals.errors.length > 0, 'empty ## Goals with ## Non-Goals must fail with error');
+
+  // Regression Fix 2b: Missing `## Goals` when other H2 sections exist must NEVER turn Non-Goals/Intent into goals!
+  const missingGoalsSection = parseGoalsDoc(`# Project\n\n## Intent\nBuild a tool.\n\n## Non-Goals\n- Never do X\n`);
+  assert.equal(missingGoalsSection.goals.length, 0, 'missing ## Goals must never scan ## Non-Goals');
+  assert.ok(missingGoalsSection.errors.length > 0 && /## Goals/i.test(missingGoalsSection.errors.join(' ')));
+
+  // Regression Fix 2c: Mixed heading/bullet formats must be rejected rather than silently omitting goals!
+  const mixedBulletBeforeH3 = parseGoalsDoc(`# Goals\n\n## Goals\n- G01 [must] Bullet goal\n\n### G02 [must] Heading goal\nDetails.\n`);
+  assert.ok(mixedBulletBeforeH3.errors.length > 0 && /mixes/i.test(mixedBulletBeforeH3.errors.join(' ')), `expected mixed-format error, got: ${mixedBulletBeforeH3.errors.join('; ')}`);
+
+  const mixedBulletAfterH3 = parseGoalsDoc(`# Goals\n\n## Goals\n\n### G01 [must] Heading goal\n- Normal detail bullet\n\n- G02 [must] Stranded bullet goal\n`);
+  assert.ok(mixedBulletAfterH3.errors.length > 0 && /mixes/i.test(mixedBulletAfterH3.errors.join(' ')), `expected mixed-format error, got: ${mixedBulletAfterH3.errors.join('; ')}`);
+
+  // Pure bullet list under `## Goals` parses cleanly with zero errors.
+  const pureBullets = parseGoalsDoc(`# Goals\n\n## Goals\n- G01 [must] First bullet goal\n- G02 [should] Second bullet goal\n`);
+  assert.deepEqual(pureBullets.errors, []);
+  assert.deepEqual(pureBullets.goals.map((g) => `${g.id}:${g.priority}`), ['G01:must', 'G02:should']);
+
+  // Normal description bullets inside `### G01` remain valid!
+  const normalSubBullets = parseGoalsDoc(`# Goals\n\n## Goals\n\n### G01 [must] Auth\n- Support login\n- Support logout\n`);
+  assert.deepEqual(normalSubBullets.errors, []);
+  assert.equal(normalSubBullets.goals.length, 1);
+});
+
+// ── 3. Protected Git Trees, Lock-First Index Swap & Stale-Lock Recovery ───────
+test('commitTreeSha preserves tracked protected docs in HEAD while nonProtectedTreeSha excludes them', () => {
+  const dir = tempDir('symphony-git-trees-');
+  gitRepo(dir);
+  mkdirSync(join(dir, 'docs', 'design'), { recursive: true });
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  writeFileSync(join(dir, 'docs', 'GOALS.md'), '# Original Goals\n');
+  writeFileSync(join(dir, 'docs', 'design', 'arch.md'), '# Original Arch\n');
+  writeFileSync(join(dir, 'src', 'app.ts'), 'export const v = 1;\n');
+  execFileSync('git', ['-C', dir, 'add', '-A']);
+  execFileSync('git', ['-C', dir, 'commit', '-qm', 'add tracked docs and app']);
+
+  const protectedPaths = ['docs/GOALS.md', 'docs/design'];
+
+  // Operator edits protected docs AND agent edits src/app.ts.
+  writeFileSync(join(dir, 'docs', 'GOALS.md'), '# Operator Uncommitted Goal Edit\n');
+  writeFileSync(join(dir, 'docs', 'design', 'arch.md'), '# Operator Staged Design Edit\n');
+  execFileSync('git', ['-C', dir, 'add', 'docs/design/arch.md']);
+  writeFileSync(join(dir, 'src', 'app.ts'), 'export const v = 2;\n');
+
+  const commitRev = commitTreeRevision(dir, protectedPaths);
+  const nonProtRev = worktreeRevision(dir, protectedPaths);
+  assert.ok(commitRev && nonProtRev);
+  assert.notEqual(commitRev.tree, nonProtRev.tree, 'commitTreeSha and nonProtectedTreeSha must differ when tracked protected docs exist');
+
+  // Commit using commitExactTree with commitTreeSha & preserveIndexFor.
+  const outcome = commitExactTree(dir, commitRev.tree, 'D01: update app [done]', {
+    preserveIndexFor: protectedPaths,
+    runId: 'run-test-1',
+  });
+  assert.equal(outcome.status, 'committed');
+
+  // Tracked docs/GOALS.md and docs/design/arch.md MUST still exist in HEAD with their original HEAD blobs!
+  const treeListing = gitOut(dir, ['ls-tree', '-r', '--name-only', 'HEAD']).split(/\r?\n/);
+  assert.ok(treeListing.includes('docs/GOALS.md'), 'GOALS.md must NOT be deleted from HEAD');
+  assert.ok(treeListing.includes('docs/design/arch.md'), 'docs/design/arch.md must NOT be deleted from HEAD');
+  assert.equal(gitOut(dir, ['show', 'HEAD:docs/GOALS.md']), '# Original Goals');
+  assert.equal(gitOut(dir, ['show', 'HEAD:docs/design/arch.md']), '# Original Arch');
+  assert.equal(gitOut(dir, ['show', 'HEAD:src/app.ts']), 'export const v = 2;');
+
+  // Operator working edit AND staged edit must BOTH still be preserved!
+  assert.equal(readFileSync(join(dir, 'docs', 'GOALS.md'), 'utf8'), '# Operator Uncommitted Goal Edit\n');
+  assert.equal(readFileSync(join(dir, 'docs', 'design', 'arch.md'), 'utf8'), '# Operator Staged Design Edit\n');
+  assert.equal(gitOut(dir, ['show', ':docs/design/arch.md']), '# Operator Staged Design Edit');
+  assert.equal(gitOut(dir, ['show', ':docs/GOALS.md']), '# Original Goals');
+
+  // Also test commitAll with preserveHeadFor.
+  writeFileSync(join(dir, 'src', 'app.ts'), 'export const v = 3;\n');
+  const outcome2 = commitAll(dir, 'D02: update app again [done]', undefined, {
+    preserveHeadFor: protectedPaths,
+    runId: 'run-test-1',
+  });
+  assert.equal(outcome2.status, 'committed');
+  assert.equal(gitOut(dir, ['show', 'HEAD:docs/GOALS.md']), '# Original Goals');
+  assert.equal(gitOut(dir, ['show', 'HEAD:src/app.ts']), 'export const v = 3;');
+  assert.equal(gitOut(dir, ['show', ':docs/design/arch.md']), '# Operator Staged Design Edit');
+});
+
+test('lock-first atomicReplaceIndexPreserving blocks concurrent git add, handles refresh exit 1, and preserves staged edits', () => {
+  const dir = tempDir('symphony-index-lock-');
+  gitRepo(dir);
+  mkdirSync(join(dir, 'docs'), { recursive: true });
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  writeFileSync(join(dir, 'docs', 'GOALS.md'), '# V1\n');
+  writeFileSync(join(dir, 'docs', 'notes.md'), '# N1\n');
+  writeFileSync(join(dir, 'src', 'x.ts'), 'export const x = 1;\n');
+  execFileSync('git', ['-C', dir, 'add', '-A']);
+  execFileSync('git', ['-C', dir, 'commit', '-qm', 'base']);
+
+  // Unstaged working edit on GOALS.md (triggers exit 1 from `git update-index --unmerged --refresh`)
+  // + staged edit on docs/notes.md.
+  writeFileSync(join(dir, 'docs', 'GOALS.md'), '# Unstaged working edit\n');
+  writeFileSync(join(dir, 'docs', 'notes.md'), '# Staged edit\n');
+  execFileSync('git', ['-C', dir, 'add', 'docs/notes.md']);
+
+  const headTree = gitOut(dir, ['rev-parse', 'HEAD^{tree}']);
+  let concurrentBlocked = false;
+  let sentinelContent = '';
+
+  const res = atomicReplaceIndexPreserving(dir, headTree, ['docs/GOALS.md', 'docs/notes.md'], {
+    runId: 'run-lock-test',
+    onLockHeld: (lockPath) => {
+      sentinelContent = readFileSync(lockPath, 'utf8');
+      // Attempt concurrent `git add` while Symphony holds .git/index.lock — Git MUST reject it!
+      try {
+        execFileSync('git', ['-C', dir, 'add', 'docs/GOALS.md'], { stdio: 'pipe' });
+      } catch {
+        concurrentBlocked = true;
+      }
+    },
+  });
+
+  assert.equal(res.ok, true, `atomicReplaceIndexPreserving must succeed even when unstaged protected edits cause refresh exit 1 (error=${res.error ?? ''})`);
+  assert.equal(concurrentBlocked, true, 'concurrent git add must fail while Symphony holds .git/index.lock');
+  assert.match(sentinelContent, /^SYMPHONY_INDEX_LOCK v1 pid=\d+ run=run-lock-test\n?$/);
+  assert.equal(existsSync(join(dir, '.git', 'index.lock')), false, 'index.lock must be cleaned up');
+  assert.equal(gitOut(dir, ['show', ':docs/notes.md']), '# Staged edit', 'staged protected edit must survive index replacement');
+  assert.equal(readFileSync(join(dir, 'docs', 'GOALS.md'), 'utf8'), '# Unstaged working edit\n');
+});
+
+test('reconcileStaleIndexLock recovers dead Symphony sentinel locks (including faultBeforeSwap leftovers) and fails closed on foreign/empty/DIRC/live locks', () => {
+  const dir = tempDir('symphony-stale-lock-');
+  gitRepo(dir);
+  const lockPath = join(dir, '.git', 'index.lock');
+
+  // 1. 0-byte foreign lock -> fail closed (exit 4)
+  writeFileSync(lockPath, '');
+  assert.throws(
+    () => reconcileStaleIndexLock(dir, () => true),
+    (e: unknown) => (e as { exitCode?: number }).exitCode === 4,
+  );
+  assert.equal(existsSync(lockPath), true, 'must never unlink 0-byte lock');
+
+  // 2. Git DIRC binary lock -> fail closed (exit 4)
+  writeFileSync(lockPath, Buffer.from('DIRC\x00\x00\x00\x02'));
+  assert.throws(
+    () => reconcileStaleIndexLock(dir, () => true),
+    (e: unknown) => (e as { exitCode?: number }).exitCode === 4,
+  );
+  assert.equal(existsSync(lockPath), true, 'must never unlink DIRC lock');
+
+  // 3. Live PID Symphony sentinel -> fail closed (exit 4)
+  writeFileSync(lockPath, `SYMPHONY_INDEX_LOCK v1 pid=${process.pid} run=live-run\n`);
+  assert.throws(
+    () => reconcileStaleIndexLock(dir, () => true),
+    (e: unknown) => (e as { exitCode?: number }).exitCode === 4,
+  );
+  assert.equal(existsSync(lockPath), true, 'must never unlink live PID lock');
+
+  // 4. Dead PID Symphony sentinel + simulated leftover temp index -> recovered cleanly!
+  writeFileSync(lockPath, `SYMPHONY_INDEX_LOCK v1 pid=999999 run=dead-run\n`);
+  const leftoverTmp = join(dir, '.git', 'index.symphony-dead-run-999999-abc.tmp');
+  writeFileSync(leftoverTmp, 'tmp');
+  const rec = reconcileStaleIndexLock(dir, (runId) => runId === 'dead-run');
+  assert.equal(rec.recovered, true);
+  assert.equal(rec.runId, 'dead-run');
+  assert.equal(existsSync(lockPath), false, 'dead Symphony sentinel lock must be removed');
+  assert.equal(existsSync(leftoverTmp), false, 'leftover temp index for dead run must be cleaned up');
+
+  // 5. Simulate faultBeforeSwap -> leaves live sentinel lock + sibling tmp file; live PID refuses recovery.
+  const headTree = gitOut(dir, ['rev-parse', 'HEAD^{tree}']);
+  const faulted = atomicReplaceIndexPreserving(dir, headTree, [], { runId: 'fault-run', faultBeforeSwap: true });
+  assert.equal(faulted.ok, false);
+  assert.equal(existsSync(lockPath), true);
+  const tmpFiles = readdirSync(join(dir, '.git')).filter((n) => n.startsWith('index.symphony-fault-run-'));
+  assert.equal(tmpFiles.length, 1);
+  // Rewrite pid to dead pid to verify stale-lock recovery cleans both lock and tmp file.
+  writeFileSync(lockPath, `SYMPHONY_INDEX_LOCK v1 pid=999998 run=fault-run\n`);
+  const rec2 = reconcileStaleIndexLock(dir, (r) => r === 'fault-run');
+  assert.equal(rec2.recovered, true);
+  assert.equal(readdirSync(join(dir, '.git')).filter((n) => n.startsWith('index.symphony-fault-run-')).length, 0);
+});
+
+test('restoreCheckpoint with skipPaths aborts on drift unless allowProtectedDrift is set, and preserves working + staged protected edits', () => {
+  const dir = tempDir('symphony-restore-prot-');
+  gitRepo(dir);
+  mkdirSync(join(dir, 'docs', 'design'), { recursive: true });
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  writeFileSync(join(dir, 'docs', 'GOALS.md'), '# Goals v1\n');
+  writeFileSync(join(dir, 'docs', 'design', 'arch.md'), '# Arch v1\n');
+  writeFileSync(join(dir, 'src', 'app.ts'), 'export const a = 1;\n');
+  execFileSync('git', ['-C', dir, 'add', '-A']);
+  execFileSync('git', ['-C', dir, 'commit', '-qm', 'base']);
+
+  const protectedPaths = ['docs/GOALS.md', 'docs/design'];
+  const branch = gitOut(dir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const preSnap = snapshotProtectedDocs(dir, protectedPaths);
+  const preRef = createCheckpoint(dir, 'D01', 'pre', { preserveHeadFor: protectedPaths, captureIndex: true });
+  assert.ok(preRef);
+
+  // Agent modifies src/app.ts; operator edits GOALS.md (working) and docs/design/arch.md (staged).
+  writeFileSync(join(dir, 'src', 'app.ts'), 'export const a = 999;\n');
+  writeFileSync(join(dir, 'docs', 'GOALS.md'), '# Goals v2 operator edit\n');
+  writeFileSync(join(dir, 'docs', 'design', 'arch.md'), '# Arch v2 staged edit\n');
+  execFileSync('git', ['-C', dir, 'add', 'docs/design/arch.md']);
+
+  const saved = createCheckpoint(dir, 'D01', 'failed', { preserveHeadFor: protectedPaths });
+  assert.ok(saved);
+
+  // With allowProtectedDrift: false -> MUST abort restore!
+  const blockedRestore = restoreCheckpoint(dir, preRef.ref, saved, branch, {
+    skipPaths: protectedPaths,
+    allowProtectedDrift: false,
+    preProtectedSnapshot: preSnap,
+    runId: 'run-r1',
+  });
+  assert.equal(blockedRestore, false, 'restore must abort when protected docs drifted and allowProtectedDrift is false');
+  assert.equal(readFileSync(join(dir, 'src', 'app.ts'), 'utf8'), 'export const a = 999;\n');
+
+  // With allowProtectedDrift: true (--replan) -> restores src/app.ts while preserving working AND staged protected edits!
+  const replanRestore = restoreCheckpoint(dir, preRef.ref, saved, branch, {
+    skipPaths: protectedPaths,
+    allowProtectedDrift: true,
+    preProtectedSnapshot: preSnap,
+    runId: 'run-r1',
+  });
+  assert.equal(replanRestore, true, 'restore with allowProtectedDrift: true must succeed');
+  assert.equal(readFileSync(join(dir, 'src', 'app.ts'), 'utf8').replace(/\r\n/g, '\n'), 'export const a = 1;\n', 'non-protected code must be restored');
+  assert.equal(readFileSync(join(dir, 'docs', 'GOALS.md'), 'utf8').replace(/\r\n/g, '\n'), '# Goals v2 operator edit\n', 'working protected edit must be preserved');
+  assert.equal(readFileSync(join(dir, 'docs', 'design', 'arch.md'), 'utf8').replace(/\r\n/g, '\n'), '# Arch v2 staged edit\n', 'staged protected edit must be preserved');
+  assert.equal(gitOut(dir, ['show', ':docs/design/arch.md']), '# Arch v2 staged edit', 'staged protected index blob must be preserved');
+});
+
+// ── 4. SQLite Migration 4 & Mode Isolation ────────────────────────────────────
+test('SQLite migrates cleanly from v3 to v4 and enforces mode_scope isolation & cross-mode dependency rejection', () => {
+  const dir = tempDir('symphony-sql-m4-');
+  const dbPath = join(dir, 'test.db');
+
+  const store1 = openStore(dbPath);
+  store1.close();
+  assert.ok(LATEST_SCHEMA_VERSION >= 4);
+  assert.ok(MIGRATIONS.some((m) => m.version === 4));
+
+  const store = openMemoryStore();
+  try {
+    store.upsertTask({ id: 'T01', title: 'Roadmap task', modeScope: 'roadmap', origin: 'roadmap' });
+    store.upsertTask({ id: 'D01', title: 'Dynamic task 1', modeScope: 'goals', origin: 'goal_gap', goalIds: ['G01'] });
+    store.upsertTask({ id: 'D02', title: 'Dynamic task 2', modeScope: 'goals', origin: 'review_fix', goalIds: ['G01'] });
+
+    assert.deepEqual(store.listTasks('default', { modeScope: 'roadmap' }).map((t) => t.id), ['T01']);
+    assert.deepEqual(store.listTasks('default', { modeScope: 'goals' }).map((t) => t.id), ['D01', 'D02']);
+    assert.equal(store.nextDynamicTaskId('default'), 'D03');
+
+    // Cross-mode dependency must throw.
+    assert.throws(
+      () => store.setTaskDependencies('default', 'D01', ['T01']),
+      /cross-mode/i,
+    );
+
+    // Pivot validation enforces modeScope & allowCrossTaskPivot.
+    const pivotCrossMode = validatePivotProposal(store, 'default', {
+      summary: 'bad cross mode',
+      rationale: 'test',
+      dependencies: [{ taskId: 'D01', dependsOn: ['T01'] }],
+    }, { modeScope: 'roadmap' });
+    assert.equal(pivotCrossMode.ok, false);
+
+    const pivotGoalSibling = validatePivotProposal(store, 'default', {
+      summary: 'bad sibling pivot in goals mode',
+      rationale: 'test',
+      reorder: ['D02'],
+    }, { parentTaskId: 'D01', modeScope: 'goals', allowCrossTaskPivot: false });
+    assert.equal(pivotGoalSibling.ok, false);
+  } finally {
+    store.close();
+  }
+});
+
+// ── 5. Additive Verification Authority ────────────────────────────────────────
+test('resolveGoalVerifyPlan is strictly additive and ignores/never executes non-allowlisted profiles', () => {
+  const cfg = {
+    ...DEFAULTS,
+    verify: {
+      ...DEFAULTS.verify,
+      command: `${JSON.stringify(process.execPath)} -e "console.log('global')"`,
+      infer: false,
+      profiles: {
+        unit: `${JSON.stringify(process.execPath)} -e "console.log('unit')"`,
+        lint: `${JSON.stringify(process.execPath)} -e "console.log('lint')"`,
+      },
+    },
+  };
+  const parsed = parseGoalsDoc(validGoalsMd());
+  const plan = resolveGoalVerifyPlan(cfg, tempDir('symphony-vplan-'), { goalsDoc: parsed, verifyProfiles: ['unit', 'lint', 'unknown_evil'] });
+  assert.equal(plan.baseline.length, 2); // global + GOALS.md front matter
+  assert.equal(plan.profiles.length, 2); // only allowlisted unit + lint (unknown_evil ignored)
+  assert.equal(plan.all.length, 4);
+  assert.equal(plan.all[0].source, 'config');
+  assert.equal(plan.all[1].source, 'goals front matter');
+  assert.equal(plan.all[2].source, 'verify.profiles');
+  assert.equal(plan.all[3].source, 'verify.profiles');
+
+  // hasDeterministicStopVerification checks baseline + blocking GOALS.md non-diff deterministic gates.
+  const bareGoals = parseGoalsDoc(`# Goals\n\n## Goals\n\n### G01 [must] No gates\nDo thing.\n`);
+  const noVerifyCfg = { ...DEFAULTS, verify: { ...DEFAULTS.verify, command: '', infer: false, profiles: {} } };
+  const emptyPlan = resolveGoalVerifyPlan(noVerifyCfg, tempDir('symphony-noverify-'), { goalsDoc: bareGoals });
+  assert.equal(hasDeterministicStopVerification(emptyPlan, bareGoals), false);
+  assert.equal(hasDeterministicStopVerification(plan, bareGoals), true);
+  assert.equal(hasDeterministicStopVerification(emptyPlan, parsed), true);
+
+  // Regression Fix 5: A non-blocking verify gate must NOT count as deterministic stop verification!
+  const nonBlockingOnly = parseGoalsDoc(`# Goals\n\n## Goals\n\n### G01 [must] Advisory check only\n\n\`\`\`symphony-acceptance\n{"version":2,"criteria":[{"id":"advisory","text":"advisory","blocking":false,"gates":[{"kind":"verify","command":${JSON.stringify(NODE_PASS)}}]}]}\n\`\`\`\n`);
+  assert.equal(hasDeterministicStopVerification(emptyPlan, nonBlockingOnly), false);
+});
+
+test('resolveBaselineRef resolves HEAD and branch names to immutable SHAs and rejects invalid refs', () => {
+  const dir = tempDir('symphony-baseline-ref-');
+  gitRepo(dir);
+  const head = gitOut(dir, ['rev-parse', 'HEAD']);
+  const branch = gitOut(dir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+
+  assert.equal(resolveBaselineRef(dir, 'HEAD'), head);
+  assert.equal(resolveBaselineRef(dir, branch), head);
+  assert.equal(resolveBaselineRef(dir, EMPTY_TREE_SHA), EMPTY_TREE_SHA);
+  assert.equal(resolveBaselineRef(dir, 'not-a-valid-ref-xyz'), undefined);
+  assert.equal(resolveBaselineRef(dir, '   '), undefined);
+});
+
+// ── 6. Live Gap Analysis 1:1 Bijection & Stop Validation ──────────────────────
+test('parseAndValidateGapResponse enforces strict 1:1 goal bijection, forbids must=deferred, and rejects premature goals_met', () => {
+  const parsed = parseGoalsDoc(validGoalsMd());
+  const activeGoals = toGoalRows(parsed);
+  const allowedVerifyProfiles = ['unit'];
+
+  // Omitted goal -> rejected
+  const omitted = parseAndValidateGapResponse(JSON.stringify({
+    decision: 'next_task',
+    rationale: 'do G01',
+    goalStatuses: [
+      { id: 'G01', status: 'unmet', evidence: 'none', remaining: 'all' },
+      { id: 'G02', status: 'unmet', evidence: 'none', remaining: 'all' },
+    ],
+    gaps: [{ key: 'g1', goalIds: ['G01'], severity: 'high', summary: 'missing' }],
+    nextTask: {
+      title: 'Do G01',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      gapKey: 'g1',
+      recommendedRole: 'workhorse',
+      addressesFindings: [],
+      verifyProfiles: ['unit'],
+      suggestedChecks: [],
+      specMarkdown: '# Do G01',
+    },
+    lookahead: [],
+  }), { activeGoals, allowedVerifyProfiles });
+  assert.equal(omitted.ok, false);
+  assert.match(omitted.errors.join(' '), /G03/i);
+
+  // Must goal marked deferred -> rejected
+  const mustDeferred = parseAndValidateGapResponse(JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'done',
+    goalStatuses: [
+      { id: 'G01', status: 'met', evidence: 'tests pass', remaining: '' },
+      { id: 'G02', status: 'deferred', evidence: 'skipped', remaining: 'later' },
+      { id: 'G03', status: 'deferred', evidence: 'optional', remaining: '' },
+    ],
+    gaps: [],
+    lookahead: [],
+  }), { activeGoals, allowedVerifyProfiles });
+  assert.equal(mustDeferred.ok, false);
+  assert.match(mustDeferred.errors.join(' '), /must.*deferred|G02/i);
+
+  // goals_met with empty evidence -> rejected
+  const noEvidence = parseAndValidateGapResponse(JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'done',
+    goalStatuses: [
+      { id: 'G01', status: 'met', evidence: '  ', remaining: '' },
+      { id: 'G02', status: 'met', evidence: 'verified', remaining: '' },
+      { id: 'G03', status: 'deferred', evidence: 'optional', remaining: '' },
+    ],
+    gaps: [],
+    lookahead: [],
+  }), { activeGoals, allowedVerifyProfiles });
+  assert.equal(noEvidence.ok, false);
+  assert.match(noEvidence.errors.join(' '), /evidence/i);
+
+  // Unknown verify profile -> rejected
+  const badProfile = parseAndValidateGapResponse(JSON.stringify({
+    decision: 'next_task',
+    rationale: 'work',
+    goalStatuses: [
+      { id: 'G01', status: 'unmet', evidence: 'none', remaining: 'work' },
+      { id: 'G02', status: 'unmet', evidence: 'none', remaining: 'work' },
+      { id: 'G03', status: 'unmet', evidence: 'none', remaining: 'work' },
+    ],
+    gaps: [{ key: 'g1', goalIds: ['G01'], severity: 'high', summary: 'work' }],
+    nextTask: {
+      title: 'Work',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      gapKey: 'g1',
+      recommendedRole: 'workhorse',
+      addressesFindings: [],
+      verifyProfiles: ['not_in_allowlist'],
+      suggestedChecks: [],
+      specMarkdown: '# Work',
+    },
+    lookahead: [],
+  }), { activeGoals, allowedVerifyProfiles });
+  assert.equal(badProfile.ok, false);
+  assert.match(badProfile.errors.join(' '), /not_in_allowlist|profile/i);
+
+  // Valid goals_met with optional G03 deferred -> accepted!
+  const valid = parseAndValidateGapResponse(JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'All must goals satisfied.',
+    goalStatuses: [
+      { id: 'G01', status: 'met', evidence: 'src/app.ts implemented and tested', remaining: '' },
+      { id: 'G02', status: 'met', evidence: 'verified by unit tests', remaining: '' },
+      { id: 'G03', status: 'deferred', evidence: 'optional polish deferred', remaining: 'nice to have' },
+    ],
+    gaps: [],
+    lookahead: [],
+  }), { activeGoals, allowedVerifyProfiles });
+  assert.equal(valid.ok, true);
+  assert.equal(valid.value?.decision, 'goals_met');
+});
+
+// ── 7. Durable Review Passes & Art-Pass Applicability ─────────────────────────
+test('enqueuePostTaskReviewsInTx schedules code_review + art_pass durably and handles on_ui_touch skipping', () => {
+  const store = openMemoryStore();
+  try {
+    store.createRun({ id: 'r1', pid: process.pid, mode: 'goals', status: 'running' });
+    const parsed = parseGoalsDoc(validGoalsMd());
+    const goalRows = toGoalRows(parsed);
+    for (const g of parsed.goals) {
+      store.upsertGoal({
+        id: g.id,
+        taskSet: 'default',
+        priority: g.priority,
+        tags: g.tags,
+        title: g.title,
+        description: g.description,
+        sortOrder: g.sortOrder,
+        contentHash: g.contentHash,
+      });
+    }
+
+    const uiGlobs = DEFAULTS.goals.artPass.pathGlobs;
+    // Backend-only files on G01 (no [art] tag) -> art_pass not applicable.
+    assert.equal(isArtPassApplicable({ files: ['src/server.ts'], pathGlobs: uiGlobs, goals: goalRows, targetGoalIds: ['G01'] }), false);
+    // UI file -> art_pass applicable!
+    assert.equal(isArtPassApplicable({ files: ['src/components/Button.tsx'], pathGlobs: uiGlobs, goals: goalRows, targetGoalIds: ['G01'] }), true);
+    // Goal with [art] tag -> art_pass applicable!
+    assert.equal(isArtPassApplicable({ files: ['src/theme.ts'], pathGlobs: uiGlobs, goals: goalRows, targetGoalIds: ['G03'] }), true);
+
+    const passes = store.transaction(() => enqueuePostTaskReviewsInTx({
+      store,
+      config: DEFAULTS,
+      runId: 'r1',
+      taskSet: 'default',
+      cycleNum: 1,
+      tasksCompletedCount: 1,
+      sourceTaskId: 'D01',
+      baseSha: 'base123',
+      reviewedTreeSha: 'tree123',
+      goalsSha256: parsed.sha256,
+      designManifestSha256: 'design123',
+      changedFiles: ['src/server.ts'],
+      targetGoalIds: ['G01'],
+      activeGoals: goalRows,
+    }));
+
+    assert.equal(passes.length, 2);
+    const codeRev = passes.find((p) => p.pass_kind === 'code_review')!;
+    const artPass = passes.find((p) => p.pass_kind === 'art_pass')!;
+    assert.equal(codeRev.status, 'pending');
+    assert.equal(artPass.status, 'skipped');
+    assert.equal(artPass.verdict, 'skipped_not_applicable');
+
+    // Completing code_review with zero findings satisfies findCompletedReviewPass!
+    store.updateReviewPass(codeRev.id, { status: 'completed', verdict: 'clean', findings_new: 0, blocking_open_count: 0 });
+    assert.ok(store.findCompletedReviewPass({
+      taskSet: 'default',
+      passKind: 'code_review',
+      reviewedTreeSha: 'tree123',
+      goalsSha256: parsed.sha256,
+      designManifestSha256: 'design123',
+    }));
+    assert.ok(store.findCompletedReviewPass({
+      taskSet: 'default',
+      passKind: 'art_pass',
+      reviewedTreeSha: 'tree123',
+      goalsSha256: parsed.sha256,
+      designManifestSha256: 'design123',
+      allowSkipped: true,
+    }));
+  } finally {
+    store.close();
+  }
+});
+
+test('config.ts parses goals YAML section and design manifest hashes design docs deterministically', () => {
+  const dir = tempDir('symphony-cfg-goals-');
+  mkdirSync(join(dir, '.symphony'), { recursive: true });
+  mkdirSync(join(dir, 'docs', 'design'), { recursive: true });
+  writeFileSync(join(dir, 'docs', 'design', 'arch.md'), '# Architecture\nDetails.\n');
+  writeFileSync(join(dir, '.symphony', 'symphony.config.yaml'), `execution:
+  mode: goals
+verify:
+  command: ${JSON.stringify(NODE_PASS)}
+  infer: false
+  profiles:
+    unit: ${JSON.stringify(NODE_PASS)}
+goals:
+  maxCycles: 12
+  preReviewMode: auto
+  codeReview:
+    enabled: true
+    cadence: every_task
+  artPass:
+    enabled: true
+    cadence: on_ui_touch
+`);
+  const paths = resolvePaths(dir);
+  const loaded = loadConfig(paths);
+  assert.equal(loaded.config.execution.mode, 'goals');
+  assert.equal(loaded.config.goals.maxCycles, 12);
+  assert.equal(loaded.config.verify.profiles.unit, NODE_PASS);
+
+  const prot = resolveProtectedPaths(paths, loaded.config);
+  assert.ok(prot.includes('docs/GOALS.md'));
+  assert.ok(prot.includes('docs/design'));
+
+  const m1 = buildDesignManifest(paths, loaded.config);
+  assert.equal(m1.entries.length, 1);
+  assert.equal(m1.entries[0].relPath, 'docs/design/arch.md');
+  writeFileSync(join(dir, 'docs', 'design', 'arch.md'), '# Architecture\nUpdated details.\n');
+  const m2 = buildDesignManifest(paths, loaded.config);
+  assert.notEqual(m1.sha256, m2.sha256);
+});
+
+test('symphony.config.example.yaml loads cleanly via loadConfig with zero schema errors or warnings', () => {
+  const repoRoot = join(import.meta.dirname, '..');
+  const examplePath = join(repoRoot, 'symphony.config.example.yaml');
+  assert.equal(existsSync(examplePath), true, 'symphony.config.example.yaml must exist');
+  const loaded = loadConfig(resolvePaths(repoRoot), { configPath: examplePath });
+  assert.equal(loaded.fileExists, true);
+  assert.deepEqual(loaded.warnings, [], `unexpected warnings: ${loaded.warnings.join('; ')}`);
+  assert.equal(loaded.config.execution.mode, 'roadmap');
+  assert.equal(loaded.config.goals.plannerRole, 'author');
+  assert.equal(loaded.config.goals.preReviewMode, 'auto');
+  assert.equal(loaded.config.goals.codeReview.cadence, 'every_task');
+  assert.equal(loaded.config.goals.artPass.cadence, 'on_ui_touch');
+  assert.ok(loaded.config.goals.artPass.pathGlobs.length > 0);
+});

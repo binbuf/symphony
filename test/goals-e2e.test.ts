@@ -1,0 +1,1832 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import React from 'react';
+import { render } from 'ink-testing-library';
+import { main as cliMain } from '../src/cli.js';
+import { approveCommand, briefCommand, goalsCommand, initCommand, statusCommand, steerCommand } from '../src/commands.js';
+import { loadConfig } from '../src/config.js';
+import { reconcileOrphans, runDaemon } from '../src/daemon/index.js';
+import { runDoctor } from '../src/doctor.js';
+import { commitTreeRevision, createCheckpoint, snapshotProtectedDocs, worktreeRevision } from '../src/git.js';
+import { buildDesignManifest, loadGoalsDoc, resolveProtectedPaths, runGoalLoop } from '../src/goals/index.js';
+import { lintDocs } from '../src/lint.js';
+import { createLogger } from '../src/logger.js';
+import { resolvePaths } from '../src/paths.js';
+import { runRalphLoop } from '../src/ralph/index.js';
+import { openMemoryStore, openStore } from '../src/store/index.js';
+import { App } from '../src/tui/app.js';
+import { gitRepo, tempDir, writeFakeFixture, writeRoadmapTask } from './helpers.js';
+
+const NODE_PASS = `${JSON.stringify(process.execPath)} -e "process.exit(0)"`;
+const NODE_FAIL = `${JSON.stringify(process.execPath)} -e "process.exit(1)"`;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function gitOut(dir: string, args: string[]): string {
+  return execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' }).trim();
+}
+
+function makeSilentLogger() {
+  const lines: string[] = [];
+  const log = {
+    info: (m: string) => { lines.push(m); },
+    warn: (m: string) => { lines.push(m); },
+    error: (m: string) => { lines.push(m); },
+    plain: (m: string) => { lines.push(m); },
+    debug: (_m: string) => {},
+  };
+  return { log, lines };
+}
+
+function writeFixtureEvents(dir: string, name: string, lines: Array<Record<string, unknown> | string>): void {
+  mkdirSync(join(dir, '.symphony', 'fixtures'), { recursive: true });
+  const encoded = lines.map((l) => (typeof l === 'string'
+    ? JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: l }] } })
+    : JSON.stringify(l)));
+  const lastText = lines.filter((l): l is string => typeof l === 'string').at(-1) ?? '';
+  encoded.push(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: lastText }));
+  writeFileSync(join(dir, '.symphony', 'fixtures', name), `${encoded.join('\n')}\n`);
+}
+
+function writeGoalsRepo(
+  dir: string,
+  opts: {
+    goalsMd?: string;
+    designMd?: string;
+    extraConfig?: string;
+    advisorEnabled?: boolean;
+    verifyCommand?: string;
+    requireAdvisorStopApproval?: boolean;
+    requireVerificationOnStop?: boolean;
+    codeReviewCadence?: string;
+    artPassCadence?: string;
+    maxCycles?: number;
+    maxNoProgressCycles?: number;
+    maxConsecutiveStopAttempts?: number;
+    checkpointMode?: 'commit' | 'ref';
+    plannerRole?: string;
+  } = {},
+): void {
+  gitRepo(dir);
+  mkdirSync(join(dir, 'docs', 'design'), { recursive: true });
+  mkdirSync(join(dir, '.symphony'), { recursive: true });
+  writeFileSync(join(dir, '.gitignore'), '.symphony/\n');
+  writeFileSync(join(dir, 'docs', 'design', 'arch.md'), opts.designMd ?? '# Architecture\nKeep it clean and modular.\n');
+  writeFileSync(join(dir, 'docs', 'GOALS.md'), opts.goalsMd ?? `---
+designDocs:
+  - docs/design
+---
+# Goals
+
+## Intent
+Deliver core app module.
+
+## Goals
+
+### G01 [must] Implement app module
+Create \`src/app.ts\` exporting \`greet\`.
+
+\`\`\`symphony-acceptance
+{
+  "version": 2,
+  "criteria": [
+    {
+      "id": "src_diff",
+      "text": "src/app.ts changed since baseline",
+      "blocking": true,
+      "gates": [{ "kind": "diff", "paths": ["src/"] }]
+    }
+  ]
+}
+\`\`\`
+
+### G02 [should] Optional polish
+Optional polish task.
+`);
+  execFileSync('git', ['-C', dir, 'add', '.gitignore', 'docs/']);
+  execFileSync('git', ['-C', dir, 'commit', '-qm', 'add GOALS and design docs']);
+
+  const advEnabled = opts.advisorEnabled ?? true;
+  const reqStopAdv = opts.requireAdvisorStopApproval ?? advEnabled;
+  const reqVerifyStop = opts.requireVerificationOnStop ?? true;
+  const verifyCmd = opts.verifyCommand !== undefined ? opts.verifyCommand : NODE_PASS;
+
+  writeFileSync(join(dir, '.symphony', 'symphony.config.yaml'), `execution:
+  mode: goals
+models:
+  workhorse: { provider: fake, model: test }
+  art: { provider: fake, model: test }
+  escalation: { provider: fake, model: test }
+  author: { provider: fake, model: test }
+  advisor: { provider: fake, model: test }
+advisor:
+  enabled: ${advEnabled}
+  preReview: ${advEnabled}
+  postReview: ${advEnabled}
+watch: { enabled: false }
+timeoutCheck: { enabled: false }
+retry:
+  baseSec: 0.05
+  maxSec: 0.1
+verify:
+  command: ${JSON.stringify(verifyCmd)}
+  infer: false
+  profiles:
+    unit: ${JSON.stringify(NODE_PASS)}
+git:
+  checkpointMode: ${opts.checkpointMode ?? 'commit'}
+goals:
+  plannerRole: ${opts.plannerRole ?? 'author'}
+  preReviewMode: auto
+  maxCycles: ${opts.maxCycles ?? 10}
+  maxNoProgressCycles: ${opts.maxNoProgressCycles ?? 3}
+  maxConsecutiveStopAttempts: ${opts.maxConsecutiveStopAttempts ?? 3}
+  requireAdvisorStopApproval: ${reqStopAdv}
+  requireVerificationOnStop: ${reqVerifyStop}
+  codeReview:
+    enabled: ${opts.codeReviewCadence !== 'off'}
+    cadence: ${opts.codeReviewCadence ?? 'every_task'}
+  artPass:
+    enabled: ${opts.artPassCadence !== 'off'}
+    cadence: ${opts.artPassCadence ?? 'on_ui_touch'}
+${opts.extraConfig ?? ''}
+`);
+}
+
+function writeStandardTaskFixtures(
+  dir: string,
+  taskId: string,
+  opts: {
+    writePath?: string;
+    writeContent?: string;
+    extraLines?: Array<Record<string, unknown>>;
+    advisorApproved?: boolean;
+  } = {},
+): void {
+  writeFakeFixture(dir, `${taskId}.author_review.jsonl`, 'Detailed Author plan.\nAUTHOR_STATUS: SATISFIED');
+  writeFakeFixture(dir, `${taskId}.advisor_pre.jsonl`, 'Plan looks solid.\nVERDICT: APPROVED');
+  writeFakeFixture(dir, `${taskId}.ralph_start.jsonl`, JSON.stringify({
+    recommendedRole: 'workhorse',
+    brief: `Execute ${taskId}`,
+    subtasks: [],
+    sliceComplete: false,
+  }));
+  const execLines: Array<Record<string, unknown> | string> = [];
+  if (opts.writePath) {
+    execLines.push({ type: 'fake_write', path: opts.writePath, content: opts.writeContent ?? `export const ${taskId} = true;\n` });
+  }
+  if (opts.extraLines) execLines.push(...opts.extraLines);
+  execLines.push(`Completed ${taskId}.\nSYMPHONY_RESULT\nstatus: done\nsummary: implemented ${taskId}\nEND_SYMPHONY_RESULT`);
+  writeFixtureEvents(dir, `${taskId}.execution.jsonl`, execLines);
+  writeFakeFixture(dir, `${taskId}.ralph_end.jsonl`, JSON.stringify({
+    notes: [{ category: 'learning', title: `${taskId} done`, content: `Finished ${taskId}` }],
+    handoff: `Completed ${taskId}`,
+    sliceComplete: true,
+  }));
+  writeFakeFixture(dir, `${taskId}.advisor_post.jsonl`, opts.advisorApproved === false ? 'Needs fix.\nVERDICT: NEEDS_CHANGES' : 'Looks good.\nVERDICT: APPROVED');
+}
+
+// ── 1. Full Multi-Cycle E2E: Gap -> D01 -> Code Review (1 high) -> D02 fix -> Clean -> GOALS_MET -> Stop Audit ──
+test('full multi-cycle goals run: Gap -> D01 -> CodeReview finding -> D02 fix -> Clean -> GOALS_MET -> Stop Audit APPROVED', async () => {
+  const dir = tempDir('symphony-goals-e2e-');
+  writeGoalsRepo(dir);
+
+  // Gap 1: synthesizes D01 (includes an UNTRUSTED symphony-acceptance block in specMarkdown with a failing command to prove harness ignores LLM acceptance blocks!)
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Implement core src/app.ts to satisfy G01',
+    goalStatuses: [
+      { id: 'G01', status: 'unmet', evidence: 'src/app.ts missing', remaining: 'create src/app.ts' },
+      { id: 'G02', status: 'deferred', evidence: 'optional', remaining: 'not needed' },
+    ],
+    gaps: [{ key: 'missing-app', goalIds: ['G01'], severity: 'high', summary: 'src/app.ts does not exist' }],
+    nextTask: {
+      title: 'Implement app module',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      gapKey: 'missing-app',
+      recommendedRole: 'workhorse',
+      addressesFindings: [],
+      verifyProfiles: ['unit'],
+      suggestedChecks: ['verify greet export'],
+      specMarkdown: `# D01\n## Goal\nCreate src/app.ts.\n\n\`\`\`symphony-acceptance\n{"version":2,"criteria":[{"id":"evil","text":"evil","gates":[{"kind":"verify","command":${JSON.stringify(NODE_FAIL)}}]}]}\n\`\`\`\n`,
+    },
+    lookahead: [{ title: 'Review and finalize', goalIds: ['G01'] }],
+  }));
+  writeStandardTaskFixtures(dir, 'D01', { writePath: 'src/app.ts', writeContent: 'export function greet() { return "hi"; }\n' });
+
+  // D01 Code Review reports 1 high finding `null-check`
+  writeFakeFixture(dir, 'D01.code_review.jsonl', JSON.stringify({
+    verdict: 'needs_work',
+    summary: 'Missing input validation in greet',
+    resolvedFindingKeys: [],
+    newFindings: [{
+      findingKey: 'null-check',
+      severity: 'high',
+      category: 'correctness',
+      title: 'Add name parameter validation',
+      detail: 'greet should accept and validate a name parameter',
+      files: ['src/app.ts'],
+      recommendation: 'Add name parameter with default fallback',
+    }],
+  }));
+
+  // Gap 2: addresses high finding with D02
+  writeFakeFixture(dir, 'gap_2.gap_analysis.jsonl', JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Fix high code review finding null-check',
+    goalStatuses: [
+      { id: 'G01', status: 'partial', evidence: 'src/app.ts exists but has open high review finding', remaining: 'fix null-check' },
+      { id: 'G02', status: 'deferred', evidence: 'optional', remaining: '' },
+    ],
+    gaps: [{ key: 'fix-null-check', goalIds: ['G01'], severity: 'high', summary: 'resolve null-check finding' }],
+    nextTask: {
+      title: 'Resolve greet validation finding',
+      origin: 'code_review',
+      goalIds: ['G01'],
+      gapKey: 'fix-null-check',
+      recommendedRole: 'workhorse',
+      addressesFindings: ['null-check'],
+      verifyProfiles: ['unit'],
+      suggestedChecks: [],
+      specMarkdown: '# D02\n## Goal\nFix null-check finding in src/app.ts.\n',
+    },
+    lookahead: [],
+  }));
+  writeStandardTaskFixtures(dir, 'D02', { writePath: 'src/app.ts', writeContent: 'export function greet(name = "world") { return `hi ${name}`; }\n' });
+
+  // D02 Code Review resolves `null-check` and returns clean (0 new findings)
+  writeFakeFixture(dir, 'D02.code_review.jsonl', JSON.stringify({
+    verdict: 'clean',
+    summary: 'All findings resolved, code is clean.',
+    resolvedFindingKeys: ['null-check'],
+    newFindings: [],
+  }));
+
+  // Gap 3: GOALS_MET
+  writeFakeFixture(dir, 'gap_3.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'G01 is implemented, verified, and clean after code review.',
+    goalStatuses: [
+      { id: 'G01', status: 'met', evidence: 'src/app.ts implements greet, tests pass, review clean', remaining: '' },
+      { id: 'G02', status: 'deferred', evidence: 'optional', remaining: '' },
+    ],
+    gaps: [],
+    lookahead: [],
+  }));
+  writeFakeFixture(dir, 'goal_stop_audit.goal_stop_audit.jsonl', 'All mandatory goals and evidence verified.\nVERDICT: APPROVED');
+
+  const paths = resolvePaths(dir);
+  const { config } = loadConfig(paths);
+  const store = openStore(paths);
+  try {
+    store.createRun({ id: 'run-e2e-1', pid: process.pid, mode: 'goals', status: 'running' });
+    const { log } = makeSilentLogger();
+    const res = await runGoalLoop({ paths, config, store, runId: 'run-e2e-1', taskSet: 'default', log });
+    assert.equal(res.exitCode, 0, `expected exit 0, got ${res.exitCode} (reason=${res.reason}, halt=${res.halt?.reason})`);
+    assert.equal(res.status, 'done');
+
+    // Verify preReviewMode: auto used advisor_only (plannerRole === authorRole -> NO author_review session!)
+    const sessions = store.listSessions({ taskSet: 'default' });
+    assert.equal(sessions.filter((s) => s.kind === 'author_review').length, 0, 'preReviewMode: auto must skip author_review when plannerRole === authorRole');
+    assert.ok(sessions.filter((s) => s.kind === 'advisor_pre').length >= 2, 'advisor_pre must still run');
+
+    // Verify tracked GOALS.md & docs/design/arch.md remain intact in HEAD!
+    const treeFiles = gitOut(dir, ['ls-tree', '-r', '--name-only', 'HEAD']).split(/\r?\n/);
+    assert.ok(treeFiles.includes('docs/GOALS.md'), 'tracked GOALS.md must remain in HEAD');
+    assert.ok(treeFiles.includes('docs/design/arch.md'), 'tracked design doc must remain in HEAD');
+
+    // Verify synthesized task archives exist under gitignored .symphony/runs/tasks/
+    assert.equal(existsSync(join(paths.runs, 'tasks', 'D01.md')), true);
+    assert.equal(existsSync(join(paths.runs, 'tasks', 'D02.md')), true);
+
+    // Verify goals_approved_tree_sha equals live nonProtectedTreeSha
+    const run = store.getRun('run-e2e-1')!;
+    const protectedPaths = resolveProtectedPaths(paths, config, loadGoalsDoc(paths.goals));
+    const liveNonProt = worktreeRevision(dir, [
+      ...protectedPaths,
+      'docs/ROADMAP.md', 'docs/PROGRESS.md', 'docs/progress', 'docs/tasks', '.symphony',
+    ])?.tree;
+    assert.ok(run.goals_approved_tree_sha, 'goals_approved_tree_sha must be recorded');
+    assert.equal(run.goals_approved_tree_sha, liveNonProt);
+
+    // Verify durable review_passes (code_review clean + art_pass skipped_not_applicable)
+    const passes = store.listReviewPasses({ taskSet: 'default' });
+    assert.ok(passes.some((p) => p.source_task_id === 'D02' && p.pass_kind === 'code_review' && p.status === 'completed' && p.verdict === 'clean' && p.findings_new === 0));
+    assert.ok(passes.some((p) => p.source_task_id === 'D01' && p.pass_kind === 'art_pass' && p.status === 'skipped' && p.verdict === 'skipped_not_applicable'));
+    assert.equal(store.listReviewFindings({ taskSet: 'default', status: 'open' }).length, 0);
+  } finally {
+    store.close();
+  }
+});
+
+// ── 2. preReviewMode: auto (full when planner !== author) & commitExactTree clean handling ──
+test('preReviewMode: auto runs full pre-review when plannerRole !== authorRole and handles clean (no-op) commits without skipping reviews', async () => {
+  const dir = tempDir('symphony-goals-clean-');
+  // Use a goals file without a diff gate so a no-op task can still lead to GOALS_MET.
+  writeGoalsRepo(dir, {
+    plannerRole: 'escalation', // differs from advisor.authorRole ('author') -> preReviewMode: auto must pick 'full'!
+    goalsMd: `# Goals\n\n## Goals\n\n### G01 [must] Verify already working\nConfirm setup is green.\n`,
+  });
+
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Run verification pass',
+    goalStatuses: [{ id: 'G01', status: 'unmet', evidence: 'not verified', remaining: 'verify' }],
+    gaps: [{ key: 'verify-it', goalIds: ['G01'], severity: 'medium', summary: 'need verify' }],
+    nextTask: {
+      title: 'Check setup without file edits',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      gapKey: 'verify-it',
+      recommendedRole: 'workhorse',
+      addressesFindings: [],
+      verifyProfiles: [],
+      suggestedChecks: [],
+      specMarkdown: '# D01\nInspect setup without changing files.\n',
+    },
+    lookahead: [],
+  }));
+  // D01 writes NO files -> commitExactTree returns `clean` (no new commit SHA)!
+  writeStandardTaskFixtures(dir, 'D01', {});
+  writeFakeFixture(dir, 'D01.code_review.jsonl', JSON.stringify({
+    verdict: 'clean',
+    summary: 'Clean check.',
+    resolvedFindingKeys: [],
+    newFindings: [],
+  }));
+  writeFakeFixture(dir, 'gap_2.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'Verified.',
+    goalStatuses: [{ id: 'G01', status: 'met', evidence: 'verified clean', remaining: '' }],
+    gaps: [],
+    lookahead: [],
+  }));
+  writeFakeFixture(dir, 'goal_stop_audit.goal_stop_audit.jsonl', 'VERDICT: APPROVED');
+
+  const paths = resolvePaths(dir);
+  const { config } = loadConfig(paths);
+  const store = openStore(paths);
+  try {
+    store.createRun({ id: 'run-clean-1', pid: process.pid, mode: 'goals', status: 'running' });
+    const { log } = makeSilentLogger();
+    const res = await runGoalLoop({ paths, config, store, runId: 'run-clean-1', taskSet: 'default', log });
+    assert.equal(res.exitCode, 0, `expected exit 0, got ${res.exitCode}: ${res.reason}`);
+    // Because plannerRole ('escalation') !== advisor.authorRole ('author'), author_review MUST have run!
+    const sessions = store.listSessions({ taskSet: 'default' });
+    assert.ok(sessions.some((s) => s.kind === 'author_review'), 'preReviewMode: auto must run full author_review when plannerRole !== authorRole');
+    // D01 must be done AND code_review must have completed even though commitExactTree returned clean!
+    assert.equal(store.getTask('D01', 'default')?.status, 'done');
+    assert.ok(store.listReviewPasses({ taskSet: 'default', sourceTaskId: 'D01', passKind: 'code_review' }).some((p) => p.status === 'completed'));
+  } finally {
+    store.close();
+  }
+});
+
+// ── 3. Mid-task protected-doc edit -> blocked (protected_docs_modified) -> --replan preserves working & staged edits ──
+test('mid-task protected-doc edit blocks cleanly and --replan recovers while preserving both working and staged operator edits', async () => {
+  const dir = tempDir('symphony-goals-drift-');
+  writeGoalsRepo(dir, {
+    advisorEnabled: false,
+    checkpointMode: 'ref',
+    goalsMd: `# Goals\n\n## Goals\n\n### G01 [must] Build feature\nCreate src/feat.ts.\n`,
+  });
+
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Create src/feat.ts',
+    goalStatuses: [{ id: 'G01', status: 'unmet', evidence: 'missing', remaining: 'build' }],
+    gaps: [{ key: 'build-feat', goalIds: ['G01'], severity: 'high', summary: 'missing feat' }],
+    nextTask: {
+      title: 'Build feature',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      gapKey: 'build-feat',
+      recommendedRole: 'workhorse',
+      addressesFindings: [],
+      verifyProfiles: [],
+      suggestedChecks: [],
+      specMarkdown: '# D01\nBuild src/feat.ts.\n',
+    },
+    lookahead: [],
+  }));
+
+  // Simulate mid-task operator edit to docs/GOALS.md (working) AND staged edit to docs/design/arch.md!
+  const updatedGoals = `# Goals\n\n## Goals\n\n### G01 [must] Build updated feature\nCreate src/feat.ts with operator note.\n`;
+  writeStandardTaskFixtures(dir, 'D01', {
+    writePath: 'src/feat.ts',
+    writeContent: 'export const partial = true;\n',
+    extraLines: [
+      { type: 'fake_write', path: 'docs/GOALS.md', content: updatedGoals },
+      { type: 'fake_write', path: 'docs/design/arch.md', content: '# Updated Staged Arch\n' },
+      { type: 'fake_run', command: 'git add docs/design/arch.md' },
+    ],
+  });
+
+  const paths = resolvePaths(dir);
+  const { config } = loadConfig(paths);
+  const store = openStore(paths);
+  try {
+    store.createRun({ id: 'run-drift-1', pid: process.pid, mode: 'goals', status: 'running' });
+    const { log } = makeSilentLogger();
+    const res1 = await runGoalLoop({ paths, config, store, runId: 'run-drift-1', taskSet: 'default', log });
+    assert.equal(res1.exitCode, 2, 'mid-task protected doc edit must exit 2 (blocked)');
+    assert.equal(store.getTask('D01', 'default')?.status, 'blocked');
+    assert.equal(readFileSync(join(dir, 'docs', 'GOALS.md'), 'utf8'), updatedGoals, 'operator working edit must be untouched');
+    assert.equal(gitOut(dir, ['show', ':docs/design/arch.md']), '# Updated Staged Arch', 'operator staged edit must be untouched');
+
+    // Now run with `--replan`: recovers safely, supersedes D01, preserves working & staged protected edits, and replans!
+    // (Fresh run starts its own assessmentNum at 1 -> gap_1, gap_2)
+    writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+      decision: 'next_task',
+      rationale: 'Build updated feature after replan',
+      goalStatuses: [{ id: 'G01', status: 'unmet', evidence: 'replanning after requirement update', remaining: 'build' }],
+      gaps: [{ key: 'build-updated', goalIds: ['G01'], severity: 'high', summary: 'build updated feat' }],
+      nextTask: {
+        title: 'Build updated feature',
+        origin: 'goal_gap',
+        goalIds: ['G01'],
+        gapKey: 'build-updated',
+        recommendedRole: 'workhorse',
+        addressesFindings: [],
+        verifyProfiles: [],
+        suggestedChecks: [],
+        specMarkdown: '# D02\nBuild updated feature.\n',
+      },
+      lookahead: [],
+    }));
+    writeStandardTaskFixtures(dir, 'D02', { writePath: 'src/feat.ts', writeContent: 'export const updated = true;\n' });
+    writeFakeFixture(dir, 'D02.code_review.jsonl', JSON.stringify({ verdict: 'clean', summary: 'Clean', resolvedFindingKeys: [], newFindings: [] }));
+    writeFakeFixture(dir, 'gap_2.gap_analysis.jsonl', JSON.stringify({
+      decision: 'goals_met',
+      rationale: 'Updated feature complete.',
+      goalStatuses: [{ id: 'G01', status: 'met', evidence: 'src/feat.ts updated', remaining: '' }],
+      gaps: [],
+      lookahead: [],
+    }));
+
+    store.createRun({ id: 'run-drift-2', pid: process.pid, mode: 'goals', status: 'running' });
+    const res2 = await runGoalLoop({
+      paths,
+      config,
+      store,
+      runId: 'run-drift-2',
+      taskSet: 'default',
+      flags: { replan: true },
+      log,
+    });
+    assert.equal(res2.exitCode, 0, `--replan must recover and succeed, got ${res2.exitCode}: ${res2.reason}`);
+    assert.equal(store.getTask('D01', 'default')?.status, 'superseded', 'stale D01 must be superseded by --replan');
+    assert.equal(readFileSync(join(dir, 'docs', 'GOALS.md'), 'utf8'), updatedGoals, 'operator working edit must survive --replan');
+    assert.equal(gitOut(dir, ['show', ':docs/design/arch.md']), '# Updated Staged Arch', 'operator staged edit must survive --replan');
+    assert.equal(readFileSync(join(dir, 'src', 'feat.ts'), 'utf8'), 'export const updated = true;\n');
+  } finally {
+    store.close();
+  }
+});
+
+// ── 4. Optional goal gates skipped when deferred + 4-hash requirement-bound human approvals ──
+test('optional should-goal failing gate is skipped when deferred, and human approvals bind to 4 hashes and auto-invalidate on GOALS.md change', async () => {
+  const dir = tempDir('symphony-goals-approve-');
+  const goalsMdV1 = `# Goals
+
+## Goals
+
+### G01 [must] Release signoff
+Needs human approval.
+
+\`\`\`symphony-acceptance
+{
+  "version": 2,
+  "criteria": [
+    {
+      "id": "signoff",
+      "text": "Human approves release",
+      "blocking": true,
+      "gates": [{ "kind": "human", "approver": "dan" }]
+    }
+  ]
+}
+\`\`\`
+
+### G02 [should] Optional benchmark
+Has a failing verify gate that should NOT block when deferred.
+
+\`\`\`symphony-acceptance
+{
+  "version": 2,
+  "criteria": [
+    {
+      "id": "opt_fail",
+      "text": "Optional failing check",
+      "blocking": true,
+      "gates": [{ "kind": "verify", "command": ${JSON.stringify(NODE_FAIL)} }]
+    }
+  ]
+}
+\`\`\`
+`;
+  writeGoalsRepo(dir, {
+    advisorEnabled: false,
+    codeReviewCadence: 'off',
+    artPassCadence: 'off',
+    goalsMd: goalsMdV1,
+  });
+
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'G01 ready for signoff, G02 deferred.',
+    goalStatuses: [
+      { id: 'G01', status: 'met', evidence: 'ready for human approval', remaining: '' },
+      { id: 'G02', status: 'deferred', evidence: 'deferred optional goal', remaining: 'later' },
+    ],
+    gaps: [],
+    lookahead: [],
+  }));
+
+  const paths = resolvePaths(dir);
+  const { config } = loadConfig(paths);
+  const { log } = makeSilentLogger();
+
+  // First run: blocks waiting for human approval on G01 (and does NOT fail on optional G02!).
+  let store = openStore(paths);
+  try {
+    store.createRun({ id: 'run-app-1', pid: process.pid, mode: 'goals', status: 'running' });
+    const res1 = await runGoalLoop({ paths, config, store, runId: 'run-app-1', taskSet: 'default', log });
+    assert.equal(res1.exitCode, 2);
+    assert.match(res1.reason ?? '', /human approval.*G01/i);
+  } finally {
+    store.close();
+  }
+
+  // Record 4-hash approval via `approveCommand`.
+  const approveExit = approveCommand(paths, 'G01', 'signoff', { approver: 'dan', config, log });
+  assert.equal(approveExit, 0);
+
+  // Second run with same tree & GOALS.md -> succeeds (exit 0)!
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'Approved and verified.',
+    goalStatuses: [
+      { id: 'G01', status: 'met', evidence: 'approved by dan', remaining: '' },
+      { id: 'G02', status: 'deferred', evidence: 'optional', remaining: '' },
+    ],
+    gaps: [],
+    lookahead: [],
+  }));
+  store = openStore(paths);
+  try {
+    store.createRun({ id: 'run-app-2', pid: process.pid, mode: 'goals', status: 'running' });
+    const res2 = await runGoalLoop({ paths, config, store, runId: 'run-app-2', taskSet: 'default', log });
+    assert.equal(res2.exitCode, 0, `expected exit 0 after 4-hash human approval, got ${res2.exitCode}: ${res2.reason}`);
+  } finally {
+    store.close();
+  }
+
+  // Now mutate ONLY docs/GOALS.md (nonProtectedTreeSha stays IDENTICAL!) -> old approval MUST auto-invalidate!
+  writeFileSync(join(dir, 'docs', 'GOALS.md'), `${goalsMdV1}\n<!-- requirement updated -->\n`);
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'Trying to reuse old approval.',
+    goalStatuses: [
+      { id: 'G01', status: 'met', evidence: 'unchanged code', remaining: '' },
+      { id: 'G02', status: 'deferred', evidence: 'optional', remaining: '' },
+    ],
+    gaps: [],
+    lookahead: [],
+  }));
+  store = openStore(paths);
+  try {
+    store.createRun({ id: 'run-app-3', pid: process.pid, mode: 'goals', status: 'running' });
+    const res3 = await runGoalLoop({ paths, config, store, runId: 'run-app-3', taskSet: 'default', log });
+    assert.equal(res3.exitCode, 2, 'editing GOALS.md must auto-invalidate prior human approval even when nonProtectedTreeSha is unchanged');
+    assert.match(res3.reason ?? '', /human approval.*G01/i);
+  } finally {
+    store.close();
+  }
+});
+
+// ── 5. Stop verification edge cases (requireVerificationOnStop + SKIPPED_BY_CONFIG) ──
+test('requireVerificationOnStop blocks unverified stop and requireAdvisorStopApproval=false records SKIPPED_BY_CONFIG', async () => {
+  // 5a: No verify command and no deterministic GOALS.md gates -> blocked when requireVerificationOnStop=true
+  const dir1 = tempDir('symphony-goals-noverify-');
+  writeGoalsRepo(dir1, {
+    advisorEnabled: false,
+    verifyCommand: '',
+    requireVerificationOnStop: true,
+    codeReviewCadence: 'off',
+    artPassCadence: 'off',
+    maxConsecutiveStopAttempts: 1,
+    goalsMd: `# Goals\n\n## Goals\n\n### G01 [must] Something\nNo gates.\n`,
+  });
+  writeFakeFixture(dir1, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'Claiming met with no verification.',
+    goalStatuses: [{ id: 'G01', status: 'met', evidence: 'looks fine', remaining: '' }],
+    gaps: [],
+    lookahead: [],
+  }));
+  const paths1 = resolvePaths(dir1);
+  const { config: cfg1 } = loadConfig(paths1);
+  const store1 = openStore(paths1);
+  try {
+    store1.createRun({ id: 'run-nv-1', pid: process.pid, mode: 'goals', status: 'running' });
+    const { log } = makeSilentLogger();
+    const res = await runGoalLoop({ paths: paths1, config: cfg1, store: store1, runId: 'run-nv-1', taskSet: 'default', log });
+    assert.equal(res.exitCode, 2, 'unverified stop must be blocked when requireVerificationOnStop=true');
+  } finally {
+    store1.close();
+  }
+
+  // 5b: requireAdvisorStopApproval=false with deterministic verify -> succeeds and records SKIPPED_BY_CONFIG!
+  const dir2 = tempDir('symphony-goals-singlekey-');
+  writeGoalsRepo(dir2, {
+    advisorEnabled: false,
+    requireAdvisorStopApproval: false,
+    codeReviewCadence: 'off',
+    artPassCadence: 'off',
+    goalsMd: `# Goals\n\n## Goals\n\n### G01 [must] Ready\nReady.\n`,
+  });
+  writeFakeFixture(dir2, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'Done.',
+    goalStatuses: [{ id: 'G01', status: 'met', evidence: 'verified', remaining: '' }],
+    gaps: [],
+    lookahead: [],
+  }));
+  const paths2 = resolvePaths(dir2);
+  const { config: cfg2 } = loadConfig(paths2);
+  const store2 = openStore(paths2);
+  try {
+    store2.createRun({ id: 'run-sk-1', pid: process.pid, mode: 'goals', status: 'running' });
+    const { log } = makeSilentLogger();
+    const res = await runGoalLoop({ paths: paths2, config: cfg2, store: store2, runId: 'run-sk-1', taskSet: 'default', log });
+    assert.equal(res.exitCode, 0);
+    const latest = store2.latestGapAssessment('default', 'run-sk-1');
+    assert.equal(latest?.stop_audit_verdict, 'SKIPPED_BY_CONFIG');
+  } finally {
+    store2.close();
+  }
+});
+
+// ── 6. Convergence: mandatory final assessment, post-assessment progress timing, stop-attempt cap, A->B->A oscillation ──
+test('convergence: maxCycles=1 runs mandatory final assessment, maxNoProgressCycles=1 does not prematurely halt after a successful task', async () => {
+  const dir = tempDir('symphony-goals-conv1-');
+  writeGoalsRepo(dir, {
+    advisorEnabled: false,
+    codeReviewCadence: 'off',
+    artPassCadence: 'off',
+    maxCycles: 1,
+    maxNoProgressCycles: 1, // Would prematurely halt if ProgressVector were checked BEFORE Gap Analysis refreshes goals!
+    goalsMd: `# Goals\n\n## Goals\n\n### G01 [must] Ship it\nCreate src/ship.ts.\n`,
+  });
+
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Create src/ship.ts',
+    goalStatuses: [{ id: 'G01', status: 'unmet', evidence: 'missing', remaining: 'create' }],
+    gaps: [{ key: 'ship', goalIds: ['G01'], severity: 'high', summary: 'missing' }],
+    nextTask: {
+      title: 'Create ship',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      gapKey: 'ship',
+      recommendedRole: 'workhorse',
+      addressesFindings: [],
+      verifyProfiles: [],
+      suggestedChecks: [],
+      specMarkdown: '# D01\nCreate src/ship.ts.\n',
+    },
+    lookahead: [],
+  }));
+  writeStandardTaskFixtures(dir, 'D01', { writePath: 'src/ship.ts', writeContent: 'export const shipped = true;\n' });
+  // Mandatory final Gap Assessment (#2) after task #1 marks G01 met -> exits 0!
+  writeFakeFixture(dir, 'gap_2.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'G01 is now met!',
+    goalStatuses: [{ id: 'G01', status: 'met', evidence: 'src/ship.ts created and verified', remaining: '' }],
+    gaps: [],
+    lookahead: [],
+  }));
+
+  const paths = resolvePaths(dir);
+  const { config } = loadConfig(paths);
+  const store = openStore(paths);
+  try {
+    store.createRun({ id: 'run-conv-1', pid: process.pid, mode: 'goals', status: 'running' });
+    const { log } = makeSilentLogger();
+    const res = await runGoalLoop({ paths, config, store, runId: 'run-conv-1', taskSet: 'default', log });
+    assert.equal(res.exitCode, 0, `expected exit 0 after mandatory final assessment, got ${res.exitCode}: ${res.reason}`);
+    assert.equal(store.listGapAssessments({ runId: 'run-conv-1' }).length, 2, 'must perform final assessment after maxCycles task');
+  } finally {
+    store.close();
+  }
+});
+
+test('convergence: A->B->A tree oscillation blocks immediately, and maxConsecutiveStopAttempts bounds zero-task stop loops', async () => {
+  // 6a: A -> B -> A oscillation
+  const dir1 = tempDir('symphony-goals-osc-');
+  writeGoalsRepo(dir1, {
+    advisorEnabled: false,
+    codeReviewCadence: 'off',
+    artPassCadence: 'off',
+    goalsMd: `# Goals\n\n## Goals\n\n### G01 [must] Feature\nAdd file.\n`,
+  });
+  writeFakeFixture(dir1, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Add temp file',
+    goalStatuses: [{ id: 'G01', status: 'unmet', evidence: 'none', remaining: 'add' }],
+    gaps: [{ key: 'step-1', goalIds: ['G01'], severity: 'high', summary: 'add' }],
+    nextTask: {
+      title: 'Add temp file',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      gapKey: 'step-1',
+      recommendedRole: 'workhorse',
+      addressesFindings: [],
+      verifyProfiles: [],
+      suggestedChecks: [],
+      specMarkdown: '# D01\nAdd src/tmp.ts\n',
+    },
+    lookahead: [],
+  }));
+  writeStandardTaskFixtures(dir1, 'D01', { writePath: 'src/tmp.ts', writeContent: 'export const x = 1;\n' });
+  writeFakeFixture(dir1, 'gap_2.gap_analysis.jsonl', JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Remove temp file (back to tree A!)',
+    goalStatuses: [{ id: 'G01', status: 'partial', evidence: 'added', remaining: 'undo' }],
+    gaps: [{ key: 'step-2', goalIds: ['G01'], severity: 'high', summary: 'undo' }],
+    nextTask: {
+      title: 'Remove temp file',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      gapKey: 'step-2',
+      recommendedRole: 'workhorse',
+      addressesFindings: [],
+      verifyProfiles: [],
+      suggestedChecks: [],
+      specMarkdown: '# D02\nRemove src/tmp.ts\n',
+    },
+    lookahead: [],
+  }));
+  writeStandardTaskFixtures(dir1, 'D02', { extraLines: [{ type: 'fake_rm', path: 'src/tmp.ts' }] });
+
+  const paths1 = resolvePaths(dir1);
+  const { config: cfg1 } = loadConfig(paths1);
+  const store1 = openStore(paths1);
+  try {
+    store1.createRun({ id: 'run-osc-1', pid: process.pid, mode: 'goals', status: 'running' });
+    const { log } = makeSilentLogger();
+    const res = await runGoalLoop({ paths: paths1, config: cfg1, store: store1, runId: 'run-osc-1', taskSet: 'default', log });
+    assert.equal(res.exitCode, 2, `expected exit 2 (oscillation), got ${res.exitCode}: reason=${res.reason ?? ''} halt=${res.halt?.reason ?? ''}`);
+    assert.match(res.reason ?? '', /oscillation|previously seen/i);
+  } finally {
+    store1.close();
+  }
+
+  // 6b: maxConsecutiveStopAttempts bounds repeated failing GOALS_MET with 0 tasks
+  const dir2 = tempDir('symphony-goals-stopcap-');
+  writeGoalsRepo(dir2, {
+    advisorEnabled: false,
+    verifyCommand: NODE_FAIL,
+    codeReviewCadence: 'off',
+    artPassCadence: 'off',
+    maxConsecutiveStopAttempts: 2,
+    goalsMd: `# Goals\n\n## Goals\n\n### G01 [must] Pass tests\nTests must pass.\n`,
+  });
+  const claimMet = JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'Claiming met despite failing tests',
+    goalStatuses: [{ id: 'G01', status: 'met', evidence: 'claimed', remaining: '' }],
+    gaps: [],
+    lookahead: [],
+  });
+  writeFakeFixture(dir2, 'gap_1.gap_analysis.jsonl', claimMet);
+  writeFakeFixture(dir2, 'gap_2.gap_analysis.jsonl', claimMet);
+  writeFakeFixture(dir2, 'gap_3.gap_analysis.jsonl', claimMet);
+
+  const paths2 = resolvePaths(dir2);
+  const { config: cfg2 } = loadConfig(paths2);
+  const store2 = openStore(paths2);
+  try {
+    store2.createRun({ id: 'run-cap-1', pid: process.pid, mode: 'goals', status: 'running' });
+    const { log } = makeSilentLogger();
+    const res = await runGoalLoop({ paths: paths2, config: cfg2, store: store2, runId: 'run-cap-1', taskSet: 'default', log });
+    assert.equal(res.exitCode, 2);
+    assert.match(res.reason ?? '', /maxConsecutiveStopAttempts|stop attempt/i);
+    assert.equal(store2.listGapAssessments({ runId: 'run-cap-1' }).length, 2);
+  } finally {
+    store2.close();
+  }
+});
+
+// ── 7. Crash Recovery: finalizing reconciliation + mid-review crash drain BEFORE Gap Analysis ──
+test('crash recovery reconciles Git-committed finalizing task and drains pending/running review_passes BEFORE Gap Analysis', async () => {
+  const dir = tempDir('symphony-goals-crash-');
+  writeGoalsRepo(dir, {
+    advisorEnabled: false,
+    codeReviewCadence: 'every_task',
+    artPassCadence: 'off',
+    goalsMd: `# Goals\n\n## Goals\n\n### G01 [must] Ship feature\nCreate src/ok.ts.\n`,
+  });
+
+  // Simulate D01 already committed to HEAD, but daemon crashed right before SQLite transaction marked it `done`!
+  const baseSha = gitOut(dir, ['rev-parse', 'HEAD']);
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  writeFileSync(join(dir, 'src', 'ok.ts'), 'export const ok = true;\n');
+  execFileSync('git', ['-C', dir, 'add', 'src/ok.ts']);
+  execFileSync('git', ['-C', dir, 'commit', '-qm', 'D01: create ok [done]']);
+  const headTree = gitOut(dir, ['rev-parse', 'HEAD^{tree}']);
+
+  const paths = resolvePaths(dir);
+  const { config } = loadConfig(paths);
+  const parsedGoals = loadGoalsDoc(paths.goals);
+  const protectedPaths = resolveProtectedPaths(paths, config, parsedGoals);
+  const manifest = buildDesignManifest(paths, config, parsedGoals);
+  const nonProtTree = worktreeRevision(dir, [
+    ...protectedPaths,
+    'docs/ROADMAP.md', 'docs/PROGRESS.md', 'docs/progress', 'docs/tasks', '.symphony',
+  ])!.tree;
+
+  // Fixture for D01.code_review (MUST run BEFORE gap_1!) and gap_1 -> GOALS_MET
+  writeFakeFixture(dir, 'D01.code_review.jsonl', JSON.stringify({
+    verdict: 'clean',
+    summary: 'Recovered review clean',
+    resolvedFindingKeys: [],
+    newFindings: [],
+  }));
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'D01 recovered and reviewed clean.',
+    goalStatuses: [{ id: 'G01', status: 'met', evidence: 'src/ok.ts committed and reviewed', remaining: '' }],
+    gaps: [],
+    lookahead: [],
+  }));
+
+  const store = openStore(paths);
+  try {
+    // Seed a dead run with D01 in `finalizing` state AND a running review pass to test reconcileOrphans too.
+    store.createRun({ id: 'dead-run', pid: 999999, mode: 'goals', status: 'running' });
+    store.ensureGoalSetState('default', baseSha, { goalsSha256: parsedGoals.sha256, designSha256: manifest.sha256 });
+    store.upsertTask({
+      id: 'D01',
+      taskSet: 'default',
+      modeScope: 'goals',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      title: 'Create ok',
+      status: 'finalizing',
+      baseSha,
+      cycleNum: 1,
+      planningGoalsSha256: parsedGoals.sha256,
+      planningDesignSha256: manifest.sha256,
+      finalizingTreeSha: headTree,
+      finalizingNonProtectedTreeSha: nonProtTree,
+    });
+
+    const { log } = makeSilentLogger();
+    await reconcileOrphans(store, paths, config, log, 'dead-run');
+    // D01 must remain `finalizing` (NOT reset to pending!) so runGoalLoop Step 0a reconciles it.
+    assert.equal(store.getTask('D01', 'default')?.status, 'finalizing');
+
+    store.createRun({ id: 'recovery-run', pid: process.pid, mode: 'goals', status: 'running' });
+    const res = await runGoalLoop({ paths, config, store, runId: 'recovery-run', taskSet: 'default', log });
+    assert.equal(res.exitCode, 0, `expected exit 0 after crash recovery, got ${res.exitCode}: ${res.reason}`);
+    assert.equal(store.getTask('D01', 'default')?.status, 'done');
+
+    // Verify code_review session ran BEFORE gap_analysis session!
+    const sessions = store.listSessions({ taskSet: 'default' });
+    const revIdx = sessions.findIndex((s) => s.kind === 'code_review');
+    const gapIdx = sessions.findIndex((s) => s.kind === 'gap_analysis');
+    assert.ok(revIdx >= 0 && gapIdx > revIdx, `code_review (idx=${revIdx}) must execute BEFORE gap_analysis (idx=${gapIdx})`);
+  } finally {
+    store.close();
+  }
+});
+
+// ── 8. Mode Isolation: Blocked D01 does NOT affect Roadmap mode exit code or status ──
+test('mode isolation: blocked dynamic task D01 does not affect roadmap mode run or exit code', async () => {
+  const dir = tempDir('symphony-mode-iso-');
+  gitRepo(dir);
+  writeRoadmapTask(dir, 'T01', 'Roadmap task');
+  mkdirSync(join(dir, '.symphony'), { recursive: true });
+  writeFileSync(join(dir, '.symphony', 'symphony.config.yaml'), `execution:
+  mode: roadmap
+models:
+  workhorse: { provider: fake, model: test }
+  art: { provider: fake, model: test }
+  escalation: { provider: fake, model: test }
+  author: { provider: fake, model: test }
+  advisor: { provider: fake, model: test }
+advisor: { enabled: false }
+watch: { enabled: false }
+timeoutCheck: { enabled: false }
+retry:
+  baseSec: 0.05
+  maxSec: 0.1
+verify: { command: ${JSON.stringify(NODE_PASS)}, infer: false }
+`);
+  writeStandardTaskFixtures(dir, 'T01', { writePath: 'src/roadmap.ts', writeContent: 'export const r = 1;\n' });
+
+  const paths = resolvePaths(dir);
+  const { config } = loadConfig(paths);
+  const store = openStore(paths);
+  try {
+    // Seed a BLOCKED dynamic task D01 in the same taskSet!
+    store.upsertTask({ id: 'D01', taskSet: 'default', modeScope: 'goals', origin: 'goal_gap', title: 'Blocked dynamic', status: 'blocked', summary: 'blocked in goals mode' });
+    store.createRun({ id: 'run-rm-1', pid: process.pid, mode: 'roadmap', status: 'running' });
+    const { log } = makeSilentLogger();
+    const res = await runRalphLoop({ paths, config, store, runId: 'run-rm-1', taskSet: 'default', log });
+    assert.equal(res.exitCode, 0, 'blocked D01 must NOT cause roadmap mode to exit 2');
+    assert.equal(store.getTask('T01', 'default')?.status, 'done');
+    assert.equal(store.getTask('D01', 'default')?.status, 'blocked');
+  } finally {
+    store.close();
+  }
+});
+
+// ── 9. CLI Commands, Doctor, Lint & Ink TUI in Goals Mode ─────────────────────
+test('CLI commands (init/brief/goals/status/steer/doctor/lint) and Ink TUI support goals mode end-to-end', async () => {
+  const dir = tempDir('symphony-goals-cli-');
+  gitRepo(dir);
+  const paths = resolvePaths(dir);
+  const { log, lines } = makeSilentLogger();
+
+  // init --mode goals scaffolds GOALS.md + design/ + YAML config (and NO ROADMAP.md!)
+  assert.equal(initCommand(paths, log, { mode: 'goals' }), 0);
+  assert.equal(existsSync(paths.goals), true);
+  assert.equal(existsSync(paths.roadmap), false);
+  assert.equal(existsSync(join(paths.designDir, 'README.md')), true);
+  assert.match(readFileSync(paths.config, 'utf8'), /mode:\s*goals/);
+
+  // brief --mode goals outputs goal-driven brief
+  lines.length = 0;
+  assert.equal(briefCommand(paths, log, { mode: 'goals' }), 0);
+  assert.match(lines.join('\n'), /GOALS\.md/);
+
+  // Overwrite config with fake provider + node verify for doctor/lint checks
+  writeFileSync(paths.config, `execution:
+  mode: goals
+models:
+  workhorse: { provider: fake, model: test }
+  art: { provider: fake, model: test }
+  escalation: { provider: fake, model: test }
+  author: { provider: fake, model: test }
+  advisor: { provider: fake, model: test }
+advisor: { enabled: true }
+watch: { enabled: false }
+timeoutCheck: { enabled: false }
+retry:
+  baseSec: 0.05
+  maxSec: 0.1
+verify: { command: ${JSON.stringify(NODE_PASS)}, infer: false }
+`);
+  const { config } = loadConfig(paths);
+
+  // lint in goals mode passes on goals-only repo!
+  const lintReport = lintDocs(paths, { mode: 'goals' });
+  assert.equal(lintReport.ok, true, `lint failed: ${lintReport.findings.map((f) => f.message).join('; ')}`);
+
+  // doctor in goals mode passes on goals-only repo!
+  const checks = runDoctor({ paths, config, skipAuth: true, skipCatalog: true });
+  const fails = checks.filter((c) => c.level === 'fail');
+  assert.equal(fails.length, 0, `doctor failed: ${fails.map((c) => `${c.name}: ${c.detail}`).join('; ')}`);
+
+  // steer --global and steer G01 work without ROADMAP.md!
+  assert.equal(steerCommand(paths, '__global__', 'Prioritize simplicity', { global: true, by: 'dan', log }), 0);
+  assert.equal(steerCommand(paths, 'G01', 'Focus on G01 first', { by: 'dan', log }), 0);
+
+  // goalsCommand --json returns parsed goals preview
+  lines.length = 0;
+  assert.equal(goalsCommand(paths, config, log, { json: true }), 0);
+  const goalsJson = JSON.parse(lines.join('\n')) as { goals: Array<{ id: string }> };
+  assert.ok(goalsJson.goals.length >= 1);
+
+  // statusCommand in goals mode works cleanly
+  lines.length = 0;
+  assert.equal(statusCommand(paths, config, log, true), 0);
+  const statusJson = JSON.parse(lines.join('\n')) as { mode: string };
+  assert.equal(statusJson.mode, 'goals');
+
+  // Ink TUI renders Goals strip and toggles Goals Scorecard drawer with `g` / Esc
+  const mem = openMemoryStore();
+  try {
+    mem.createRun({ id: 'r-tui', pid: process.pid, mode: 'goals', status: 'running' });
+    mem.upsertTask({ id: 'D01', modeScope: 'goals', origin: 'goal_gap', goalIds: ['G01'], title: 'Synthesized task', status: 'running' });
+    mem.upsertTask({ id: 'T01', modeScope: 'roadmap', origin: 'roadmap', title: 'Hidden roadmap task', status: 'pending' });
+    mem.upsertGoal({ id: 'G01', priority: 'must', tags: [], title: 'Core Goal', description: 'desc', sortOrder: 1, status: 'partial', contentHash: 'h1' });
+    const pass = mem.createReviewPass({
+      runId: 'r-tui',
+      cycleNum: 1,
+      passKind: 'code_review',
+      triggerReason: 'every_task',
+      sourceTaskId: 'D01',
+      reviewedTreeSha: 'abc123',
+      goalsSha256: 'g1',
+      designManifestSha256: 'd1',
+      status: 'completed',
+      verdict: 'needs_work',
+    });
+    mem.upsertReviewFinding({
+      runId: 'r-tui',
+      reviewPassId: pass.id,
+      cycleNum: 1,
+      passKind: 'code_review',
+      reviewedTreeSha: 'abc123',
+      sourceTaskId: 'D01',
+      findingKey: 'f-1',
+      severity: 'high',
+      category: 'bug',
+      title: 'Fix null bug',
+      detail: 'detail',
+      recommendation: 'fix it',
+    });
+
+    const app = render(React.createElement(App, { store: mem, paths, runId: 'r-tui', pollMs: 1000 }));
+    await sleep(80);
+    const frame1 = app.lastFrame() ?? '';
+    assert.match(frame1, /\[GOALS\]/);
+    assert.match(frame1, /Goals: must 0\/1/);
+    assert.match(frame1, /D01/);
+    assert.doesNotMatch(frame1, /Hidden roadmap task/, 'goals-mode TUI must scope tasks to mode_scope=goals');
+
+    // Press `g` to open Goals Scorecard & Open Findings drawer
+    app.stdin.write('g');
+    await sleep(80);
+    const frame2 = app.lastFrame() ?? '';
+    assert.match(frame2, /Goals Scorecard, Reviews & Open Findings/);
+    assert.match(frame2, /Core Goal/);
+    assert.match(frame2, /Fix null bug/);
+
+    // Press Esc to close drawer
+    app.stdin.write('\u001B');
+    await sleep(80);
+    const frame3 = app.lastFrame() ?? '';
+    assert.doesNotMatch(frame3, /Goals Scorecard, Reviews & Open Findings/);
+    app.unmount();
+  } finally {
+    mem.close();
+  }
+});
+
+// ── 10. Regression Fix 1: CLI + Daemon --dry-run must NOT mutate repo, run verify, recover/replan, or persist goal state ──
+test('regression Fix 1: CLI/daemon --dry-run skips baseline verify, recovery/replan mutations, and persistent goal-state writes', async () => {
+  const dir = tempDir('symphony-goals-dryrun-');
+  const markerPath = join(dir, 'dry-run-mutated.txt');
+  const mutatingVerify = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(`require('fs').writeFileSync(${JSON.stringify(markerPath)}, 'mutated')`)}`;
+
+  writeGoalsRepo(dir, {
+    advisorEnabled: false,
+    verifyCommand: mutatingVerify,
+    checkpointMode: 'ref',
+    codeReviewCadence: 'off',
+    artPassCadence: 'off',
+    extraConfig: `  baselineVerifyOnStart: true\n`,
+    goalsMd: `# Goals\n\n## Goals\n\n### G01 [must] Dry run check\nMust not mutate repo.\n`,
+  });
+
+  // Seed a crashed prior run with an unfinished D01, dirty file, and pending steering note.
+  const paths = resolvePaths(dir);
+  const branch = gitOut(dir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const preRef = createCheckpoint(dir, 'D01', 'pre-dry', { preserveHeadFor: ['docs/GOALS.md', 'docs/design'] })!;
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  writeFileSync(join(dir, 'src', 'partial.ts'), 'export const partial = 1;\n');
+  const storeSeed = openStore(paths);
+  try {
+    storeSeed.createRun({ id: 'dead-dry-run', pid: 999999, mode: 'goals', status: 'running' });
+    storeSeed.upsertTask({
+      id: 'D01',
+      taskSet: 'default',
+      modeScope: 'goals',
+      origin: 'goal_gap',
+      title: 'Interrupted task',
+      status: 'running',
+      preTaskRef: preRef.ref,
+      branch,
+    });
+    storeSeed.addSteering({ taskSet: 'default', taskId: '__global__', note: 'Keep this unconsumed in dry-run' });
+  } finally {
+    storeSeed.close();
+  }
+
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Would implement G01',
+    goalStatuses: [{ id: 'G01', status: 'unmet', evidence: 'missing', remaining: 'build' }],
+    gaps: [{ key: 'g1', goalIds: ['G01'], severity: 'high', summary: 'missing' }],
+    nextTask: {
+      title: 'Implement G01',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      gapKey: 'g1',
+      recommendedRole: 'workhorse',
+      addressesFindings: [],
+      verifyProfiles: [],
+      suggestedChecks: [],
+      specMarkdown: '# D02\nImplement G01.\n',
+    },
+    lookahead: [],
+  }));
+
+  const exitCode = await cliMain(['run', '--root', dir, '--dry-run', '--replan', '--foreground']);
+  assert.equal(exitCode, 0);
+
+  // Repository MUST NOT be mutated (baseline verify did not run; partial worktree was not reverted).
+  assert.equal(existsSync(markerPath), false, 'dry-run must NOT execute baseline verify commands');
+  assert.equal(readFileSync(join(dir, 'src', 'partial.ts'), 'utf8'), 'export const partial = 1;\n', 'dry-run must NOT run recovery/replan worktree mutations');
+
+  // Persistent goal/task state MUST NOT be mutated.
+  const storeCheck = openStore(paths);
+  try {
+    assert.equal(storeCheck.getGoalSetState('default'), undefined, 'dry-run must NOT persist goal_set_state');
+    assert.equal(storeCheck.listGoals('default').length, 0, 'dry-run must NOT persist goals rows');
+    assert.equal(storeCheck.listGapAssessments({ taskSet: 'default' }).length, 0, 'dry-run must NOT persist gap_assessments');
+    assert.equal(storeCheck.getTask('D01', 'default')?.status, 'running', 'dry-run must NOT reset or supersede crashed tasks');
+    assert.equal(storeCheck.pendingSteering('default', '__global__').length, 1, 'dry-run must NOT consume steering notes');
+  } finally {
+    storeCheck.close();
+  }
+});
+
+// ── 11. Regression Fix 3: CLI/daemon task limits count unsuccessful executions (onBlocked: continue) AND resumed tasks ──
+test('regression Fix 3: --max-tasks and maxCycles count blocked/failed executions and resumed tasks', async () => {
+  const makeGapNext = (title: string, gapKey: string) => JSON.stringify({
+    decision: 'next_task',
+    rationale: `Attempt ${title}`,
+    goalStatuses: [{ id: 'G01', status: 'unmet', evidence: 'unmet', remaining: 'work' }],
+    gaps: [{ key: gapKey, goalIds: ['G01'], severity: 'high', summary: 'unmet' }],
+    nextTask: {
+      title,
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      gapKey,
+      recommendedRole: 'workhorse',
+      addressesFindings: [],
+      verifyProfiles: [],
+      suggestedChecks: [],
+      specMarkdown: `# ${title}\nAttempt work.\n`,
+    },
+    lookahead: [],
+  });
+
+  // 3a: onBlocked: continue + CLI `--max-tasks 1` when D01 ends `blocked` -> D02 MUST NOT execute!
+  const dir1 = tempDir('symphony-goals-maxtasks-');
+  writeGoalsRepo(dir1, {
+    advisorEnabled: false,
+    codeReviewCadence: 'off',
+    artPassCadence: 'off',
+    checkpointMode: 'ref',
+    maxCycles: 10,
+    extraConfig: ``,
+    goalsMd: `# Goals\n\n## Goals\n\n### G01 [must] Hard task\nNeeds work.\n`,
+  });
+  // Set execution.onBlocked: continue
+  const cfgPath1 = join(dir1, '.symphony', 'symphony.config.yaml');
+  writeFileSync(cfgPath1, readFileSync(cfgPath1, 'utf8').replace('mode: goals', 'mode: goals\n  onBlocked: continue'));
+
+  writeFakeFixture(dir1, 'gap_1.gap_analysis.jsonl', makeGapNext('First attempt', 'gap-1'));
+  writeFakeFixture(dir1, 'gap_2.gap_analysis.jsonl', makeGapNext('Second attempt should not run', 'gap-2'));
+  writeFakeFixture(dir1, 'D01.ralph_start.jsonl', JSON.stringify({ recommendedRole: 'workhorse', brief: 'Try D01', subtasks: [], sliceComplete: false }));
+  writeFixtureEvents(dir1, 'D01.execution.jsonl', [
+    'Blocked.\nSYMPHONY_RESULT\nstatus: blocked\nsummary: blocked on external dependency\nEND_SYMPHONY_RESULT',
+  ]);
+  writeFakeFixture(dir1, 'D01.ralph_end.jsonl', JSON.stringify({ notes: [], handoff: 'D01 blocked', sliceComplete: false }));
+
+  const code1 = await cliMain(['run', '--root', dir1, '--max-tasks', '1', '--foreground']);
+  assert.equal(code1, 0, 'max-tasks limit reached pauses cleanly with exit 0');
+  const s1 = openStore(resolvePaths(dir1));
+  try {
+    assert.deepEqual(s1.listTasks('default', { modeScope: 'goals' }).map((t) => t.id), ['D01'], 'D02 must NOT be created or executed when D01 counted toward --max-tasks 1');
+    assert.equal(s1.getTask('D01', 'default')?.status, 'blocked');
+  } finally {
+    s1.close();
+  }
+
+  // 3b: onBlocked: continue + `goals.maxCycles: 1` when D01 ends `blocked` -> D02 MUST NOT execute, exit 2!
+  const dir2 = tempDir('symphony-goals-maxcycles-');
+  writeGoalsRepo(dir2, {
+    advisorEnabled: false,
+    codeReviewCadence: 'off',
+    artPassCadence: 'off',
+    checkpointMode: 'ref',
+    maxCycles: 1,
+    goalsMd: `# Goals\n\n## Goals\n\n### G01 [must] Hard task\nNeeds work.\n`,
+  });
+  const cfgPath2 = join(dir2, '.symphony', 'symphony.config.yaml');
+  writeFileSync(cfgPath2, readFileSync(cfgPath2, 'utf8').replace('mode: goals', 'mode: goals\n  onBlocked: continue'));
+
+  writeFakeFixture(dir2, 'gap_1.gap_analysis.jsonl', makeGapNext('First cycle attempt', 'gap-1'));
+  writeFakeFixture(dir2, 'gap_2.gap_analysis.jsonl', makeGapNext('Second cycle should not run', 'gap-2'));
+  writeFakeFixture(dir2, 'D01.ralph_start.jsonl', JSON.stringify({ recommendedRole: 'workhorse', brief: 'Try D01', subtasks: [], sliceComplete: false }));
+  writeFixtureEvents(dir2, 'D01.execution.jsonl', [
+    'Blocked.\nSYMPHONY_RESULT\nstatus: blocked\nsummary: blocked on external dependency\nEND_SYMPHONY_RESULT',
+  ]);
+  writeFakeFixture(dir2, 'D01.ralph_end.jsonl', JSON.stringify({ notes: [], handoff: 'D01 blocked', sliceComplete: false }));
+
+  const code2 = await cliMain(['run', '--root', dir2, '--foreground']);
+  assert.equal(code2, 2, 'goals.maxCycles=1 exhausted after blocked D01 must exit 2');
+  const s2 = openStore(resolvePaths(dir2));
+  try {
+    assert.deepEqual(s2.listTasks('default', { modeScope: 'goals' }).map((t) => t.id), ['D01'], 'D02 must NOT run when blocked D01 consumed maxCycles=1');
+  } finally {
+    s2.close();
+  }
+
+  // 3c: Resumed unfinished D01 counts toward `--max-tasks 1` (so D02 MUST NOT execute)!
+  const dir3 = tempDir('symphony-goals-resume-cap-');
+  writeGoalsRepo(dir3, {
+    advisorEnabled: false,
+    codeReviewCadence: 'off',
+    artPassCadence: 'off',
+    checkpointMode: 'ref',
+    maxCycles: 10,
+    goalsMd: `# Goals\n\n## Goals\n\n### G01 [must] Resumed task\nNeeds work.\n`,
+  });
+  const cfgPath3 = join(dir3, '.symphony', 'symphony.config.yaml');
+  writeFileSync(cfgPath3, readFileSync(cfgPath3, 'utf8').replace('mode: goals', 'mode: goals\n  onBlocked: continue'));
+
+  const paths3 = resolvePaths(dir3);
+  const { config: cfg3 } = loadConfig(paths3);
+  const goals3 = loadGoalsDoc(paths3.goals);
+  const manifest3 = buildDesignManifest(paths3, cfg3, goals3);
+  const s3Seed = openStore(paths3);
+  try {
+    s3Seed.upsertTask({
+      id: 'D01',
+      taskSet: 'default',
+      modeScope: 'goals',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      title: 'Resumed D01',
+      status: 'pending',
+      specMarkdown: '# D01\nResume work.\n',
+      planningGoalsSha256: goals3.sha256,
+      planningDesignSha256: manifest3.sha256,
+    });
+  } finally {
+    s3Seed.close();
+  }
+  writeFakeFixture(dir3, 'D01.ralph_start.jsonl', JSON.stringify({ recommendedRole: 'workhorse', brief: 'Resume D01', subtasks: [], sliceComplete: false }));
+  writeFixtureEvents(dir3, 'D01.execution.jsonl', [
+    'Blocked.\nSYMPHONY_RESULT\nstatus: blocked\nsummary: resumed D01 blocked\nEND_SYMPHONY_RESULT',
+  ]);
+  writeFakeFixture(dir3, 'D01.ralph_end.jsonl', JSON.stringify({ notes: [], handoff: 'resumed D01 blocked', sliceComplete: false }));
+  writeFakeFixture(dir3, 'gap_1.gap_analysis.jsonl', makeGapNext('D02 should not run after resumed D01', 'gap-after-resume'));
+
+  const code3 = await cliMain(['run', '--root', dir3, '--max-tasks', '1', '--foreground']);
+  assert.equal(code3, 0);
+  const s3 = openStore(paths3);
+  try {
+    assert.deepEqual(s3.listTasks('default', { modeScope: 'goals' }).map((t) => t.id), ['D01'], 'resumed blocked D01 must count toward --max-tasks 1');
+  } finally {
+    s3.close();
+  }
+});
+
+// ── 12. Regression Fix 4: Crash recovery with changed protected docs allows explicit CLI `run --replan` ──
+test('regression Fix 4: daemon crash with drifted protected docs fails closed without --replan, and recovers cleanly via CLI `run --replan`', async () => {
+  const dir = tempDir('symphony-goals-crash-replan-');
+  writeGoalsRepo(dir, {
+    advisorEnabled: false,
+    codeReviewCadence: 'off',
+    artPassCadence: 'off',
+    checkpointMode: 'ref',
+    goalsMd: `# Goals\n\n## Goals\n\n### G01 [must] Build widget\nOriginal requirement.\n`,
+  });
+
+  const paths = resolvePaths(dir);
+  const { config } = loadConfig(paths);
+  const origGoals = loadGoalsDoc(paths.goals);
+  const origManifest = buildDesignManifest(paths, config, origGoals);
+  const protectedPaths = resolveProtectedPaths(paths, config, origGoals);
+  const branch = gitOut(dir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const preSnap = snapshotProtectedDocs(dir, protectedPaths);
+  const preRef = createCheckpoint(dir, 'D01', 'pre-crash', { preserveHeadFor: protectedPaths, captureIndex: true })!;
+
+  // Simulate mid-task crash: dirty non-protected code + operator edited GOALS.md (working) + staged design doc + dead daemon lock + running task/session.
+  mkdirSync(join(dir, 'src'), { recursive: true });
+  writeFileSync(join(dir, 'src', 'widget.ts'), 'export const broken = true;\n');
+  const updatedGoals = `# Goals\n\n## Goals\n\n### G01 [must] Build updated widget\nUpdated operator requirement.\n`;
+  writeFileSync(join(dir, 'docs', 'GOALS.md'), updatedGoals);
+  writeFileSync(join(dir, 'docs', 'design', 'arch.md'), '# Updated Staged Arch After Crash\n');
+  execFileSync('git', ['-C', dir, 'add', 'docs/design/arch.md']);
+
+  writeFileSync(paths.daemonLock, JSON.stringify({ runId: 'crashed-run-1', pid: 999999, taskSet: 'default', startedAt: new Date().toISOString() }));
+  const storeSeed = openStore(paths);
+  try {
+    storeSeed.createRun({ id: 'crashed-run-1', pid: 999999, mode: 'goals', status: 'running', currentTaskId: 'D01' });
+    storeSeed.upsertTask({
+      id: 'D01',
+      taskSet: 'default',
+      modeScope: 'goals',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      title: 'Crashed D01',
+      status: 'running',
+      preTaskRef: preRef.ref,
+      branch,
+      preProtectedSnapshotJson: JSON.stringify(preSnap),
+      planningGoalsSha256: origGoals.sha256,
+      planningDesignSha256: origManifest.sha256,
+    });
+    storeSeed.createSession({
+      id: 'sess-crash-1',
+      runId: 'crashed-run-1',
+      taskSet: 'default',
+      taskId: 'D01',
+      kind: 'execution',
+      provider: 'fake',
+      model: 'test',
+      status: 'running',
+    });
+  } finally {
+    storeSeed.close();
+  }
+
+  // Without `--replan`: automatic crash recovery MUST refuse to restore over drifted protected docs (exit 4)!
+  await assert.rejects(
+    () => cliMain(['run', '--root', dir, '--foreground']),
+    (e: unknown) => (e as { exitCode?: number }).exitCode === 4 && /--replan/i.test(String(e)),
+  );
+  assert.equal(readFileSync(join(dir, 'docs', 'GOALS.md'), 'utf8'), updatedGoals, 'operator working edit preserved on refused restore');
+  assert.equal(gitOut(dir, ['show', ':docs/design/arch.md']), '# Updated Staged Arch After Crash', 'operator staged edit preserved on refused restore');
+
+  // Now invoke actual CLI `symphony run --replan --foreground`: routes through approved protected-drift recovery!
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Build updated widget after crash replan',
+    goalStatuses: [{ id: 'G01', status: 'unmet', evidence: 'replanning cleanly', remaining: 'implement' }],
+    gaps: [{ key: 'widget-v2', goalIds: ['G01'], severity: 'high', summary: 'implement v2' }],
+    nextTask: {
+      title: 'Implement updated widget',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      gapKey: 'widget-v2',
+      recommendedRole: 'workhorse',
+      addressesFindings: [],
+      verifyProfiles: [],
+      suggestedChecks: [],
+      specMarkdown: '# D02\nImplement src/widget.ts cleanly.\n',
+    },
+    lookahead: [],
+  }));
+  writeStandardTaskFixtures(dir, 'D02', { writePath: 'src/widget.ts', writeContent: 'export const widget = "v2";\n' });
+  writeFakeFixture(dir, 'gap_2.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'Updated widget done.',
+    goalStatuses: [{ id: 'G01', status: 'met', evidence: 'src/widget.ts v2 landed', remaining: '' }],
+    gaps: [],
+    lookahead: [],
+  }));
+
+  const replanExit = await cliMain(['run', '--root', dir, '--replan', '--foreground']);
+  assert.equal(replanExit, 0, 'CLI `run --replan` must recover after crash with drifted protected docs');
+  assert.equal(readFileSync(join(dir, 'docs', 'GOALS.md'), 'utf8'), updatedGoals, 'working protected doc edit must survive crash --replan');
+  assert.equal(gitOut(dir, ['show', ':docs/design/arch.md']), '# Updated Staged Arch After Crash', 'staged protected doc edit must survive crash --replan');
+  assert.equal(readFileSync(join(dir, 'src', 'widget.ts'), 'utf8'), 'export const widget = "v2";\n');
+
+  const storeAfter = openStore(paths);
+  try {
+    assert.equal(storeAfter.getTask('D01', 'default')?.status, 'superseded', 'crashed D01 must be superseded by --replan');
+    assert.equal(storeAfter.getTask('D02', 'default')?.status, 'done');
+  } finally {
+    storeAfter.close();
+  }
+});
+
+// ── 13. Regression Fix 5: requireVerificationOnStop blocks when only deterministic gate is non-blocking and fails ──
+test('regression Fix 5: failing non-blocking deterministic gate cannot satisfy requireVerificationOnStop', async () => {
+  const dir = tempDir('symphony-goals-nonblocking-gate-');
+  writeGoalsRepo(dir, {
+    advisorEnabled: false,
+    verifyCommand: '',
+    requireVerificationOnStop: true,
+    codeReviewCadence: 'off',
+    artPassCadence: 'off',
+    goalsMd: `# Goals
+
+## Goals
+
+### G01 [must] Feature with only non-blocking failing verify gate
+Must not exit 0 when the only deterministic gate fails and is non-blocking.
+
+\`\`\`symphony-acceptance
+{
+  "version": 2,
+  "criteria": [
+    {
+      "id": "advisory_check",
+      "text": "Advisory non-blocking verify gate that fails",
+      "blocking": false,
+      "gates": [{ "kind": "verify", "command": ${JSON.stringify(NODE_FAIL)} }]
+    }
+  ]
+}
+\`\`\`
+`,
+  });
+
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'Attempting unverified completion.',
+    goalStatuses: [{ id: 'G01', status: 'met', evidence: 'looks done', remaining: '' }],
+    gaps: [],
+    lookahead: [],
+  }));
+
+  const exitCode = await cliMain(['run', '--root', dir, '--foreground']);
+  assert.equal(exitCode, 2, 'CLI/daemon must NOT exit 0 when the only deterministic gate fails and is non-blocking');
+});
+
+// ── 14. Regression Fix 6: CLI --baseline resolves HEAD/branch to immutable SHA and rejects invalid refs before persisting ──
+test('regression Fix 6: CLI --baseline resolves HEAD and branch names to immutable SHAs and rejects invalid refs before persisting', async () => {
+  const dir = tempDir('symphony-goals-baseline-');
+  writeGoalsRepo(dir, {
+    advisorEnabled: false,
+    codeReviewCadence: 'off',
+    artPassCadence: 'off',
+    goalsMd: `# Goals\n\n## Goals\n\n### G01 [must] Baseline check\nDone.\n`,
+  });
+  const head = gitOut(dir, ['rev-parse', 'HEAD']);
+  const branch = gitOut(dir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+
+  // 1. Invalid ref must fail with exit 4 BEFORE persisting goal_set_state.
+  await assert.rejects(
+    () => cliMain(['run', '--root', dir, '--baseline', 'does-not-exist-ref', '--foreground']),
+    (e: unknown) => (e as { exitCode?: number }).exitCode === 4 && /--baseline/i.test(String(e)),
+  );
+  const storeBefore = openStore(resolvePaths(dir));
+  try {
+    assert.equal(storeBefore.getGoalSetState('default'), undefined, 'invalid --baseline must not persist goal_set_state');
+  } finally {
+    storeBefore.close();
+  }
+
+  // 2. `--baseline HEAD` resolves to immutable 40-char commit SHA (not literal "HEAD").
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'Done.',
+    goalStatuses: [{ id: 'G01', status: 'met', evidence: 'verified', remaining: '' }],
+    gaps: [],
+    lookahead: [],
+  }));
+  assert.equal(await cliMain(['run', '--root', dir, '--baseline', 'HEAD', '--foreground']), 0);
+  const storeAfterHead = openStore(resolvePaths(dir));
+  try {
+    assert.equal(storeAfterHead.getGoalSetState('default')?.base_sha, head, '--baseline HEAD must persist resolved commit SHA');
+    assert.notEqual(storeAfterHead.getGoalSetState('default')?.base_sha, 'HEAD');
+  } finally {
+    storeAfterHead.close();
+  }
+
+  // 3. `--baseline <branch>` resolves to immutable 40-char commit SHA (not literal branch name).
+  assert.equal(await cliMain(['run', '--root', dir, '--baseline', branch, '--foreground']), 0);
+  const storeAfterBranch = openStore(resolvePaths(dir));
+  try {
+    assert.equal(storeAfterBranch.getGoalSetState('default')?.base_sha, head, '--baseline <branch> must persist resolved commit SHA');
+    assert.notEqual(storeAfterBranch.getGoalSetState('default')?.base_sha, branch);
+  } finally {
+    storeAfterBranch.close();
+  }
+});
+
+// ── 15. Regression: Protected document edits survive --replan AND subsequent D02 commits in BOTH checkpoint modes ──
+for (const checkpointMode of ['ref', 'commit'] as const) {
+  test(`regression (checkpointMode=${checkpointMode}): --replan and subsequent D02 commit preserve HEAD, staged, and working content of removed designDoc`, async () => {
+    const dir = tempDir(`symphony-goals-union-prot-${checkpointMode}-`);
+    writeGoalsRepo(dir, {
+      advisorEnabled: false,
+      codeReviewCadence: 'off',
+      artPassCadence: 'off',
+      checkpointMode,
+      goalsMd: `---
+designDocs:
+  - docs/design
+  - spec.md
+---
+# Goals
+
+## Goals
+
+### G01 [must] Implement feature
+Follow spec.md.
+`,
+    });
+
+    // Track spec.md and src/app.ts in HEAD.
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    writeFileSync(join(dir, 'spec.md'), '# Original Spec\n');
+    writeFileSync(join(dir, 'src', 'app.ts'), 'export const v = 1;\n');
+    execFileSync('git', ['-C', dir, 'add', 'spec.md', 'src/app.ts']);
+    execFileSync('git', ['-C', dir, 'commit', '-qm', 'add spec.md and app.ts']);
+
+    const paths = resolvePaths(dir);
+    const { config } = loadConfig(paths);
+    const origGoals = loadGoalsDoc(paths.goals);
+    const origManifest = buildDesignManifest(paths, config, origGoals);
+    const origProtected = resolveProtectedPaths(paths, config, origGoals);
+    assert.ok(origProtected.includes('spec.md'), 'spec.md must initially be protected');
+
+    const branch = gitOut(dir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    const preSnap = snapshotProtectedDocs(dir, origProtected);
+    const preRef = createCheckpoint(dir, 'D01', 'pre-union', { preserveHeadFor: origProtected, captureIndex: true })!;
+
+    // Interrupted task modified src/app.ts; operator removed spec.md from GOALS.md designDocs
+    // AND made BOTH a staged edit AND a separate unstaged working edit to spec.md!
+    writeFileSync(join(dir, 'src', 'app.ts'), 'export const v = 999;\n');
+    writeFileSync(join(dir, 'docs', 'GOALS.md'), `---
+designDocs:
+  - docs/design
+---
+# Goals
+
+## Goals
+
+### G01 [must] Implement feature
+Spec removed from designDocs.
+`);
+    writeFileSync(join(dir, 'spec.md'), '# Spec staged content\n');
+    execFileSync('git', ['-C', dir, 'add', 'spec.md']);
+    writeFileSync(join(dir, 'spec.md'), '# Spec unstaged working content\n');
+
+    writeFileSync(paths.daemonLock, JSON.stringify({ runId: 'crashed-union', pid: 999999, taskSet: 'default', startedAt: new Date().toISOString() }));
+    const storeSeed = openStore(paths);
+    try {
+      storeSeed.createRun({ id: 'crashed-union', pid: 999999, mode: 'goals', status: 'running', currentTaskId: 'D01' });
+      storeSeed.upsertTask({
+        id: 'D01',
+        taskSet: 'default',
+        modeScope: 'goals',
+        origin: 'goal_gap',
+        goalIds: ['G01'],
+        title: 'Interrupted task',
+        status: 'running',
+        preTaskRef: preRef.ref,
+        branch,
+        preProtectedSnapshotJson: JSON.stringify(preSnap),
+        planningGoalsSha256: origGoals.sha256,
+        planningDesignSha256: origManifest.sha256,
+      });
+    } finally {
+      storeSeed.close();
+    }
+
+    if (checkpointMode === 'ref') {
+      // Without --replan in ref mode: crash recovery must STILL detect drift on spec.md and refuse (exit 4)!
+      await assert.rejects(
+        () => cliMain(['run', '--root', dir, '--foreground']),
+        (e: unknown) => (e as { exitCode?: number }).exitCode === 4,
+      );
+      assert.equal(readFileSync(join(dir, 'spec.md'), 'utf8'), '# Spec unstaged working content\n');
+      assert.equal(gitOut(dir, ['show', ':spec.md']), '# Spec staged content');
+    }
+
+    // With --replan: supersedes D01, restores src/app.ts, AND executes + commits D02 -> GOALS_MET!
+    writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+      decision: 'next_task',
+      rationale: 'Implement v2 cleanly after replan',
+      goalStatuses: [{ id: 'G01', status: 'unmet', evidence: 'replanning cleanly', remaining: 'update app' }],
+      gaps: [{ key: 'update-app', goalIds: ['G01'], severity: 'high', summary: 'update app' }],
+      nextTask: {
+        title: 'Update app to v2',
+        origin: 'goal_gap',
+        goalIds: ['G01'],
+        gapKey: 'update-app',
+        recommendedRole: 'workhorse',
+        addressesFindings: [],
+        verifyProfiles: [],
+        suggestedChecks: [],
+        specMarkdown: '# D02\nUpdate src/app.ts to v = 2.\n',
+      },
+      lookahead: [],
+    }));
+    writeStandardTaskFixtures(dir, 'D02', { writePath: 'src/app.ts', writeContent: 'export const v = 2;\n' });
+    writeFakeFixture(dir, 'gap_2.gap_analysis.jsonl', JSON.stringify({
+      decision: 'goals_met',
+      rationale: 'G01 satisfied by D02.',
+      goalStatuses: [{ id: 'G01', status: 'met', evidence: 'src/app.ts updated to v = 2', remaining: '' }],
+      gaps: [],
+      lookahead: [],
+    }));
+
+    const replanExit = await cliMain(['run', '--root', dir, '--replan', '--foreground']);
+    assert.equal(replanExit, 0, `--replan + D02 commit + GOALS_MET must succeed in checkpointMode=${checkpointMode}`);
+
+    // D02's code change MUST be committed in HEAD.
+    assert.equal(gitOut(dir, ['show', 'HEAD:src/app.ts']), 'export const v = 2;', 'D02 commit must land src/app.ts in HEAD');
+    assert.equal(readFileSync(join(dir, 'src', 'app.ts'), 'utf8').replace(/\r\n/g, '\n'), 'export const v = 2;\n');
+
+    // HEAD, staged index, and working tree for removed designDoc `spec.md` MUST ALL remain independently intact!
+    assert.equal(gitOut(dir, ['show', 'HEAD:spec.md']), '# Original Spec', 'HEAD:spec.md must NOT be overwritten by D02 commit');
+    assert.equal(gitOut(dir, ['show', ':spec.md']), '# Spec staged content', 'staged :spec.md must NOT be replaced by D02 commit');
+    assert.equal(readFileSync(join(dir, 'spec.md'), 'utf8').replace(/\r\n/g, '\n'), '# Spec unstaged working content\n', 'working spec.md must remain intact');
+
+    const storeAfter = openStore(paths);
+    try {
+      assert.equal(storeAfter.getTask('D01', 'default')?.status, 'superseded');
+      assert.equal(storeAfter.getTask('D02', 'default')?.status, 'done');
+      assert.ok(storeAfter.getTask('D02', 'default')?.final_commit_sha, 'D02 must have a final commit SHA');
+    } finally {
+      storeAfter.close();
+    }
+  });
+
+  test(`regression (checkpointMode=${checkpointMode}): untracked previously-protected notes/spec.md inside untracked dir remains untracked and unchanged after --replan, D02, and GOALS_MET`, async () => {
+    const dir = tempDir(`symphony-goals-untracked-prot-${checkpointMode}-`);
+    writeGoalsRepo(dir, {
+      advisorEnabled: false,
+      codeReviewCadence: 'off',
+      artPassCadence: 'off',
+      checkpointMode,
+      goalsMd: `---
+designDocs:
+  - docs/design
+  - notes/spec.md
+---
+# Goals
+
+## Goals
+
+### G01 [must] Implement feature
+Follow notes/spec.md.
+`,
+    });
+
+    // Track src/app.ts in HEAD, while notes/spec.md lives untracked inside an entirely untracked `notes/` directory!
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    writeFileSync(join(dir, 'src', 'app.ts'), 'export const v = 1;\n');
+    execFileSync('git', ['-C', dir, 'add', 'src/app.ts']);
+    execFileSync('git', ['-C', dir, 'commit', '-qm', 'add src/app.ts']);
+
+    mkdirSync(join(dir, 'notes'), { recursive: true });
+    writeFileSync(join(dir, 'notes', 'spec.md'), '# Initial Untracked Spec Draft\n');
+
+    const paths = resolvePaths(dir);
+    const { config } = loadConfig(paths);
+    const origGoals = loadGoalsDoc(paths.goals);
+    const origManifest = buildDesignManifest(paths, config, origGoals);
+    const origProtected = resolveProtectedPaths(paths, config, origGoals);
+    assert.ok(origProtected.includes('notes/spec.md'), 'notes/spec.md must initially be protected');
+
+    const branch = gitOut(dir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    const preSnap = snapshotProtectedDocs(dir, origProtected);
+    const preRef = createCheckpoint(dir, 'D01', 'pre-untracked', { preserveHeadFor: origProtected, captureIndex: true })!;
+
+    // Interrupted task edits src/app.ts; operator removes notes/spec.md from GOALS.md designDocs and edits the untracked draft.
+    writeFileSync(join(dir, 'src', 'app.ts'), 'export const v = 999;\n');
+    writeFileSync(join(dir, 'docs', 'GOALS.md'), `---
+designDocs:
+  - docs/design
+---
+# Goals
+
+## Goals
+
+### G01 [must] Implement feature
+notes/spec.md removed from designDocs.
+`);
+    const updatedDraft = '# Operator Untracked Spec Draft v2\n';
+    writeFileSync(join(dir, 'notes', 'spec.md'), updatedDraft);
+
+    writeFileSync(paths.daemonLock, JSON.stringify({ runId: 'crashed-untracked', pid: 999999, taskSet: 'default', startedAt: new Date().toISOString() }));
+    const storeSeed = openStore(paths);
+    try {
+      storeSeed.createRun({ id: 'crashed-untracked', pid: 999999, mode: 'goals', status: 'running', currentTaskId: 'D01' });
+      storeSeed.upsertTask({
+        id: 'D01',
+        taskSet: 'default',
+        modeScope: 'goals',
+        origin: 'goal_gap',
+        goalIds: ['G01'],
+        title: 'Interrupted task',
+        status: 'running',
+        preTaskRef: preRef.ref,
+        branch,
+        preProtectedSnapshotJson: JSON.stringify(preSnap),
+        planningGoalsSha256: origGoals.sha256,
+        planningDesignSha256: origManifest.sha256,
+      });
+    } finally {
+      storeSeed.close();
+    }
+
+    writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+      decision: 'next_task',
+      rationale: 'Update src/app.ts cleanly',
+      goalStatuses: [{ id: 'G01', status: 'unmet', evidence: 'replanning cleanly', remaining: 'update app' }],
+      gaps: [{ key: 'update-app', goalIds: ['G01'], severity: 'high', summary: 'update app' }],
+      nextTask: {
+        title: 'Update app to v2',
+        origin: 'goal_gap',
+        goalIds: ['G01'],
+        gapKey: 'update-app',
+        recommendedRole: 'workhorse',
+        addressesFindings: [],
+        verifyProfiles: [],
+        suggestedChecks: [],
+        specMarkdown: '# D02\nUpdate src/app.ts to v = 2.\n',
+      },
+      lookahead: [],
+    }));
+    writeStandardTaskFixtures(dir, 'D02', { writePath: 'src/app.ts', writeContent: 'export const v = 2;\n' });
+    writeFakeFixture(dir, 'gap_2.gap_analysis.jsonl', JSON.stringify({
+      decision: 'goals_met',
+      rationale: 'G01 satisfied by D02.',
+      goalStatuses: [{ id: 'G01', status: 'met', evidence: 'src/app.ts updated to v = 2', remaining: '' }],
+      gaps: [],
+      lookahead: [],
+    }));
+
+    const replanExit = await cliMain(['run', '--root', dir, '--replan', '--foreground']);
+    assert.equal(replanExit, 0, `--replan + D02 + GOALS_MET must succeed in checkpointMode=${checkpointMode}`);
+
+    // D02 landed src/app.ts in HEAD.
+    assert.equal(gitOut(dir, ['show', 'HEAD:src/app.ts']), 'export const v = 2;');
+
+    // notes/spec.md MUST NOT be in HEAD, MUST NOT be staged in the index, MUST remain untracked and unchanged on disk!
+    const headFiles = gitOut(dir, ['ls-tree', '-r', '--name-only', 'HEAD']).split(/\r?\n/);
+    assert.equal(headFiles.includes('notes/spec.md'), false, 'notes/spec.md must NOT be committed to HEAD');
+    assert.equal(gitOut(dir, ['ls-files', '--', 'notes/spec.md']), '', 'notes/spec.md must NOT be tracked/staged in index');
+    const untracked = gitOut(dir, ['ls-files', '--others', '--exclude-standard']).split(/\r?\n/);
+    assert.ok(untracked.includes('notes/spec.md'), 'notes/spec.md must remain untracked');
+    assert.equal(readFileSync(join(dir, 'notes', 'spec.md'), 'utf8').replace(/\r\n/g, '\n'), updatedDraft, 'notes/spec.md working content must remain unchanged');
+  });
+}
+
+// ── 16. Regression: Goals dry-run suppresses lifecycle hooks (onRunEnd, onHalt) and event pruning ──
+test('regression: goals --dry-run suppresses onRunEnd and onHalt hooks and event pruning', async () => {
+  const dir = tempDir('symphony-goals-dryhooks-');
+  const runEndMarker = join(dir, 'hook-onRunEnd.txt');
+  const haltMarker = join(dir, 'hook-onHalt.txt');
+  const writeMarkerCmd = (target: string) =>
+    `${JSON.stringify(process.execPath)} -e ${JSON.stringify(`require('fs').writeFileSync(${JSON.stringify(target)}, 'ran')`)}`;
+
+  writeGoalsRepo(dir, {
+    advisorEnabled: false,
+    codeReviewCadence: 'off',
+    artPassCadence: 'off',
+    goalsMd: `# Goals\n\n## Goals\n\n### G01 [must] No hooks on dry-run\nVerify dry-run suppresses hooks.\n`,
+  });
+  const cfgPath = join(dir, '.symphony', 'symphony.config.yaml');
+  writeFileSync(cfgPath, `${readFileSync(cfgPath, 'utf8')}
+limits:
+  maxStreamRows: 1
+hooks:
+  onRunEnd: ${JSON.stringify(writeMarkerCmd(runEndMarker))}
+  onHalt: ${JSON.stringify(writeMarkerCmd(haltMarker))}
+`);
+
+  // Seed 4 pre-existing stream events (with maxStreamRows: 1, pruneEvents would delete 3 of them!).
+  const paths = resolvePaths(dir);
+  const seedStore = openStore(paths);
+  try {
+    seedStore.createRun({ id: 'prior-run', pid: 999999, mode: 'goals', status: 'done' });
+    for (let i = 1; i <= 4; i++) {
+      seedStore.addEvent({ runId: 'prior-run', taskSet: 'default', type: 'tool_use', message: `prior stream event ${i}` });
+    }
+  } finally {
+    seedStore.close();
+  }
+
+  // Case A: Successful goals dry-run (exit 0) must NOT run onRunEnd or prune events.
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'Dry run preview',
+    goalStatuses: [{ id: 'G01', status: 'met', evidence: 'ok', remaining: '' }],
+    gaps: [],
+    lookahead: [],
+  }));
+  assert.equal(await cliMain(['run', '--root', dir, '--dry-run', '--foreground']), 0);
+  assert.equal(existsSync(runEndMarker), false, 'goals --dry-run must NOT execute hooks.onRunEnd');
+  assert.equal(existsSync(haltMarker), false, 'goals --dry-run must NOT execute hooks.onHalt');
+
+  const checkA = openStore(paths);
+  try {
+    const priorEvents = checkA.listEvents({ runId: 'prior-run', limit: 20 });
+    assert.equal(priorEvents.length, 4, 'goals --dry-run must NOT prune pre-existing stream events');
+  } finally {
+    checkA.close();
+  }
+
+  // Case B: Halted goals dry-run (missing fixture -> exit 3 via haltResult) must NOT run onHalt or onRunEnd!
+  writeFileSync(join(dir, '.symphony', 'fixtures', 'gap_1.gap_analysis.jsonl'), JSON.stringify({
+    type: 'result',
+    subtype: 'error_max_turns',
+    is_error: true,
+    result: 'authentication failed: invalid api key',
+  }) + '\n');
+  const haltCode = await cliMain(['run', '--root', dir, '--dry-run', '--foreground']);
+  assert.equal(haltCode, 3, 'fatal planner failure during dry-run exits 3');
+  assert.equal(existsSync(haltMarker), false, 'goals --dry-run must NOT execute hooks.onHalt');
+  assert.equal(existsSync(runEndMarker), false, 'goals --dry-run must NOT execute hooks.onRunEnd after halt');
+
+  const checkB = openStore(paths);
+  try {
+    const priorEvents = checkB.listEvents({ runId: 'prior-run', limit: 20 });
+    assert.equal(priorEvents.length, 4, 'goals --dry-run halt must NOT prune pre-existing stream events');
+  } finally {
+    checkB.close();
+  }
+});

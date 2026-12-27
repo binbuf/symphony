@@ -11,6 +11,9 @@ export const CRITICAL_WATCH_EVENTS = new Set([
   'timeout_check_kill',
   'repeated_failure',
   'pivot',
+  'goal_stop_rejected',
+  'goals_changed',
+  'protected_docs_modified',
 ]);
 
 /** Whether a SQLite event type/message is a critical watch trigger. */
@@ -141,14 +144,36 @@ export function buildWatchContext(input: WatchContextInput): string {
   const lines: string[] = [];
   const run = input.runId ? store.getRun(input.runId) : store.latestRun();
   if (run) {
-    lines.push(`Run ${run.id} · status ${run.status} · started ${run.started_at} · heartbeat ${run.heartbeat_at} · cost $${Number(run.total_cost_usd ?? 0).toFixed(4)}`);
+    lines.push(`Run ${run.id} · mode ${run.mode ?? 'roadmap'} · status ${run.status} · started ${run.started_at} · heartbeat ${run.heartbeat_at} · cost $${Number(run.total_cost_usd ?? 0).toFixed(4)}`);
     if (run.halt_category || run.halt_reason) lines.push(`Halt: ${run.halt_category ?? ''} ${run.halt_reason ?? ''}`.trim());
   }
-  const tasks = store.listTasks(taskSet);
+  const modeScope = run?.mode === 'goals' ? 'goals' : 'roadmap';
+  const tasks = store.listTasks(taskSet, { modeScope });
   const completed = tasks.filter((t) => ['done', 'accepted'].includes(t.status));
-  const active = tasks.filter((t) => ['running', 'advising', 'verifying'].includes(t.status));
+  const active = tasks.filter((t) => ['running', 'advising', 'verifying', 'reviewing', 'finalizing'].includes(t.status));
   const blocked = tasks.filter((t) => t.status === 'blocked' || t.status === 'failed');
-  lines.push(`Tasks: ${completed.length} done · ${active.length} active · ${blocked.length} blocked/failed (of ${tasks.length})`);
+  lines.push(`Tasks (${modeScope}): ${completed.length} done · ${active.length} active · ${blocked.length} blocked/failed (of ${tasks.length})`);
+
+  if (modeScope === 'goals') {
+    const goals = store.listGoals(taskSet);
+    const must = goals.filter((g) => g.priority === 'must');
+    const mustMet = must.filter((g) => g.status === 'met').length;
+    lines.push(`Goals: ${goals.filter((g) => g.status === 'met').length}/${goals.length} met (must ${mustMet}/${must.length})`);
+    for (const g of goals) {
+      lines.push(`  ${g.id} [${g.priority}] ${g.status} — ${g.title}`);
+    }
+    const latestGap = store.latestGapAssessment(taskSet, run?.id);
+    if (latestGap) {
+      lines.push(`Latest Gap Analysis #${latestGap.assessment_num}: ${latestGap.decision} — ${squash(latestGap.rationale, 200)}`);
+    }
+    const openFindings = store.listReviewFindings({ taskSet, status: 'open' });
+    if (openFindings.length) {
+      lines.push(`Open review findings (${openFindings.length}):`);
+      for (const f of openFindings.slice(0, 8)) {
+        lines.push(`  [${f.severity}/${f.pass_kind}] ${f.finding_key}: ${f.title}`);
+      }
+    }
+  }
   for (const t of active) {
     const elapsedMin = Math.max(0, Math.round((now.getTime() - Date.parse(t.updated_at || t.created_at)) / 60_000));
     lines.push(`  active ${t.id} (${t.assigned_role ?? 'default'}) — ${t.title} · ${elapsedMin}m since update · attempts ${t.attempts} · timeout kills ${t.timeout_kills}`);

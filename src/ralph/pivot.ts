@@ -1,5 +1,5 @@
 import { findCycle, splitDepth } from '../graph.js';
-import type { SymphonyStore, TaskRow } from '../store/index.js';
+import type { ModeScope, SymphonyStore, TaskRow } from '../store/index.js';
 import { nowIso } from '../util.js';
 
 export interface PivotSubtask {
@@ -61,31 +61,61 @@ function nextSubtaskId(parentId: string, existing: Set<string>): string {
  * running, verifying, blocked or failed tasks are immutable. The resulting dependency graph must be
  * acyclic and every edge must reference a known task.
  */
+export interface PivotOptions {
+  maxSubtaskDepth?: number;
+  maxSubtasksPerTask?: number;
+  parentTaskId?: string;
+  allowNonPendingParent?: boolean;
+  /** Restrict validation/mutation to this mode_scope (`roadmap` | `goals`). */
+  modeScope?: ModeScope;
+  /** When false (goals mode), pivots may only create/reorder/update subtasks under `parentTaskId`. */
+  allowCrossTaskPivot?: boolean;
+  recordDecision?: boolean;
+}
+
 export function validatePivotProposal(
   store: SymphonyStore,
   taskSet: string,
   proposal: PivotProposal,
-  opts: { maxSubtaskDepth?: number; maxSubtasksPerTask?: number; parentTaskId?: string; allowNonPendingParent?: boolean } = {},
+  opts: PivotOptions = {},
 ): PivotValidation {
   const issues: string[] = [];
-  const tasks = store.listTasks(taskSet);
+  const modeScope = opts.modeScope;
+  const tasks = store.listTasks(taskSet, modeScope ? { modeScope } : {});
+  const allTasks = store.listTasks(taskSet);
   const existing = new Map(tasks.map((t) => [t.id, t]));
+  const otherScopeIds = new Set(allTasks.filter((t) => modeScope && t.mode_scope !== modeScope).map((t) => t.id));
   const newIds = new Set<string>();
   const pendingOrNew = (id: string): boolean => {
     if (newIds.has(id)) return true;
     const t = existing.get(id);
     return t !== undefined && t.status === 'pending';
   };
+  const isChildOfParent = (id: string): boolean => {
+    if (!opts.parentTaskId) return true;
+    const t = existing.get(id);
+    return Boolean(t && t.parent_id === opts.parentTaskId);
+  };
 
   const affected = proposal.affected_tasks ?? proposal.affectedTasks ?? [];
   for (const id of affected) {
+    if (otherScopeIds.has(id)) { issues.push(`task ${id} belongs to another mode_scope and cannot be modified by this pivot`); continue; }
     if (!existing.has(id) && !newIds.has(id)) { issues.push(`affected task ${id} does not exist`); continue; }
+    if (opts.allowCrossTaskPivot === false && !isChildOfParent(id)) {
+      issues.push(`cross-task pivot disallowed in goals mode: task ${id} is not a subtask of ${opts.parentTaskId ?? 'active task'}`);
+      continue;
+    }
     if (existing.has(id) && existing.get(id)!.status !== 'pending') {
       issues.push(`task ${id} is ${existing.get(id)!.status} (immutable); pivots may only modify pending tasks`);
     }
   }
   for (const id of proposal.reorder ?? []) {
+    if (otherScopeIds.has(id)) { issues.push(`reorder references task ${id} from another mode_scope`); continue; }
     if (!existing.has(id) && !newIds.has(id)) { issues.push(`reorder references unknown task ${id}`); continue; }
+    if (opts.allowCrossTaskPivot === false && !isChildOfParent(id)) {
+      issues.push(`cross-task reorder disallowed in goals mode: ${id} is not a subtask of ${opts.parentTaskId ?? 'active task'}`);
+      continue;
+    }
     if (existing.has(id) && existing.get(id)!.status !== 'pending') {
       issues.push(`task ${id} is ${existing.get(id)!.status} (immutable); pivots may only reorder pending tasks`);
     }
@@ -98,15 +128,19 @@ export function validatePivotProposal(
   const subtaskIds: string[] = [];
   for (const st of subtasks) {
     const parentId = st.parent_id ?? st.parentId ?? opts.parentTaskId;
+    if (opts.allowCrossTaskPivot === false && opts.parentTaskId && parentId !== opts.parentTaskId) {
+      issues.push(`cross-task subtask creation disallowed in goals mode: subtask "${st.title}" must target ${opts.parentTaskId}`);
+    }
     if (parentId) {
+      if (otherScopeIds.has(parentId)) issues.push(`subtask "${st.title}" references parent ${parentId} in another mode_scope`);
       const parent = existing.get(parentId);
       if (!parent && !newIds.has(parentId)) issues.push(`subtask "${st.title}" has unknown parent ${parentId}`);
       else if (parent && parent.status !== 'pending' && !opts.allowNonPendingParent) {
         issues.push(`parent task ${parentId} is ${parent.status} (immutable); pivots may only modify pending tasks`);
       }
     }
-    const id = st.id ?? (parentId ? nextSubtaskId(parentId, new Set([...existing.keys(), ...newIds])) : nextSubtaskId('S', new Set([...existing.keys(), ...newIds])));
-    if (newIds.has(id) || existing.has(id)) issues.push(`subtask id ${id} already exists`);
+    const id = st.id ?? (parentId ? nextSubtaskId(parentId, new Set([...existing.keys(), ...otherScopeIds, ...newIds])) : nextSubtaskId('S', new Set([...existing.keys(), ...otherScopeIds, ...newIds])));
+    if (newIds.has(id) || existing.has(id) || otherScopeIds.has(id)) issues.push(`subtask id ${id} already exists`);
     newIds.add(id);
     subtaskIds.push(id);
     const depth = splitDepth(id.replace('.', '')) || id.split('.').length - 1;
@@ -115,7 +149,7 @@ export function validatePivotProposal(
     }
   }
 
-  // Build proposed dependency graph.
+  // Build proposed dependency graph strictly within modeScope.
   const deps = new Map<string, string[]>();
   for (const t of tasks) deps.set(t.id, store.getTaskDependencies(taskSet, t.id));
   for (const id of newIds) if (!deps.has(id)) deps.set(id, []);
@@ -125,24 +159,25 @@ export function validatePivotProposal(
     if (d.length) deps.set(id, [...new Set(d)]);
   }
   if (proposal.dependencies) {
-    if (Array.isArray(proposal.dependencies)) {
-      for (const upd of proposal.dependencies) {
-        const id = upd.task_id ?? upd.taskId;
-        if (!id) { issues.push('dependency update missing task id'); continue; }
-        if (!pendingOrNew(id)) { issues.push(`task ${id} is immutable; pivots may only modify pending tasks`); continue; }
-        deps.set(id, [...new Set(upd.depends_on ?? upd.dependsOn ?? [])]);
+    const entries: Array<[string, string[]]> = Array.isArray(proposal.dependencies)
+      ? proposal.dependencies.map((upd) => [upd.task_id ?? upd.taskId ?? '', upd.depends_on ?? upd.dependsOn ?? []])
+      : Object.entries(proposal.dependencies);
+    for (const [id, list] of entries) {
+      if (!id) { issues.push('dependency update missing task id'); continue; }
+      if (otherScopeIds.has(id)) { issues.push(`task ${id} belongs to another mode_scope`); continue; }
+      if (opts.allowCrossTaskPivot === false && !newIds.has(id) && !isChildOfParent(id)) {
+        issues.push(`cross-task dependency edit disallowed in goals mode: ${id}`);
+        continue;
       }
-    } else {
-      for (const [id, list] of Object.entries(proposal.dependencies)) {
-        if (!pendingOrNew(id)) { issues.push(`task ${id} is immutable; pivots may only modify pending tasks`); continue; }
-        deps.set(id, [...new Set(list)]);
-      }
+      if (!pendingOrNew(id)) { issues.push(`task ${id} is immutable; pivots may only modify pending tasks`); continue; }
+      deps.set(id, [...new Set(list)]);
     }
   }
   const known = new Set([...existing.keys(), ...newIds]);
   for (const [id, list] of deps) {
     for (const dep of list) {
-      if (!known.has(dep)) issues.push(`task ${id} depends on unknown task ${dep}`);
+      if (otherScopeIds.has(dep)) issues.push(`task ${id} cannot depend on ${dep} in another mode_scope`);
+      else if (!known.has(dep)) issues.push(`task ${id} depends on unknown task ${dep}`);
       if (dep === id) issues.push(`task ${id} depends on itself`);
     }
   }
@@ -163,12 +198,13 @@ export function applyPivotProposal(
   store: SymphonyStore,
   taskSet: string,
   proposal: PivotProposal,
-  opts: { maxSubtaskDepth?: number; maxSubtasksPerTask?: number; parentTaskId?: string; recordDecision?: boolean; allowNonPendingParent?: boolean } = {},
+  opts: PivotOptions = {},
 ): PivotApplyResult {
   const validation = validatePivotProposal(store, taskSet, proposal, opts);
   if (!validation.ok) return validation;
-  const tasks = store.listTasks(taskSet);
-  const existingIds = new Set(tasks.map((t) => t.id));
+  const modeScope = opts.modeScope ?? (opts.parentTaskId ? store.getTask(opts.parentTaskId, taskSet)?.mode_scope : undefined) ?? 'roadmap';
+  const allTasks = store.listTasks(taskSet);
+  const existingIds = new Set(allTasks.map((t) => t.id));
   const subtasks = proposal.subtasks ?? [];
   const createdIds: string[] = [];
   const newDeps = new Map<string, string[]>();
@@ -202,6 +238,8 @@ export function applyPivotProposal(
       store.upsertTask({
         id: st.id,
         taskSet,
+        modeScope,
+        origin: modeScope === 'goals' ? 'remediation' : 'roadmap',
         parentId: st.parentId,
         title: st.title,
         sortOrder: 9000 + createdIds.indexOf(st.id),
@@ -213,7 +251,7 @@ export function applyPivotProposal(
     if (reordered.length) {
       reordered.forEach((id, idx) => {
         const row = store.getTask(id, taskSet);
-        if (row) store.updateTask(id, taskSet, { sort_order: idx });
+        if (row && row.mode_scope === modeScope) store.updateTask(id, taskSet, { sort_order: idx });
       });
     }
     if (opts.recordDecision !== false) {

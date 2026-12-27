@@ -77,9 +77,15 @@ export function assertSqliteCapabilities(): void {
   }
 }
 
+export type ModeScope = 'roadmap' | 'goals';
+
 export interface RunRow {
   id: string;
   task_set: string;
+  mode: ModeScope;
+  goals_sha256: string | null;
+  design_manifest_sha256: string | null;
+  goals_approved_tree_sha: string | null;
   pid: number;
   branch: string | null;
   status: string;
@@ -97,6 +103,22 @@ export interface RunRow {
 export interface TaskRow {
   id: string;
   task_set: string;
+  mode_scope: ModeScope;
+  origin: string;
+  goal_ids_json: string;
+  goalIds: string[];
+  spec_markdown: string | null;
+  verify_profiles_json: string;
+  verifyProfiles: string[];
+  cycle_num: number | null;
+  gap_key: string | null;
+  planning_goals_sha256: string | null;
+  planning_design_sha256: string | null;
+  pre_protected_snapshot_json: string | null;
+  finalizing_tree_sha: string | null;
+  finalizing_non_protected_tree_sha: string | null;
+  final_commit_tree_sha: string | null;
+  final_non_protected_tree_sha: string | null;
   parent_id: string | null;
   phase: string | null;
   title: string;
@@ -207,6 +229,8 @@ export interface GateResultRow {
   gate_kind: string;
   status: string;
   revision_tree: string;
+  goals_sha256: string | null;
+  design_manifest_sha256: string | null;
   evidence_json: string;
   evidence: unknown;
   created_at: string;
@@ -220,8 +244,117 @@ export interface ApprovalRow {
   approver: string;
   revision_tree: string;
   evidence_hash: string;
+  goals_sha256: string | null;
+  design_manifest_sha256: string | null;
   note: string | null;
   created_at: string;
+}
+
+export interface GoalSetStateRow {
+  task_set: string;
+  base_sha: string;
+  last_goals_sha256: string | null;
+  last_design_sha256: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export type GoalPriority = 'must' | 'should' | 'nice';
+export type GoalStatus = 'unmet' | 'partial' | 'met' | 'deferred' | 'blocked' | 'superseded';
+
+export interface GoalRow {
+  id: string;
+  task_set: string;
+  priority: GoalPriority;
+  tags_json: string;
+  tags: string[];
+  title: string;
+  description: string;
+  acceptance_json: string | null;
+  sort_order: number;
+  status: GoalStatus;
+  evidence_summary: string | null;
+  remaining_summary: string | null;
+  last_assessed_cycle: number | null;
+  content_hash: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GapAssessmentRow {
+  id: number;
+  run_id: string;
+  task_set: string;
+  assessment_num: number;
+  tasks_executed: number;
+  session_id: string | null;
+  head_sha: string | null;
+  tree_sha: string | null;
+  goals_sha256: string;
+  design_manifest_sha256: string;
+  decision: 'next_task' | 'goals_met' | 'blocked';
+  rationale: string;
+  selected_task_id: string | null;
+  goal_snapshot_json: string;
+  gaps_json: string;
+  lookahead_json: string;
+  progress_vector_json: string | null;
+  verify_status: string | null;
+  stop_audit_verdict: string | null;
+  stop_audit_feedback: string | null;
+  created_at: string;
+}
+
+export type ReviewPassKind = 'code_review' | 'art_pass';
+export type ReviewPassStatus = 'pending' | 'running' | 'completed' | 'failed' | 'interrupted' | 'skipped' | 'superseded';
+
+export interface ReviewPassRow {
+  id: number;
+  run_id: string;
+  task_set: string;
+  cycle_num: number;
+  pass_kind: ReviewPassKind;
+  trigger_reason: string;
+  source_task_id: string | null;
+  base_sha: string | null;
+  reviewed_tree_sha: string;
+  goals_sha256: string;
+  design_manifest_sha256: string;
+  covered_files_json: string;
+  coveredFiles: string[];
+  session_id: string | null;
+  status: ReviewPassStatus;
+  verdict: string | null;
+  findings_new: number;
+  findings_resolved: number;
+  blocking_open_count: number;
+  summary: string | null;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface ReviewFindingRow {
+  id: number;
+  run_id: string;
+  review_pass_id: number;
+  task_set: string;
+  cycle_num: number;
+  pass_kind: ReviewPassKind;
+  session_id: string | null;
+  reviewed_tree_sha: string;
+  source_task_id: string | null;
+  finding_key: string;
+  severity: 'critical' | 'high' | 'medium' | 'low';
+  category: string;
+  title: string;
+  detail: string;
+  files_json: string;
+  files: string[];
+  recommendation: string;
+  status: 'open' | 'resolved' | 'wont_fix' | 'superseded';
+  resolved_by_task_id: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface SteeringRow {
@@ -352,32 +485,128 @@ function hydrateTask(row: Row): TaskRow {
   const human_override_json = row.human_override_json === null || row.human_override_json === undefined
     ? null
     : String(row.human_override_json);
+  const goal_ids_json = typeof row.goal_ids_json === 'string' ? row.goal_ids_json : '[]';
+  const verify_profiles_json = typeof row.verify_profiles_json === 'string' ? row.verify_profiles_json : '[]';
+  const optStr = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
   return {
     id: String(row.id),
     task_set: String(row.task_set ?? 'default'),
-    parent_id: row.parent_id === null || row.parent_id === undefined ? null : String(row.parent_id),
-    phase: row.phase === null || row.phase === undefined ? null : String(row.phase),
+    mode_scope: (row.mode_scope === 'goals' ? 'goals' : 'roadmap'),
+    origin: String(row.origin ?? 'roadmap'),
+    goal_ids_json,
+    goalIds: stringArray(goal_ids_json),
+    spec_markdown: optStr(row.spec_markdown),
+    verify_profiles_json,
+    verifyProfiles: stringArray(verify_profiles_json),
+    cycle_num: row.cycle_num === null || row.cycle_num === undefined ? null : Number(row.cycle_num),
+    gap_key: optStr(row.gap_key),
+    planning_goals_sha256: optStr(row.planning_goals_sha256),
+    planning_design_sha256: optStr(row.planning_design_sha256),
+    pre_protected_snapshot_json: optStr(row.pre_protected_snapshot_json),
+    finalizing_tree_sha: optStr(row.finalizing_tree_sha),
+    finalizing_non_protected_tree_sha: optStr(row.finalizing_non_protected_tree_sha),
+    final_commit_tree_sha: optStr(row.final_commit_tree_sha),
+    final_non_protected_tree_sha: optStr(row.final_non_protected_tree_sha),
+    parent_id: optStr(row.parent_id),
+    phase: optStr(row.phase),
     title: String(row.title ?? ''),
     sort_order: Number(row.sort_order ?? 0),
     status: String(row.status ?? 'pending'),
-    assigned_role: row.assigned_role === null || row.assigned_role === undefined ? null : String(row.assigned_role),
+    assigned_role: optStr(row.assigned_role),
     human_override_json,
     humanOverride: human_override_json ? parseJson<Record<string, unknown> | null>(human_override_json, null) : null,
-    implementation_plan: row.implementation_plan === null || row.implementation_plan === undefined ? null : String(row.implementation_plan),
-    branch: row.branch === null || row.branch === undefined ? null : String(row.branch),
-    task_file: row.task_file === null || row.task_file === undefined ? null : String(row.task_file),
-    base_sha: row.base_sha === null || row.base_sha === undefined ? null : String(row.base_sha),
-    pre_task_ref: row.pre_task_ref === null || row.pre_task_ref === undefined ? null : String(row.pre_task_ref),
-    checkpoint_ref: row.checkpoint_ref === null || row.checkpoint_ref === undefined ? null : String(row.checkpoint_ref),
-    approved_tree_sha: row.approved_tree_sha === null || row.approved_tree_sha === undefined ? null : String(row.approved_tree_sha),
-    final_commit_sha: row.final_commit_sha === null || row.final_commit_sha === undefined ? null : String(row.final_commit_sha),
+    implementation_plan: optStr(row.implementation_plan),
+    branch: optStr(row.branch),
+    task_file: optStr(row.task_file),
+    base_sha: optStr(row.base_sha),
+    pre_task_ref: optStr(row.pre_task_ref),
+    checkpoint_ref: optStr(row.checkpoint_ref),
+    approved_tree_sha: optStr(row.approved_tree_sha),
+    final_commit_sha: optStr(row.final_commit_sha),
     attempts: Number(row.attempts ?? 0),
     transient_retries: Number(row.transient_retries ?? 0),
     timeout_kills: Number(row.timeout_kills ?? 0),
     post_rejections: Number(row.post_rejections ?? 0),
-    last_fingerprint: row.last_fingerprint === null || row.last_fingerprint === undefined ? null : String(row.last_fingerprint),
+    last_fingerprint: optStr(row.last_fingerprint),
     stall_repeats: Number(row.stall_repeats ?? 0),
+    summary: optStr(row.summary),
+    created_at: String(row.created_at ?? ''),
+    updated_at: String(row.updated_at ?? ''),
+  };
+}
+
+function hydrateGoal(row: Row): GoalRow {
+  const tags_json = typeof row.tags_json === 'string' ? row.tags_json : '[]';
+  return {
+    id: String(row.id),
+    task_set: String(row.task_set ?? 'default'),
+    priority: (row.priority === 'should' || row.priority === 'nice' ? row.priority : 'must'),
+    tags_json,
+    tags: stringArray(tags_json),
+    title: String(row.title ?? ''),
+    description: String(row.description ?? ''),
+    acceptance_json: row.acceptance_json === null || row.acceptance_json === undefined ? null : String(row.acceptance_json),
+    sort_order: Number(row.sort_order ?? 0),
+    status: String(row.status ?? 'unmet') as GoalStatus,
+    evidence_summary: row.evidence_summary === null || row.evidence_summary === undefined ? null : String(row.evidence_summary),
+    remaining_summary: row.remaining_summary === null || row.remaining_summary === undefined ? null : String(row.remaining_summary),
+    last_assessed_cycle: row.last_assessed_cycle === null || row.last_assessed_cycle === undefined ? null : Number(row.last_assessed_cycle),
+    content_hash: String(row.content_hash ?? ''),
+    created_at: String(row.created_at ?? ''),
+    updated_at: String(row.updated_at ?? ''),
+  };
+}
+
+function hydrateReviewPass(row: Row): ReviewPassRow {
+  const covered_files_json = typeof row.covered_files_json === 'string' ? row.covered_files_json : '[]';
+  return {
+    id: Number(row.id),
+    run_id: String(row.run_id ?? ''),
+    task_set: String(row.task_set ?? 'default'),
+    cycle_num: Number(row.cycle_num ?? 0),
+    pass_kind: (row.pass_kind === 'art_pass' ? 'art_pass' : 'code_review'),
+    trigger_reason: String(row.trigger_reason ?? ''),
+    source_task_id: row.source_task_id === null || row.source_task_id === undefined ? null : String(row.source_task_id),
+    base_sha: row.base_sha === null || row.base_sha === undefined ? null : String(row.base_sha),
+    reviewed_tree_sha: String(row.reviewed_tree_sha ?? ''),
+    goals_sha256: String(row.goals_sha256 ?? ''),
+    design_manifest_sha256: String(row.design_manifest_sha256 ?? ''),
+    covered_files_json,
+    coveredFiles: stringArray(covered_files_json),
+    session_id: row.session_id === null || row.session_id === undefined ? null : String(row.session_id),
+    status: String(row.status ?? 'pending') as ReviewPassStatus,
+    verdict: row.verdict === null || row.verdict === undefined ? null : String(row.verdict),
+    findings_new: Number(row.findings_new ?? 0),
+    findings_resolved: Number(row.findings_resolved ?? 0),
+    blocking_open_count: Number(row.blocking_open_count ?? 0),
     summary: row.summary === null || row.summary === undefined ? null : String(row.summary),
+    created_at: String(row.created_at ?? ''),
+    completed_at: row.completed_at === null || row.completed_at === undefined ? null : String(row.completed_at),
+  };
+}
+
+function hydrateReviewFinding(row: Row): ReviewFindingRow {
+  const files_json = typeof row.files_json === 'string' ? row.files_json : '[]';
+  return {
+    id: Number(row.id),
+    run_id: String(row.run_id ?? ''),
+    review_pass_id: Number(row.review_pass_id ?? 0),
+    task_set: String(row.task_set ?? 'default'),
+    cycle_num: Number(row.cycle_num ?? 0),
+    pass_kind: (row.pass_kind === 'art_pass' ? 'art_pass' : 'code_review'),
+    session_id: row.session_id === null || row.session_id === undefined ? null : String(row.session_id),
+    reviewed_tree_sha: String(row.reviewed_tree_sha ?? ''),
+    source_task_id: row.source_task_id === null || row.source_task_id === undefined ? null : String(row.source_task_id),
+    finding_key: String(row.finding_key ?? ''),
+    severity: String(row.severity ?? 'medium') as ReviewFindingRow['severity'],
+    category: String(row.category ?? ''),
+    title: String(row.title ?? ''),
+    detail: String(row.detail ?? ''),
+    files_json,
+    files: stringArray(files_json),
+    recommendation: String(row.recommendation ?? ''),
+    status: String(row.status ?? 'open') as ReviewFindingRow['status'],
+    resolved_by_task_id: row.resolved_by_task_id === null || row.resolved_by_task_id === undefined ? null : String(row.resolved_by_task_id),
     created_at: String(row.created_at ?? ''),
     updated_at: String(row.updated_at ?? ''),
   };
@@ -410,6 +639,8 @@ function hydrateGate(row: Row): GateResultRow {
     gate_kind: String(row.gate_kind ?? ''),
     status: String(row.status ?? ''),
     revision_tree: String(row.revision_tree ?? ''),
+    goals_sha256: row.goals_sha256 === null || row.goals_sha256 === undefined ? null : String(row.goals_sha256),
+    design_manifest_sha256: row.design_manifest_sha256 === null || row.design_manifest_sha256 === undefined ? null : String(row.design_manifest_sha256),
     evidence_json,
     evidence: parseJson<unknown>(evidence_json, []),
     created_at: String(row.created_at ?? ''),
@@ -514,6 +745,9 @@ export class SymphonyStore {
     id: string;
     taskSet?: string;
     task_set?: string;
+    mode?: ModeScope;
+    goalsSha256?: string | null;
+    designManifestSha256?: string | null;
     pid: number;
     branch?: string | null;
     status?: string;
@@ -527,10 +761,13 @@ export class SymphonyStore {
     const now = input.startedAt ?? input.started_at ?? nowIso();
     const taskSet = input.taskSet ?? input.task_set ?? 'default';
     this.db.prepare(`INSERT INTO runs
-      (id, task_set, pid, branch, status, current_task_id, started_at, heartbeat_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      (id, task_set, mode, goals_sha256, design_manifest_sha256, pid, branch, status, current_task_id, started_at, heartbeat_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       input.id,
       taskSet,
+      input.mode ?? 'roadmap',
+      input.goalsSha256 ?? null,
+      input.designManifestSha256 ?? null,
       input.pid,
       input.branch ?? null,
       input.status ?? 'starting',
@@ -560,7 +797,8 @@ export class SymphonyStore {
   }
 
   updateRun(id: string, patch: Partial<Pick<RunRow,
-    'status' | 'branch' | 'current_task_id' | 'pause_at_task' | 'halt_category' | 'halt_reason' |
+    'status' | 'mode' | 'goals_sha256' | 'design_manifest_sha256' | 'goals_approved_tree_sha' |
+    'branch' | 'current_task_id' | 'pause_at_task' | 'halt_category' | 'halt_reason' |
     'ended_at' | 'exit_code' | 'total_cost_usd' | 'heartbeat_at' | 'pid'>>): void {
     const entries = Object.entries(patch).filter(([, v]) => v !== undefined);
     if (!entries.length) return;
@@ -582,6 +820,33 @@ export class SymphonyStore {
     id: string;
     taskSet?: string;
     task_set?: string;
+    modeScope?: ModeScope;
+    mode_scope?: ModeScope;
+    origin?: string;
+    goalIds?: string[];
+    goal_ids_json?: string;
+    specMarkdown?: string | null;
+    spec_markdown?: string | null;
+    verifyProfiles?: string[];
+    verify_profiles_json?: string;
+    cycleNum?: number | null;
+    cycle_num?: number | null;
+    gapKey?: string | null;
+    gap_key?: string | null;
+    planningGoalsSha256?: string | null;
+    planning_goals_sha256?: string | null;
+    planningDesignSha256?: string | null;
+    planning_design_sha256?: string | null;
+    preProtectedSnapshotJson?: string | null;
+    pre_protected_snapshot_json?: string | null;
+    finalizingTreeSha?: string | null;
+    finalizing_tree_sha?: string | null;
+    finalizingNonProtectedTreeSha?: string | null;
+    finalizing_non_protected_tree_sha?: string | null;
+    finalCommitTreeSha?: string | null;
+    final_commit_tree_sha?: string | null;
+    finalNonProtectedTreeSha?: string | null;
+    final_non_protected_tree_sha?: string | null;
     parentId?: string | null;
     parent_id?: string | null;
     phase?: string | null;
@@ -613,6 +878,10 @@ export class SymphonyStore {
     const now = nowIso();
     const taskSet = input.taskSet ?? input.task_set ?? 'default';
     const existing = this.getTask(input.id, taskSet);
+    const modeScope: ModeScope = input.modeScope ?? input.mode_scope ?? existing?.mode_scope ?? 'roadmap';
+    const origin = input.origin ?? existing?.origin ?? (modeScope === 'goals' ? 'goal_gap' : 'roadmap');
+    const goalIdsJson = input.goal_ids_json ?? (input.goalIds ? JSON.stringify(input.goalIds) : existing?.goal_ids_json ?? '[]');
+    const verifyProfilesJson = input.verify_profiles_json ?? (input.verifyProfiles ? JSON.stringify(input.verifyProfiles) : existing?.verify_profiles_json ?? '[]');
     const override = input.human_override_json !== undefined
       ? input.human_override_json
       : input.humanOverride !== undefined
@@ -620,6 +889,20 @@ export class SymphonyStore {
         : existing?.human_override_json ?? null;
     if (existing) {
       this.db.prepare(`UPDATE tasks SET
+        mode_scope = ?,
+        origin = ?,
+        goal_ids_json = ?,
+        spec_markdown = COALESCE(?, spec_markdown),
+        verify_profiles_json = ?,
+        cycle_num = COALESCE(?, cycle_num),
+        gap_key = COALESCE(?, gap_key),
+        planning_goals_sha256 = COALESCE(?, planning_goals_sha256),
+        planning_design_sha256 = COALESCE(?, planning_design_sha256),
+        pre_protected_snapshot_json = COALESCE(?, pre_protected_snapshot_json),
+        finalizing_tree_sha = COALESCE(?, finalizing_tree_sha),
+        finalizing_non_protected_tree_sha = COALESCE(?, finalizing_non_protected_tree_sha),
+        final_commit_tree_sha = COALESCE(?, final_commit_tree_sha),
+        final_non_protected_tree_sha = COALESCE(?, final_non_protected_tree_sha),
         parent_id = COALESCE(?, parent_id),
         phase = COALESCE(?, phase),
         title = ?,
@@ -638,6 +921,20 @@ export class SymphonyStore {
         summary = COALESCE(?, summary),
         updated_at = ?
         WHERE task_set = ? AND id = ?`).run(
+        modeScope,
+        origin,
+        goalIdsJson,
+        input.specMarkdown ?? input.spec_markdown ?? null,
+        verifyProfilesJson,
+        input.cycleNum ?? input.cycle_num ?? null,
+        input.gapKey ?? input.gap_key ?? null,
+        input.planningGoalsSha256 ?? input.planning_goals_sha256 ?? null,
+        input.planningDesignSha256 ?? input.planning_design_sha256 ?? null,
+        input.preProtectedSnapshotJson ?? input.pre_protected_snapshot_json ?? null,
+        input.finalizingTreeSha ?? input.finalizing_tree_sha ?? null,
+        input.finalizingNonProtectedTreeSha ?? input.finalizing_non_protected_tree_sha ?? null,
+        input.finalCommitTreeSha ?? input.final_commit_tree_sha ?? null,
+        input.finalNonProtectedTreeSha ?? input.final_non_protected_tree_sha ?? null,
         input.parentId ?? input.parent_id ?? null,
         input.phase ?? null,
         input.title,
@@ -660,12 +957,29 @@ export class SymphonyStore {
       );
     } else {
       this.db.prepare(`INSERT INTO tasks
-        (id, task_set, parent_id, phase, title, sort_order, status, assigned_role, human_override_json,
+        (id, task_set, mode_scope, origin, goal_ids_json, spec_markdown, verify_profiles_json, cycle_num, gap_key,
+         planning_goals_sha256, planning_design_sha256, pre_protected_snapshot_json, finalizing_tree_sha,
+         finalizing_non_protected_tree_sha, final_commit_tree_sha, final_non_protected_tree_sha,
+         parent_id, phase, title, sort_order, status, assigned_role, human_override_json,
          implementation_plan, branch, task_file, base_sha, pre_task_ref, checkpoint_ref, approved_tree_sha,
          final_commit_sha, summary, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
         input.id,
         taskSet,
+        modeScope,
+        origin,
+        goalIdsJson,
+        input.specMarkdown ?? input.spec_markdown ?? null,
+        verifyProfilesJson,
+        input.cycleNum ?? input.cycle_num ?? null,
+        input.gapKey ?? input.gap_key ?? null,
+        input.planningGoalsSha256 ?? input.planning_goals_sha256 ?? null,
+        input.planningDesignSha256 ?? input.planning_design_sha256 ?? null,
+        input.preProtectedSnapshotJson ?? input.pre_protected_snapshot_json ?? null,
+        input.finalizingTreeSha ?? input.finalizing_tree_sha ?? null,
+        input.finalizingNonProtectedTreeSha ?? input.finalizing_non_protected_tree_sha ?? null,
+        input.finalCommitTreeSha ?? input.final_commit_tree_sha ?? null,
+        input.finalNonProtectedTreeSha ?? input.final_non_protected_tree_sha ?? null,
         input.parentId ?? input.parent_id ?? null,
         input.phase ?? null,
         input.title,
@@ -694,12 +1008,30 @@ export class SymphonyStore {
     return row ? hydrateTask(row) : undefined;
   }
 
-  listTasks(taskSet = 'default'): TaskRow[] {
+  listTasks(taskSet = 'default', opts: { modeScope?: ModeScope } = {}): TaskRow[] {
+    if (opts.modeScope) {
+      return (this.db.prepare('SELECT * FROM tasks WHERE task_set = ? AND mode_scope = ? ORDER BY sort_order, id')
+        .all(taskSet, opts.modeScope) as Row[]).map(hydrateTask);
+    }
     return (this.db.prepare('SELECT * FROM tasks WHERE task_set = ? ORDER BY sort_order, id').all(taskSet) as Row[]).map(hydrateTask);
+  }
+
+  /** Monotonic next dynamic task id (D01, D02, ...) scoped to `(task_set, mode_scope = 'goals')`. */
+  nextDynamicTaskId(taskSet = 'default'): string {
+    const rows = this.listTasks(taskSet, { modeScope: 'goals' });
+    let maxNum = 0;
+    for (const r of rows) {
+      const m = /^D(\d+)$/i.exec(r.id);
+      if (m) maxNum = Math.max(maxNum, Number(m[1]));
+    }
+    return `D${String(maxNum + 1).padStart(2, '0')}`;
   }
 
   updateTask(id: string, taskSet: string, patch: Record<string, unknown>): void {
     const allowed = new Set([
+      'mode_scope', 'origin', 'goal_ids_json', 'spec_markdown', 'verify_profiles_json', 'cycle_num', 'gap_key',
+      'planning_goals_sha256', 'planning_design_sha256', 'pre_protected_snapshot_json',
+      'finalizing_tree_sha', 'finalizing_non_protected_tree_sha', 'final_commit_tree_sha', 'final_non_protected_tree_sha',
       'parent_id', 'phase', 'title', 'sort_order', 'status', 'assigned_role', 'human_override_json',
       'implementation_plan', 'branch', 'task_file', 'base_sha', 'pre_task_ref', 'checkpoint_ref',
       'approved_tree_sha', 'final_commit_sha', 'attempts', 'transient_retries', 'timeout_kills',
@@ -718,15 +1050,22 @@ export class SymphonyStore {
 
   setTaskDependencies(taskSet: string, taskId: string, dependsOn: string[]): void {
     this.transaction(() => {
+      const owner = this.getTask(taskId, taskSet);
+      const ownerScope: ModeScope = owner?.mode_scope ?? 'roadmap';
       this.db.prepare('DELETE FROM task_dependencies WHERE task_set = ? AND task_id = ?').run(taskSet, taskId);
       const stmt = this.db.prepare('INSERT OR IGNORE INTO task_dependencies(task_set, task_id, depends_on) VALUES (?, ?, ?)');
       for (const dep of dependsOn) {
-        // Foreign keys require both rows to exist; create a placeholder for unknown roadmap ids.
         const exists = this.getTask(dep, taskSet);
+        if (exists && exists.mode_scope !== ownerScope) {
+          throw new UsageError(
+            `cross-mode dependency rejected: ${taskId} (${ownerScope}) cannot depend on ${dep} (${exists.mode_scope})`,
+            4,
+          );
+        }
         if (!exists) {
           const now = nowIso();
-          this.db.prepare(`INSERT OR IGNORE INTO tasks (id, task_set, title, sort_order, status, created_at, updated_at)
-            VALUES (?, ?, ?, ?, 'pending', ?, ?)`).run(dep, taskSet, dep, 9999, now, now);
+          this.db.prepare(`INSERT OR IGNORE INTO tasks (id, task_set, mode_scope, origin, title, sort_order, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`).run(dep, taskSet, ownerScope, ownerScope === 'goals' ? 'goal_gap' : 'roadmap', dep, 9999, now, now);
         }
         stmt.run(taskSet, taskId, dep);
       }
@@ -739,7 +1078,14 @@ export class SymphonyStore {
     return rows.map((r) => String(r.depends_on));
   }
 
-  allDependencies(taskSet = 'default'): Array<{ task_id: string; depends_on: string }> {
+  allDependencies(taskSet = 'default', opts: { modeScope?: ModeScope } = {}): Array<{ task_id: string; depends_on: string }> {
+    if (opts.modeScope) {
+      return this.db.prepare(`SELECT d.task_id, d.depends_on
+        FROM task_dependencies d
+        JOIN tasks t ON t.task_set = d.task_set AND t.id = d.task_id
+        WHERE d.task_set = ? AND t.mode_scope = ?
+        ORDER BY d.task_id, d.depends_on`).all(taskSet, opts.modeScope) as unknown as Array<{ task_id: string; depends_on: string }>;
+    }
     return this.db.prepare('SELECT task_id, depends_on FROM task_dependencies WHERE task_set = ? ORDER BY task_id, depends_on')
       .all(taskSet) as unknown as Array<{ task_id: string; depends_on: string }>;
   }
@@ -992,6 +1338,8 @@ export class SymphonyStore {
     status: string;
     revisionTree?: string;
     revision_tree?: string;
+    goalsSha256?: string | null;
+    designManifestSha256?: string | null;
     evidence?: unknown;
     evidence_json?: string;
     createdAt?: string;
@@ -999,14 +1347,16 @@ export class SymphonyStore {
   }): GateResultRow {
     const evidenceJson = input.evidence_json ?? JSON.stringify(input.evidence ?? []);
     const res = this.db.prepare(`INSERT INTO gate_results
-      (task_set, task_id, criterion_id, gate_kind, status, revision_tree, evidence_json, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      (task_set, task_id, criterion_id, gate_kind, status, revision_tree, goals_sha256, design_manifest_sha256, evidence_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       input.taskSet ?? input.task_set ?? 'default',
       input.taskId ?? input.task_id ?? '',
       input.criterionId ?? input.criterion_id ?? '',
       input.gateKind ?? input.gate_kind ?? '',
       input.status,
       input.revisionTree ?? input.revision_tree ?? '',
+      input.goalsSha256 ?? null,
+      input.designManifestSha256 ?? null,
       evidenceJson,
       input.createdAt ?? input.created_at ?? nowIso(),
     );
@@ -1031,19 +1381,23 @@ export class SymphonyStore {
     revision_tree?: string;
     evidenceHash?: string;
     evidence_hash?: string;
+    goalsSha256?: string | null;
+    designManifestSha256?: string | null;
     note?: string | null;
     createdAt?: string;
     created_at?: string;
   }): ApprovalRow {
     const res = this.db.prepare(`INSERT INTO approvals
-      (task_set, task_id, criterion_id, approver, revision_tree, evidence_hash, note, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      (task_set, task_id, criterion_id, approver, revision_tree, evidence_hash, goals_sha256, design_manifest_sha256, note, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       input.taskSet ?? input.task_set ?? 'default',
       input.taskId ?? input.task_id ?? '',
       input.criterionId ?? input.criterion_id ?? '',
       input.approver,
       input.revisionTree ?? input.revision_tree ?? '',
       input.evidenceHash ?? input.evidence_hash ?? '',
+      input.goalsSha256 ?? null,
+      input.designManifestSha256 ?? null,
       input.note ?? null,
       input.createdAt ?? input.created_at ?? nowIso(),
     );
@@ -1053,6 +1407,420 @@ export class SymphonyStore {
   listApprovals(taskId: string, taskSet = 'default'): ApprovalRow[] {
     return this.db.prepare('SELECT * FROM approvals WHERE task_set = ? AND task_id = ? ORDER BY id')
       .all(taskSet, taskId) as unknown as ApprovalRow[];
+  }
+
+  // ── Goal-driven state: goal_set_state, goals, gap_assessments, review_passes, review_findings
+  getGoalSetState(taskSet = 'default'): GoalSetStateRow | undefined {
+    const row = this.db.prepare('SELECT * FROM goal_set_state WHERE task_set = ?').get(taskSet) as Row | undefined;
+    return row ? (row as unknown as GoalSetStateRow) : undefined;
+  }
+
+  ensureGoalSetState(taskSet: string, baseSha: string, opts: { forceBaseline?: boolean; goalsSha256?: string; designSha256?: string } = {}): GoalSetStateRow {
+    const now = nowIso();
+    const existing = this.getGoalSetState(taskSet);
+    if (!existing) {
+      this.db.prepare(`INSERT INTO goal_set_state (task_set, base_sha, last_goals_sha256, last_design_sha256, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)`).run(taskSet, baseSha, opts.goalsSha256 ?? null, opts.designSha256 ?? null, now, now);
+    } else if (opts.forceBaseline || opts.goalsSha256 !== undefined || opts.designSha256 !== undefined) {
+      this.db.prepare(`UPDATE goal_set_state SET
+        base_sha = ?,
+        last_goals_sha256 = COALESCE(?, last_goals_sha256),
+        last_design_sha256 = COALESCE(?, last_design_sha256),
+        updated_at = ?
+        WHERE task_set = ?`).run(
+        opts.forceBaseline ? baseSha : existing.base_sha,
+        opts.goalsSha256 ?? null,
+        opts.designSha256 ?? null,
+        now,
+        taskSet,
+      );
+    }
+    return this.getGoalSetState(taskSet)!;
+  }
+
+  deleteGoalSetState(taskSet = 'default'): void {
+    this.db.prepare('DELETE FROM goal_set_state WHERE task_set = ?').run(taskSet);
+  }
+
+  upsertGoal(input: {
+    id: string;
+    taskSet?: string;
+    priority: GoalPriority;
+    tags?: string[];
+    title: string;
+    description: string;
+    acceptanceJson?: string | null;
+    sortOrder: number;
+    status?: GoalStatus;
+    evidenceSummary?: string | null;
+    remainingSummary?: string | null;
+    lastAssessedCycle?: number | null;
+    contentHash: string;
+  }): GoalRow {
+    const now = nowIso();
+    const taskSet = input.taskSet ?? 'default';
+    const existing = this.getGoal(input.id, taskSet);
+    const tagsJson = JSON.stringify(input.tags ?? []);
+    if (existing) {
+      // Preserve live status unless explicitly specified (or revive if previously superseded).
+      const nextStatus: GoalStatus = input.status ?? (existing.status === 'superseded' ? 'unmet' : existing.status);
+      this.db.prepare(`UPDATE goals SET
+        priority = ?, tags_json = ?, title = ?, description = ?, acceptance_json = ?,
+        sort_order = ?, status = ?, evidence_summary = COALESCE(?, evidence_summary),
+        remaining_summary = COALESCE(?, remaining_summary),
+        last_assessed_cycle = COALESCE(?, last_assessed_cycle),
+        content_hash = ?, updated_at = ?
+        WHERE task_set = ? AND id = ?`).run(
+        input.priority,
+        tagsJson,
+        input.title,
+        input.description,
+        input.acceptanceJson ?? null,
+        input.sortOrder,
+        nextStatus,
+        input.evidenceSummary ?? null,
+        input.remainingSummary ?? null,
+        input.lastAssessedCycle ?? null,
+        input.contentHash,
+        now,
+        taskSet,
+        input.id,
+      );
+    } else {
+      this.db.prepare(`INSERT INTO goals
+        (id, task_set, priority, tags_json, title, description, acceptance_json, sort_order, status,
+         evidence_summary, remaining_summary, last_assessed_cycle, content_hash, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        input.id,
+        taskSet,
+        input.priority,
+        tagsJson,
+        input.title,
+        input.description,
+        input.acceptanceJson ?? null,
+        input.sortOrder,
+        input.status ?? 'unmet',
+        input.evidenceSummary ?? null,
+        input.remainingSummary ?? null,
+        input.lastAssessedCycle ?? null,
+        input.contentHash,
+        now,
+        now,
+      );
+    }
+    return this.getGoal(input.id, taskSet)!;
+  }
+
+  getGoal(id: string, taskSet = 'default'): GoalRow | undefined {
+    const row = this.db.prepare('SELECT * FROM goals WHERE task_set = ? AND id = ?').get(taskSet, id) as Row | undefined;
+    return row ? hydrateGoal(row) : undefined;
+  }
+
+  listGoals(taskSet = 'default', opts: { includeSuperseded?: boolean } = {}): GoalRow[] {
+    const sql = opts.includeSuperseded
+      ? 'SELECT * FROM goals WHERE task_set = ? ORDER BY sort_order, id'
+      : "SELECT * FROM goals WHERE task_set = ? AND status != 'superseded' ORDER BY sort_order, id";
+    return (this.db.prepare(sql).all(taskSet) as Row[]).map(hydrateGoal);
+  }
+
+  updateGoalStatus(id: string, taskSet: string, patch: { status: GoalStatus; evidenceSummary?: string | null; remainingSummary?: string | null; lastAssessedCycle?: number | null }): void {
+    this.db.prepare(`UPDATE goals SET
+      status = ?,
+      evidence_summary = ?,
+      remaining_summary = ?,
+      last_assessed_cycle = COALESCE(?, last_assessed_cycle),
+      updated_at = ?
+      WHERE task_set = ? AND id = ?`).run(
+      patch.status,
+      patch.evidenceSummary ?? null,
+      patch.remainingSummary ?? null,
+      patch.lastAssessedCycle ?? null,
+      nowIso(),
+      taskSet,
+      id,
+    );
+  }
+
+  resetGoalState(taskSet = 'default'): void {
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM review_findings WHERE task_set = ?').run(taskSet);
+      this.db.prepare('DELETE FROM review_passes WHERE task_set = ?').run(taskSet);
+      this.db.prepare('DELETE FROM gap_assessments WHERE task_set = ?').run(taskSet);
+      this.db.prepare('DELETE FROM goals WHERE task_set = ?').run(taskSet);
+      this.db.prepare('DELETE FROM goal_set_state WHERE task_set = ?').run(taskSet);
+    });
+  }
+
+  recordGapAssessment(input: {
+    runId: string;
+    taskSet?: string;
+    assessmentNum: number;
+    tasksExecuted: number;
+    sessionId?: string | null;
+    headSha?: string | null;
+    treeSha?: string | null;
+    goalsSha256: string;
+    designManifestSha256: string;
+    decision: 'next_task' | 'goals_met' | 'blocked';
+    rationale: string;
+    selectedTaskId?: string | null;
+    goalSnapshot: unknown;
+    gaps: unknown;
+    lookahead?: unknown;
+    progressVector?: unknown;
+    verifyStatus?: string | null;
+    stopAuditVerdict?: string | null;
+    stopAuditFeedback?: string | null;
+  }): GapAssessmentRow {
+    const res = this.db.prepare(`INSERT INTO gap_assessments
+      (run_id, task_set, assessment_num, tasks_executed, session_id, head_sha, tree_sha, goals_sha256,
+       design_manifest_sha256, decision, rationale, selected_task_id, goal_snapshot_json, gaps_json,
+       lookahead_json, progress_vector_json, verify_status, stop_audit_verdict, stop_audit_feedback, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      input.runId,
+      input.taskSet ?? 'default',
+      input.assessmentNum,
+      input.tasksExecuted,
+      input.sessionId ?? null,
+      input.headSha ?? null,
+      input.treeSha ?? null,
+      input.goalsSha256,
+      input.designManifestSha256,
+      input.decision,
+      input.rationale,
+      input.selectedTaskId ?? null,
+      JSON.stringify(input.goalSnapshot ?? []),
+      JSON.stringify(input.gaps ?? []),
+      JSON.stringify(input.lookahead ?? []),
+      input.progressVector !== undefined ? JSON.stringify(input.progressVector) : null,
+      input.verifyStatus ?? null,
+      input.stopAuditVerdict ?? null,
+      input.stopAuditFeedback ?? null,
+      nowIso(),
+    );
+    return this.db.prepare('SELECT * FROM gap_assessments WHERE id = ?').get(Number(res.lastInsertRowid)) as unknown as GapAssessmentRow;
+  }
+
+  updateGapAssessment(id: number, patch: Partial<Pick<GapAssessmentRow,
+    'selected_task_id' | 'progress_vector_json' | 'verify_status' | 'stop_audit_verdict' | 'stop_audit_feedback'>>): void {
+    const entries = Object.entries(patch).filter(([, v]) => v !== undefined);
+    if (!entries.length) return;
+    const sets = entries.map(([k]) => `${k} = ?`).join(', ');
+    this.db.prepare(`UPDATE gap_assessments SET ${sets} WHERE id = ?`).run(...entries.map(([, v]) => v as SqlValue), id);
+  }
+
+  listGapAssessments(opts: { runId?: string; taskSet?: string; limit?: number } = {}): GapAssessmentRow[] {
+    const where: string[] = [];
+    const args: SqlValue[] = [];
+    if (opts.runId) { where.push('run_id = ?'); args.push(opts.runId); }
+    if (opts.taskSet) { where.push('task_set = ?'); args.push(opts.taskSet); }
+    args.push(opts.limit ?? 50);
+    return this.db.prepare(`SELECT * FROM gap_assessments ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id DESC LIMIT ?`)
+      .all(...args) as unknown as GapAssessmentRow[];
+  }
+
+  latestGapAssessment(taskSet = 'default', runId?: string): GapAssessmentRow | undefined {
+    return this.listGapAssessments({ taskSet, ...(runId ? { runId } : {}), limit: 1 })[0];
+  }
+
+  createReviewPass(input: {
+    runId: string;
+    taskSet?: string;
+    cycleNum: number;
+    passKind: ReviewPassKind;
+    triggerReason: string;
+    sourceTaskId?: string | null;
+    baseSha?: string | null;
+    reviewedTreeSha: string;
+    goalsSha256: string;
+    designManifestSha256: string;
+    coveredFiles?: string[];
+    sessionId?: string | null;
+    status?: ReviewPassStatus;
+    verdict?: string | null;
+    summary?: string | null;
+    completedAt?: string | null;
+  }): ReviewPassRow {
+    const now = nowIso();
+    const res = this.db.prepare(`INSERT INTO review_passes
+      (run_id, task_set, cycle_num, pass_kind, trigger_reason, source_task_id, base_sha, reviewed_tree_sha,
+       goals_sha256, design_manifest_sha256, covered_files_json, session_id, status, verdict, summary, created_at, completed_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      input.runId,
+      input.taskSet ?? 'default',
+      input.cycleNum,
+      input.passKind,
+      input.triggerReason,
+      input.sourceTaskId ?? null,
+      input.baseSha ?? null,
+      input.reviewedTreeSha,
+      input.goalsSha256,
+      input.designManifestSha256,
+      JSON.stringify(input.coveredFiles ?? []),
+      input.sessionId ?? null,
+      input.status ?? 'pending',
+      input.verdict ?? null,
+      input.summary ?? null,
+      now,
+      input.completedAt ?? null,
+    );
+    return this.getReviewPass(Number(res.lastInsertRowid))!;
+  }
+
+  getReviewPass(id: number): ReviewPassRow | undefined {
+    const row = this.db.prepare('SELECT * FROM review_passes WHERE id = ?').get(id) as Row | undefined;
+    return row ? hydrateReviewPass(row) : undefined;
+  }
+
+  updateReviewPass(id: number, patch: Partial<{
+    session_id: string | null;
+    status: ReviewPassStatus;
+    verdict: string | null;
+    findings_new: number;
+    findings_resolved: number;
+    blocking_open_count: number;
+    summary: string | null;
+    completed_at: string | null;
+  }>): void {
+    const entries = Object.entries(patch).filter(([, v]) => v !== undefined);
+    if (!entries.length) return;
+    const sets = entries.map(([k]) => `${k} = ?`).join(', ');
+    this.db.prepare(`UPDATE review_passes SET ${sets} WHERE id = ?`).run(...entries.map(([, v]) => v as SqlValue), id);
+  }
+
+  listReviewPasses(opts: { taskSet?: string; passKind?: ReviewPassKind; status?: ReviewPassStatus; sourceTaskId?: string; reviewedTreeSha?: string; limit?: number } = {}): ReviewPassRow[] {
+    const where: string[] = [];
+    const args: SqlValue[] = [];
+    if (opts.taskSet) { where.push('task_set = ?'); args.push(opts.taskSet); }
+    if (opts.passKind) { where.push('pass_kind = ?'); args.push(opts.passKind); }
+    if (opts.status) { where.push('status = ?'); args.push(opts.status); }
+    if (opts.sourceTaskId) { where.push('source_task_id = ?'); args.push(opts.sourceTaskId); }
+    if (opts.reviewedTreeSha) { where.push('reviewed_tree_sha = ?'); args.push(opts.reviewedTreeSha); }
+    args.push(opts.limit ?? 100);
+    return (this.db.prepare(`SELECT * FROM review_passes ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id ASC LIMIT ?`)
+      .all(...args) as Row[]).map(hydrateReviewPass);
+  }
+
+  findCompletedReviewPass(opts: {
+    taskSet: string;
+    passKind: ReviewPassKind;
+    reviewedTreeSha: string;
+    goalsSha256: string;
+    designManifestSha256: string;
+    allowSkipped?: boolean;
+  }): ReviewPassRow | undefined {
+    const statusClause = opts.allowSkipped
+      ? "(status = 'completed' OR (status = 'skipped' AND verdict = 'skipped_not_applicable'))"
+      : "status = 'completed'";
+    const row = this.db.prepare(`SELECT * FROM review_passes
+      WHERE task_set = ? AND pass_kind = ? AND reviewed_tree_sha = ? AND goals_sha256 = ? AND design_manifest_sha256 = ?
+        AND ${statusClause}
+      ORDER BY id DESC LIMIT 1`).get(
+      opts.taskSet,
+      opts.passKind,
+      opts.reviewedTreeSha,
+      opts.goalsSha256,
+      opts.designManifestSha256,
+    ) as Row | undefined;
+    return row ? hydrateReviewPass(row) : undefined;
+  }
+
+  upsertReviewFinding(input: {
+    runId: string;
+    reviewPassId: number;
+    taskSet?: string;
+    cycleNum: number;
+    passKind: ReviewPassKind;
+    sessionId?: string | null;
+    reviewedTreeSha: string;
+    sourceTaskId?: string | null;
+    findingKey: string;
+    severity: 'critical' | 'high' | 'medium' | 'low';
+    category: string;
+    title: string;
+    detail: string;
+    files?: string[];
+    recommendation: string;
+    status?: 'open' | 'resolved' | 'wont_fix' | 'superseded';
+  }): { finding: ReviewFindingRow; created: boolean } {
+    const now = nowIso();
+    const taskSet = input.taskSet ?? 'default';
+    const existing = this.db.prepare('SELECT * FROM review_findings WHERE task_set = ? AND pass_kind = ? AND finding_key = ?')
+      .get(taskSet, input.passKind, input.findingKey) as Row | undefined;
+    if (existing) {
+      this.db.prepare(`UPDATE review_findings SET
+        run_id = ?, review_pass_id = ?, cycle_num = ?, session_id = ?, reviewed_tree_sha = ?, source_task_id = ?,
+        severity = ?, category = ?, title = ?, detail = ?, files_json = ?, recommendation = ?,
+        status = ?, updated_at = ?
+        WHERE id = ?`).run(
+        input.runId,
+        input.reviewPassId,
+        input.cycleNum,
+        input.sessionId ?? null,
+        input.reviewedTreeSha,
+        input.sourceTaskId ?? null,
+        input.severity,
+        input.category,
+        input.title,
+        input.detail,
+        JSON.stringify(input.files ?? []),
+        input.recommendation,
+        input.status ?? 'open',
+        now,
+        Number(existing.id),
+      );
+      const row = this.db.prepare('SELECT * FROM review_findings WHERE id = ?').get(Number(existing.id)) as Row;
+      return { finding: hydrateReviewFinding(row), created: false };
+    }
+    const res = this.db.prepare(`INSERT INTO review_findings
+      (run_id, review_pass_id, task_set, cycle_num, pass_kind, session_id, reviewed_tree_sha, source_task_id,
+       finding_key, severity, category, title, detail, files_json, recommendation, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      input.runId,
+      input.reviewPassId,
+      taskSet,
+      input.cycleNum,
+      input.passKind,
+      input.sessionId ?? null,
+      input.reviewedTreeSha,
+      input.sourceTaskId ?? null,
+      input.findingKey,
+      input.severity,
+      input.category,
+      input.title,
+      input.detail,
+      JSON.stringify(input.files ?? []),
+      input.recommendation,
+      input.status ?? 'open',
+      now,
+      now,
+    );
+    const row = this.db.prepare('SELECT * FROM review_findings WHERE id = ?').get(Number(res.lastInsertRowid)) as Row;
+    return { finding: hydrateReviewFinding(row), created: true };
+  }
+
+  resolveReviewFinding(taskSet: string, passKind: ReviewPassKind, findingKey: string, resolvedByTaskId?: string | null, status: 'resolved' | 'wont_fix' | 'superseded' = 'resolved'): boolean {
+    const res = this.db.prepare(`UPDATE review_findings SET status = ?, resolved_by_task_id = ?, updated_at = ?
+      WHERE task_set = ? AND pass_kind = ? AND finding_key = ? AND status = 'open'`).run(
+      status,
+      resolvedByTaskId ?? null,
+      nowIso(),
+      taskSet,
+      passKind,
+      findingKey,
+    );
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  listReviewFindings(opts: { taskSet?: string; passKind?: ReviewPassKind; status?: 'open' | 'resolved' | 'wont_fix' | 'superseded'; limit?: number } = {}): ReviewFindingRow[] {
+    const where: string[] = [];
+    const args: SqlValue[] = [];
+    if (opts.taskSet) { where.push('task_set = ?'); args.push(opts.taskSet); }
+    if (opts.passKind) { where.push('pass_kind = ?'); args.push(opts.passKind); }
+    if (opts.status) { where.push('status = ?'); args.push(opts.status); }
+    args.push(opts.limit ?? 200);
+    return (this.db.prepare(`SELECT * FROM review_findings ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id ASC LIMIT ?`)
+      .all(...args) as Row[]).map(hydrateReviewFinding);
   }
 
   // ── Events ──────────────────────────────────────────────────────────────────

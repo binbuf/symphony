@@ -1,9 +1,10 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { assertAuxiliaryReadOnly } from './advisor/index.js';
+import { activeAuxiliaryRoles, assertAuxiliaryReadOnly } from './advisor/index.js';
 import { validateModelCatalog } from './catalog.js';
-import { MODEL_ROLES, resolveRole, resolveVerify, type Config } from './config.js';
+import { MODEL_ROLES, resolveRole, resolveVerify, type CliOverrides, type Config } from './config.js';
 import { dirtyFiles, gitAvailable, gitToplevel } from './git.js';
+import { loadGoalsDoc, resolveExecutionMode } from './goals/index.js';
 import { pidAlive, readDaemonLock } from './daemon/lock.js';
 import { rel, stopPresent, type Paths } from './paths.js';
 import { getProvider } from './providers/index.js';
@@ -18,6 +19,8 @@ export interface Check { name: string; level: 'ok' | 'warn' | 'fail'; detail: st
 export interface DoctorInput {
   paths: Paths;
   config: Config;
+  cli?: CliOverrides;
+  taskSet?: string;
   taskCount?: number;
   roadmapError?: string;
   skipRoadmap?: boolean;
@@ -70,8 +73,32 @@ export function runDoctor(i: DoctorInput): Check[] {
     else if (top) add('worktree', 'ok', 'clean');
   }
 
+  let mode: 'roadmap' | 'goals' = 'roadmap';
+  let modeError: string | undefined;
+  try {
+    mode = resolveExecutionMode(paths, config, { cli: i.cli, taskSet: i.taskSet, allowMissing: true });
+    add('mode', 'ok', `execution mode: ${mode}`);
+  } catch (e) {
+    modeError = (e as Error).message;
+    add('mode', 'fail', modeError);
+  }
+
   if (i.skipRoadmap) { /* prepare/lint helper */ }
-  else if (i.roadmapError) add('roadmap', 'fail', i.roadmapError);
+  else if (mode === 'goals') {
+    if (!existsSync(paths.goals)) {
+      add('goals', 'fail', `${paths.goals} missing (run: symphony init --mode goals)`);
+    } else {
+      try {
+        const doc = loadGoalsDoc(paths.goals, { maxBytes: config.goals.maxGoalsBytes });
+        const mustCount = doc.goals.filter((g) => g.priority === 'must').length;
+        add('goals', doc.warnings.length ? 'warn' : 'ok', `${doc.goals.length} goal(s) (${mustCount} must)${doc.warnings.length ? ` · ${doc.warnings.length} warning(s)` : ''}`);
+      } catch (e) {
+        add('goals', 'fail', (e as Error).message);
+      }
+    }
+    if (!existsSync(paths.designDir)) add('design', 'warn', `${rel(paths.root, paths.designDir)}/ missing; architecture specs live there`);
+    else add('design', 'ok', `${rel(paths.root, paths.designDir)}/ present`);
+  } else if (i.roadmapError) add('roadmap', 'fail', i.roadmapError);
   else if (!existsSync(paths.roadmap)) add('roadmap', 'warn', `${paths.roadmap} missing (run: symphony init; standalone \`symphony advise\` does not need it)`);
   else if (i.taskCount === 0) add('roadmap', 'warn', 'ROADMAP.md has no task bullets yet');
   else add('roadmap', 'ok', `${i.taskCount ?? '?'} task${i.taskCount === 1 ? '' : 's'}`);
@@ -122,16 +149,12 @@ export function runDoctor(i: DoctorInput): Check[] {
     }
   }
 
-  // Fail-closed read-only enforcement for all auxiliary roles.
+  // Fail-closed read-only enforcement & config consistency for all active auxiliary roles.
   try {
-    assertAuxiliaryReadOnly(config);
-    const roles = new Set<string>();
-    if (config.advisor.enabled) { roles.add(config.advisor.authorRole); roles.add(config.advisor.advisorRole); }
-    if (config.ralph.enabled) roles.add(config.ralph.managerRole);
-    if (config.timeoutCheck.enabled) roles.add(config.timeoutCheck.role);
-    if (config.watch.enabled) roles.add(config.watch.role);
-    const details = [...roles].map((r) => {
-      const spec = resolveRole(config, r as never);
+    assertAuxiliaryReadOnly(config, [], { mode });
+    const roles = activeAuxiliaryRoles(config, { mode });
+    const details = roles.map((r) => {
+      const spec = resolveRole(config, r);
       const p = getProvider(spec.provider);
       return `${r}→${spec.provider} (${p.readOnlyEnforcement})`;
     }).join(', ');

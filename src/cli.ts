@@ -4,10 +4,11 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { adviseCommand } from './advisor/advise.js';
-import { acceptCommand, approveCommand, attentionCommand, briefCommand, clearHaltCommand, initCommand, lintCommand, logsCommand, memoryCommand, resetCommand, statusCommand, steerCommand } from './commands.js';
+import { acceptCommand, approveCommand, attentionCommand, briefCommand, clearHaltCommand, goalsCommand, initCommand, lintCommand, logsCommand, memoryCommand, resetCommand, statusCommand, steerCommand } from './commands.js';
 import { DEFAULTS, findTaskSet, loadConfig, type CliOverrides, type Config } from './config.js';
 import { formatChecks, runDoctor } from './doctor.js';
 import { runCommand, runDaemon, stopCommand } from './daemon/index.js';
+import { resolveExecutionMode } from './goals/index.js';
 import type { RalphFlags } from './ralph/index.js';
 import { createLogger } from './logger.js';
 import { migrateCommand } from './migrate.js';
@@ -15,10 +16,14 @@ import { resolvePaths, taskSetOverrides, type PathOverrides } from './paths.js';
 import { runAttach } from './tui/attach.js';
 import { UsageError, nowIso } from './util.js';
 
-const HELP = `symphony v2 — daemon-first, Ralph-loop + Advisor task runner
+const HELP = `symphony v2 — daemon-first, Ralph-loop + Advisor task runner (roadmap & goal-driven modes)
 
 Usage
   symphony run [flags]                 start the always-headless daemon (attach/wait/detach)
+    [--mode roadmap|goals|auto]        execution mode (default from config: roadmap)
+    [--goals PATH]                     path to GOALS.md (goals mode)
+    [--baseline REF]                   explicit baseline git ref for goals-mode diff gates
+    [--replan]                         recover from mid-task protected-doc edits & re-run Gap Analysis
     [--wait]                           wait for terminal status and exit with the daemon's exit code
     [--detach|--no-tui]                print daemon PID/run_id/attach/stop commands and exit 0
     [--foreground]                     run headless in-process (debug/container/test escape hatch)
@@ -29,10 +34,11 @@ Usage
   symphony start [flags]               alias for \`symphony run --detach\`
   symphony attach [--set NAME]         open the Ink TUI (q/Ctrl-C detach; S opens Stop menu)
   symphony stop [--wrap-up] [--force]  graceful pause at next boundary, wrap up now, or force stop
-  symphony status [--json]             run/task status and role-level cost attribution
-  symphony logs [T05]                  list sessions or print a task's session log
-  symphony doctor                      preflight: Node>=24 FTS5, git, providers, catalog, read-only, verify
-  symphony lint                        check the docs package layout and acceptance contracts
+  symphony status [--json] [--mode M]  run/task/goal status and role-level cost attribution
+  symphony goals [--json] [--findings] live Goal Scorecard, Gap Analysis history, reviews & findings
+  symphony logs [T05|D01]              list sessions or print a task's session log
+  symphony doctor [--mode M]           preflight: Node>=24 FTS5, git, providers, catalog, read-only, verify
+  symphony lint [--mode M]             check the docs package layout (ROADMAP or GOALS) and acceptance contracts
   symphony memory search "<query>"     search SQLite knowledge notes + decisions (FTS5)
   symphony memory notes [--task T05] [--path src/]
   symphony memory decisions [--pivots]
@@ -42,14 +48,14 @@ Usage
                    [--author-role R] [--advisor-role R] [--transcript path]
   symphony advise --query "..." --out <doc.md>
   symphony migrate [--no-seed]         convert v1 JSON config → YAML; seed SQLite from state/progress
-  symphony init                        scaffold docs/ package (ROADMAP, tasks/, design/, adr/) + YAML config
-  symphony accept T05 [--note "..."]   human sign-off on a blocked/failed task
-  symphony approve T05 [criterion] [--by "name"] [--note "..."]
+  symphony init [--mode roadmap|goals] scaffold docs/ package (ROADMAP or GOALS, design/, adr/) + YAML config
+  symphony accept T05|D01 [--note "..."] human sign-off on a blocked/failed task
+  symphony approve T05|G01|--global [criterion] [--by "name"] [--note "..."]
   symphony attention [--json]          show tasks/runs waiting for a human
-  symphony steer T05 "note" [--by "name"]   queue operator steering for the next session
-  symphony reset T05 [--revert] | --all
+  symphony steer T05|D01|G01|--global "note" [--by "name"]  queue operator steering for the next session
+  symphony reset T05|D01 [--revert] | --all
   symphony clear-halt
-  symphony brief                       print a paste-ready planning-package prompt
+  symphony brief [--mode roadmap|goals] print a paste-ready planning-package prompt
   symphony --version                   print the version
 
 Model roles: workhorse · art · escalation · author · advisor · utility.
@@ -67,18 +73,19 @@ export const VERSION: string = (() => {
 })();
 
 const COMMANDS = new Set([
-  'run', 'start', 'attach', 'stop', 'status', 'logs', 'doctor', 'lint', 'init', 'accept', 'approve',
+  'run', 'start', 'attach', 'stop', 'status', 'goals', 'logs', 'doctor', 'lint', 'init', 'accept', 'approve',
   'attention', 'steer', 'reset', 'clear-halt', 'brief', 'memory', 'advise', 'migrate', 'help', '__daemon',
 ]);
 
-function effectiveOverrides(config: Config, setName: string | undefined, configPath: string): PathOverrides {
-  if (setName === undefined) return config.paths;
+function effectiveOverrides(config: Config, setName: string | undefined, configPath: string, goalsPath?: string): PathOverrides {
+  const extra = goalsPath ? { goals: goalsPath } : {};
+  if (setName === undefined) return { ...config.paths, ...extra };
   const set = findTaskSet(config, setName);
   if (!set) {
     const known = config.taskSets.map((s) => s.name);
     throw new UsageError(`--set ${setName}: no such task set. ${known.length ? `Known sets: ${known.join(', ')}` : `none are defined; add one to the "taskSets" array of ${configPath}`}.`);
   }
-  return taskSetOverrides(config.paths, set.name, set.paths ?? {});
+  return { ...taskSetOverrides(config.paths, set.name, set.paths ?? {}), ...extra };
 }
 
 function allDocsDirs(root: string, config: Config): string[] {
@@ -129,6 +136,12 @@ export async function main(argv: string[]): Promise<number> {
       root: { type: 'string' },
       set: { type: 'string' },
       config: { type: 'string' },
+      mode: { type: 'string' },
+      goals: { type: 'string' },
+      baseline: { type: 'string' },
+      replan: { type: 'boolean' },
+      global: { type: 'boolean' },
+      findings: { type: 'boolean' },
       provider: { type: 'string' },
       model: { type: 'string' },
       'model-provider': { type: 'string' },
@@ -202,6 +215,10 @@ export async function main(argv: string[]): Promise<number> {
   const budgetUsd = numeric(v.budget, '--budget', { positive: true });
   const maxCostUsd = numeric(v['max-cost'], '--max-cost', { min: 0 });
   const cli: CliOverrides = {
+    mode: v.mode,
+    goalsPath: v.goals,
+    baseline: v.baseline,
+    replan: v.replan,
     role: v.role,
     provider: v.provider,
     model: v.model,
@@ -223,18 +240,24 @@ export async function main(argv: string[]): Promise<number> {
     return migrateCommand(paths, { log, seed: v['no-seed'] !== true });
   }
   if (cmd === 'init' || cmd === 'brief') {
+    if (v.mode !== undefined && v.mode !== 'roadmap' && v.mode !== 'goals') {
+      throw new UsageError(`${cmd}: --mode must be "roadmap" or "goals"`);
+    }
     const base = resolvePaths(v.root);
     let cfg: Config = DEFAULTS;
     try { cfg = loadConfig(base, cli).config; } catch { /* scaffolding can proceed with defaults */ }
-    const paths = resolvePaths(v.root, effectiveOverrides(cfg, v.set, base.config));
+    const paths = resolvePaths(v.root, effectiveOverrides(cfg, v.set, base.config, v.goals));
     const log = createLogger(undefined);
-    return cmd === 'init' ? initCommand(paths, log, { design: cfg.context.designDocs }) : briefCommand(paths, log, { design: cfg.context.designDocs });
+    const targetMode = v.mode === 'goals' ? 'goals' : v.mode === 'roadmap' ? 'roadmap' : (cfg.execution.mode === 'goals' ? 'goals' : 'roadmap');
+    return cmd === 'init'
+      ? initCommand(paths, log, { design: cfg.context.designDocs, mode: targetMode })
+      : briefCommand(paths, log, { design: cfg.context.designDocs, mode: targetMode });
   }
 
   const base = resolvePaths(v.root);
   const loaded = loadConfig(base, cli);
   const { config, warnings: cfgWarnings, fileExists: cfgExists, configPath } = loaded;
-  const paths = resolvePaths(v.root, effectiveOverrides(config, v.set, base.config));
+  const paths = resolvePaths(v.root, effectiveOverrides(config, v.set, base.config, v.goals));
   const log = createLogger(paths.log);
   cfgWarnings.forEach((w) => log.warn(w));
   if (!cfgExists && cmd !== 'doctor' && cmd !== 'advise') log.info(`no YAML config found (${paths.config}); using defaults`);
@@ -262,14 +285,28 @@ export async function main(argv: string[]): Promise<number> {
     return runAttach({ paths, log });
   }
   if (cmd === 'status') {
-    return statusCommand(paths, config, log, v.json === true, v.set);
+    return statusCommand(paths, config, log, v.json === true, v.set, { cli });
+  }
+  if (cmd === 'goals') {
+    return goalsCommand(paths, config, log, { json: v.json === true, findings: v.findings === true, taskSet: v.set });
   }
   if (cmd === 'logs') {
-    return logsCommand(paths, positionals[1], log);
+    return logsCommand(paths, positionals[1], log, v.set ?? 'default');
   }
   if (cmd === 'lint') {
     const { lintDocs, formatLint } = await import('./lint.js');
-    const report = lintDocs(paths, { design: config.context.designDocs, skipDirs: allDocsDirs(paths.root, config), provider: config.models.workhorse && 'provider' in config.models.workhorse ? config.models.workhorse.provider : undefined });
+    let lintMode: 'roadmap' | 'goals' | 'auto' = config.execution.mode;
+    try {
+      lintMode = resolveExecutionMode(paths, config, { cli, taskSet: v.set });
+    } catch {
+      if (cli.mode === 'roadmap' || cli.mode === 'goals' || cli.mode === 'auto') lintMode = cli.mode;
+    }
+    const report = lintDocs(paths, {
+      design: config.context.designDocs,
+      mode: lintMode,
+      skipDirs: allDocsDirs(paths.root, config),
+      provider: config.models.workhorse && 'provider' in config.models.workhorse ? config.models.workhorse.provider : undefined,
+    });
     formatLint(report).forEach((l) => log.plain(l));
     return report.ok ? 0 : 2;
   }
@@ -285,26 +322,32 @@ export async function main(argv: string[]): Promise<number> {
         taskCount = discoverTasks(paths, rm).tasks.length;
       } catch (e) { roadmapError = (e as Error).message; }
     }
-    const checks = runDoctor({ paths, config, taskCount, roadmapError });
+    const checks = runDoctor({ paths, config, cli, taskSet: v.set, taskCount, roadmapError });
     formatChecks(checks).forEach((l) => log.plain(l));
     return checks.some((c) => c.level === 'fail') ? 4 : 0;
   }
   if (cmd === 'accept') {
     const ids = positionals.slice(1).flatMap((s) => s.split(',')).map((s) => s.trim()).filter(Boolean);
     if (!ids.length) throw new UsageError('accept: give one or more task ids, e.g. symphony accept T05');
-    return acceptCommand(paths, ids, v.note, log);
+    return acceptCommand(paths, ids, v.note, log, v.set ?? 'default');
   }
   if (cmd === 'approve') {
+    if (v.global === true) {
+      return approveCommand(paths, '__goals_global__', positionals[1], { approver: v.by, note: v.note, global: true, config, log, taskSet: v.set });
+    }
     const id = positionals[1];
-    if (!id) throw new UsageError('approve: give a task id, e.g. symphony approve T05 [criterion] --by "name"');
-    return approveCommand(paths, id, positionals[2], { approver: v.by, note: v.note, log, taskSet: v.set });
+    if (!id) throw new UsageError('approve: give a task/goal id or --global, e.g. symphony approve T05 [criterion] --by "name" or symphony approve G01 [criterion]');
+    return approveCommand(paths, id, positionals[2], { approver: v.by, note: v.note, config, log, taskSet: v.set });
   }
   if (cmd === 'attention') {
     return attentionCommand(paths, log, v.json === true, v.set ?? 'default');
   }
   if (cmd === 'steer') {
+    if (v.global === true) {
+      return steerCommand(paths, '__global__', positionals.slice(1).join(' '), { by: v.by, global: true, log, taskSet: v.set });
+    }
     const id = positionals[1];
-    if (!id) throw new UsageError('steer: give a task id and a note, e.g. symphony steer T05 "keep the public API stable"');
+    if (!id) throw new UsageError('steer: give a task/goal id or --global and a note, e.g. symphony steer T05 "note" or symphony steer --global "prioritize G02"');
     return steerCommand(paths, id, positionals.slice(2).join(' '), { by: v.by, log, taskSet: v.set });
   }
   if (cmd === 'reset') {
@@ -347,6 +390,8 @@ export async function main(argv: string[]): Promise<number> {
     dryRun: v['dry-run'] === true,
     maxTasks,
     maxIterations,
+    replan: v.replan === true,
+    baseline: v.baseline,
   };
 
   if (cmd === '__daemon') {
@@ -357,8 +402,9 @@ export async function main(argv: string[]): Promise<number> {
     if (process.env.SYMPHONY_PREFLIGHT_DONE !== '1') {
       const { assertValidModelCatalog } = await import('./catalog.js');
       const { assertAuxiliaryReadOnly } = await import('./advisor/index.js');
+      const resolvedMode = resolveExecutionMode(paths, config, { cli, taskSet: v.set });
       assertValidModelCatalog(config, { cwd: paths.root });
-      assertAuxiliaryReadOnly(config);
+      assertAuxiliaryReadOnly(config, [], { mode: resolvedMode });
     }
     return runDaemon({ paths, config, cli, flags, runId, taskSet: v.set ?? 'default', log });
   }

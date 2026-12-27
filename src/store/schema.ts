@@ -252,10 +252,148 @@ const TASK_BRANCH_SCHEMA = `
 ALTER TABLE tasks ADD COLUMN branch TEXT;
 `;
 
+const GOAL_DRIVEN_SCHEMA = `
+ALTER TABLE runs ADD COLUMN mode TEXT NOT NULL DEFAULT 'roadmap';
+ALTER TABLE runs ADD COLUMN goals_sha256 TEXT;
+ALTER TABLE runs ADD COLUMN design_manifest_sha256 TEXT;
+ALTER TABLE runs ADD COLUMN goals_approved_tree_sha TEXT;
+
+ALTER TABLE tasks ADD COLUMN mode_scope TEXT NOT NULL DEFAULT 'roadmap';
+ALTER TABLE tasks ADD COLUMN origin TEXT NOT NULL DEFAULT 'roadmap';
+ALTER TABLE tasks ADD COLUMN goal_ids_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE tasks ADD COLUMN spec_markdown TEXT;
+ALTER TABLE tasks ADD COLUMN verify_profiles_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE tasks ADD COLUMN cycle_num INTEGER;
+ALTER TABLE tasks ADD COLUMN gap_key TEXT;
+ALTER TABLE tasks ADD COLUMN planning_goals_sha256 TEXT;
+ALTER TABLE tasks ADD COLUMN planning_design_sha256 TEXT;
+ALTER TABLE tasks ADD COLUMN pre_protected_snapshot_json TEXT;
+ALTER TABLE tasks ADD COLUMN finalizing_tree_sha TEXT;
+ALTER TABLE tasks ADD COLUMN finalizing_non_protected_tree_sha TEXT;
+ALTER TABLE tasks ADD COLUMN final_commit_tree_sha TEXT;
+ALTER TABLE tasks ADD COLUMN final_non_protected_tree_sha TEXT;
+CREATE INDEX IF NOT EXISTS idx_tasks_mode_scope ON tasks(task_set, mode_scope, sort_order);
+
+ALTER TABLE gate_results ADD COLUMN goals_sha256 TEXT;
+ALTER TABLE gate_results ADD COLUMN design_manifest_sha256 TEXT;
+
+ALTER TABLE approvals ADD COLUMN goals_sha256 TEXT;
+ALTER TABLE approvals ADD COLUMN design_manifest_sha256 TEXT;
+
+CREATE TABLE IF NOT EXISTS goal_set_state (
+  task_set                TEXT PRIMARY KEY,
+  base_sha                TEXT NOT NULL,
+  last_goals_sha256       TEXT,
+  last_design_sha256      TEXT,
+  created_at              TEXT NOT NULL,
+  updated_at              TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS goals (
+  id                  TEXT NOT NULL,
+  task_set            TEXT NOT NULL DEFAULT 'default',
+  priority            TEXT NOT NULL DEFAULT 'must',
+  tags_json           TEXT NOT NULL DEFAULT '[]',
+  title               TEXT NOT NULL,
+  description         TEXT NOT NULL,
+  acceptance_json     TEXT,
+  sort_order          INTEGER NOT NULL DEFAULT 0,
+  status              TEXT NOT NULL DEFAULT 'unmet',
+  evidence_summary    TEXT,
+  remaining_summary   TEXT,
+  last_assessed_cycle INTEGER,
+  content_hash        TEXT NOT NULL,
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL,
+  PRIMARY KEY (task_set, id)
+);
+
+CREATE TABLE IF NOT EXISTS gap_assessments (
+  id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id                  TEXT NOT NULL REFERENCES runs(id),
+  task_set                TEXT NOT NULL DEFAULT 'default',
+  assessment_num          INTEGER NOT NULL,
+  tasks_executed          INTEGER NOT NULL DEFAULT 0,
+  session_id              TEXT REFERENCES sessions(id),
+  head_sha                TEXT,
+  tree_sha                TEXT,
+  goals_sha256            TEXT NOT NULL,
+  design_manifest_sha256  TEXT NOT NULL,
+  decision                TEXT NOT NULL,
+  rationale               TEXT NOT NULL,
+  selected_task_id        TEXT,
+  goal_snapshot_json      TEXT NOT NULL DEFAULT '[]',
+  gaps_json               TEXT NOT NULL DEFAULT '[]',
+  lookahead_json          TEXT NOT NULL DEFAULT '[]',
+  progress_vector_json    TEXT,
+  verify_status           TEXT,
+  stop_audit_verdict      TEXT,
+  stop_audit_feedback     TEXT,
+  created_at              TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_gap_assessments_run ON gap_assessments(run_id, assessment_num);
+
+CREATE TABLE IF NOT EXISTS review_passes (
+  id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id                  TEXT NOT NULL REFERENCES runs(id),
+  task_set                TEXT NOT NULL DEFAULT 'default',
+  cycle_num               INTEGER NOT NULL,
+  pass_kind               TEXT NOT NULL,
+  trigger_reason          TEXT NOT NULL,
+  source_task_id          TEXT,
+  base_sha                TEXT,
+  reviewed_tree_sha       TEXT NOT NULL,
+  goals_sha256            TEXT NOT NULL,
+  design_manifest_sha256  TEXT NOT NULL,
+  covered_files_json      TEXT NOT NULL DEFAULT '[]',
+  session_id              TEXT REFERENCES sessions(id),
+  status                  TEXT NOT NULL,
+  verdict                 TEXT,
+  findings_new            INTEGER NOT NULL DEFAULT 0,
+  findings_resolved       INTEGER NOT NULL DEFAULT 0,
+  blocking_open_count     INTEGER NOT NULL DEFAULT 0,
+  summary                 TEXT,
+  created_at              TEXT NOT NULL,
+  completed_at            TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_review_passes_coverage
+  ON review_passes(task_set, pass_kind, reviewed_tree_sha, status);
+CREATE INDEX IF NOT EXISTS idx_review_passes_pending
+  ON review_passes(task_set, status, id);
+
+CREATE TABLE IF NOT EXISTS review_findings (
+  id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id              TEXT NOT NULL REFERENCES runs(id),
+  review_pass_id      INTEGER NOT NULL REFERENCES review_passes(id),
+  task_set            TEXT NOT NULL DEFAULT 'default',
+  cycle_num           INTEGER NOT NULL,
+  pass_kind           TEXT NOT NULL,
+  session_id          TEXT REFERENCES sessions(id),
+  reviewed_tree_sha   TEXT NOT NULL,
+  source_task_id      TEXT,
+  finding_key         TEXT NOT NULL,
+  severity            TEXT NOT NULL,
+  category            TEXT NOT NULL,
+  title               TEXT NOT NULL,
+  detail              TEXT NOT NULL,
+  files_json          TEXT NOT NULL DEFAULT '[]',
+  recommendation      TEXT NOT NULL,
+  status              TEXT NOT NULL DEFAULT 'open',
+  resolved_by_task_id TEXT,
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_review_findings_key
+  ON review_findings(task_set, pass_kind, finding_key);
+CREATE INDEX IF NOT EXISTS idx_review_findings_open
+  ON review_findings(task_set, status, severity);
+`;
+
 export const MIGRATIONS: Migration[] = [
   { version: 1, name: 'core-schema', sql: CORE_SCHEMA },
   { version: 2, name: 'fts5-search', sql: FTS_SCHEMA },
   { version: 3, name: 'task-branch', sql: TASK_BRANCH_SCHEMA },
+  { version: 4, name: 'goal-driven-mode', sql: GOAL_DRIVEN_SCHEMA },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

@@ -87,6 +87,50 @@ their task before editing code and update them when behaviour changes. Decisions
 work go into adr/ as numbered records.
 `;
 
+export const GOALS_TEMPLATE = `---
+# Optional front matter (all fields optional; human-authored)
+# verify: npm run typecheck && npm test
+# designDocs:
+#   - docs/design/
+# maxCycles: 20
+---
+# Project Goals
+
+## Intent
+Describe what this project should achieve and why it matters.
+
+## Goals
+
+### G01 [must] — Core functionality
+- **Design**: \`docs/design/README.md\`
+- **Good enough when**: Core workflow works end-to-end with passing automated tests.
+
+\`\`\`symphony-acceptance
+{
+  "version": 2,
+  "criteria": [
+    {
+      "id": "core-tests",
+      "text": "Core automated tests pass",
+      "gates": [
+        { "kind": "verify", "command": "npm test" }
+      ]
+    }
+  ]
+}
+\`\`\`
+
+### G02 [should] — Secondary polish
+- **Good enough when**: Edge cases and ergonomics are handled cleanly.
+
+## Non-Goals (Do Not Build)
+- Explicitly list out-of-scope features to prevent gold-plating.
+
+## Stop Criteria ("Good Enough")
+Stop when all \`[must]\` goals meet their criteria, automated verification passes, and no critical
+or high-severity code review or art pass issues remain.
+`;
+
 export const ADR_TEMPLATE = `# 0000 — ADR template
 
 Copy to \`NNNN-short-title.md\` with the next free number. Keep it to one page.

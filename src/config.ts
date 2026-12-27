@@ -85,10 +85,57 @@ export interface FlexConfig {
   standardVariant?: string;
 }
 
+export type ExecutionMode = 'roadmap' | 'goals' | 'auto';
+export type PreReviewMode = 'auto' | 'advisor_only' | 'full' | 'off';
+export type ReviewCadence = 'every_task' | 'periodic' | 'before_stop' | 'off';
+export type ArtPassCadence = 'on_ui_touch' | 'every_task' | 'periodic' | 'before_stop' | 'off';
+export type FindingSeverity = 'critical' | 'high' | 'medium' | 'low';
+
 export interface ExecutionConfig {
+  mode: ExecutionMode;
   autoApprove: boolean;
   onBlocked: 'stop' | 'continue';
   nudgeOnMissingResult: boolean;
+}
+
+export interface GoalCodeReviewConfig {
+  enabled: boolean;
+  role: ModelRoleName;
+  cadence: ReviewCadence;
+  everyNTasks: number;
+  minBlockingSeverity: FindingSeverity;
+}
+
+export interface GoalArtPassConfig {
+  enabled: boolean;
+  role: ModelRoleName;
+  cadence: ArtPassCadence;
+  everyNTasks: number;
+  pathGlobs: string[];
+  minBlockingSeverity: FindingSeverity;
+}
+
+export interface GoalsConfig {
+  plannerRole: ModelRoleName;
+  preReviewMode: PreReviewMode;
+  requireAdvisorStopApproval: boolean;
+  stopAuditRole: ModelRoleName;
+  requireVerificationOnStop: boolean;
+  designDocs: string[];
+  inlineDesignBudgetChars: number;
+  maxGoalsBytes: number;
+  baselineVerifyOnStart: boolean;
+  maxCycles: number;
+  onMaxCycles: 'block' | 'pause';
+  maxStopRejections: number;
+  maxConsecutiveStopAttempts: number;
+  maxStopAttemptsPerRun: number;
+  maxReviewFixCycles: number;
+  maxSameGapRepeats: number;
+  maxNoProgressCycles: number;
+  timeoutMin: number;
+  codeReview: GoalCodeReviewConfig;
+  artPass: GoalArtPassConfig;
 }
 
 export interface ContextConfig {
@@ -107,6 +154,7 @@ export interface VerifyConfig {
   repair: boolean;
   repairAttempts: number;
   repairTimeoutMin: number;
+  profiles: Record<string, string>;
 }
 
 export interface GitConfig {
@@ -163,6 +211,10 @@ export interface SlackEvents {
   budgetExceeded: boolean;
   halt: boolean;
   runEnd: boolean;
+  gapAnalysis: boolean;
+  codeReview: boolean;
+  artPass: boolean;
+  goalsMet: boolean;
 }
 
 export interface SlackConfig {
@@ -185,6 +237,7 @@ export interface HooksConfig {
 
 export interface TaskSetConfig {
   name: string;
+  mode?: ExecutionMode;
   docs?: string;
   paths?: PathOverrides;
 }
@@ -194,6 +247,7 @@ export interface Config {
   providers: Record<ProviderName, ProviderConfig>;
   ralph: RalphConfig;
   advisor: AdvisorConfig;
+  goals: GoalsConfig;
   timeoutCheck: TimeoutCheckConfig;
   watch: WatchConfig;
   flex: FlexConfig;
@@ -255,6 +309,47 @@ export const DEFAULTS: Config = {
     maxPostRejections: 2,
     timeoutMin: 15,
   },
+  goals: {
+    plannerRole: 'author',
+    preReviewMode: 'auto',
+    requireAdvisorStopApproval: true,
+    stopAuditRole: 'advisor',
+    requireVerificationOnStop: true,
+    designDocs: [],
+    inlineDesignBudgetChars: 24000,
+    maxGoalsBytes: 32768,
+    baselineVerifyOnStart: true,
+    maxCycles: 20,
+    onMaxCycles: 'block',
+    maxStopRejections: 2,
+    maxConsecutiveStopAttempts: 2,
+    maxStopAttemptsPerRun: 6,
+    maxReviewFixCycles: 2,
+    maxSameGapRepeats: 2,
+    maxNoProgressCycles: 3,
+    timeoutMin: 15,
+    codeReview: {
+      enabled: true,
+      role: 'advisor',
+      cadence: 'every_task',
+      everyNTasks: 1,
+      minBlockingSeverity: 'high',
+    },
+    artPass: {
+      enabled: true,
+      role: 'art',
+      cadence: 'on_ui_touch',
+      everyNTasks: 2,
+      pathGlobs: [
+        '**/*.{tsx,jsx,vue,svelte,html,css,scss,less,svg,glsl,wgsl}',
+        '**/styles/**',
+        '**/ui/**',
+        '**/components/**',
+        '**/assets/**',
+      ],
+      minBlockingSeverity: 'high',
+    },
+  },
   timeoutCheck: {
     enabled: true,
     role: 'utility',
@@ -282,6 +377,7 @@ export const DEFAULTS: Config = {
     onMaxWaitExceeded: 'block',
   },
   execution: {
+    mode: 'roadmap',
     autoApprove: true,
     onBlocked: 'stop',
     nudgeOnMissingResult: true,
@@ -301,6 +397,7 @@ export const DEFAULTS: Config = {
     repair: false,
     repairAttempts: 1,
     repairTimeoutMin: 45,
+    profiles: {},
   },
   git: {
     commitPerSession: true,
@@ -356,6 +453,10 @@ export const DEFAULTS: Config = {
       budgetExceeded: true,
       halt: true,
       runEnd: true,
+      gapAnalysis: false,
+      codeReview: false,
+      artPass: false,
+      goalsMet: true,
     },
   },
   hooks: {},
@@ -457,10 +558,50 @@ const flexSchema = z.strictObject({
   standardVariant: nonEmpty.optional(),
 }).prefault({});
 
+const executionModeEnum = z.enum(['roadmap', 'goals', 'auto']);
+const severityEnum = z.enum(['critical', 'high', 'medium', 'low']);
+
 const executionSchema = z.strictObject({
+  mode: executionModeEnum.optional(),
   autoApprove: z.boolean().optional(),
   onBlocked: z.enum(['stop', 'continue']).optional(),
   nudgeOnMissingResult: z.boolean().optional(),
+}).prefault({});
+
+const goalsSchema = z.strictObject({
+  plannerRole: roleEnum.optional(),
+  preReviewMode: z.enum(['auto', 'advisor_only', 'full', 'off']).optional(),
+  requireAdvisorStopApproval: z.boolean().optional(),
+  stopAuditRole: roleEnum.optional(),
+  requireVerificationOnStop: z.boolean().optional(),
+  designDocs: z.array(nonEmpty).optional(),
+  inlineDesignBudgetChars: positive.optional(),
+  maxGoalsBytes: positive.optional(),
+  baselineVerifyOnStart: z.boolean().optional(),
+  maxCycles: nonNegInt.optional(),
+  onMaxCycles: z.enum(['block', 'pause']).optional(),
+  maxStopRejections: nonNegInt.optional(),
+  maxConsecutiveStopAttempts: nonNegInt.optional(),
+  maxStopAttemptsPerRun: nonNegInt.optional(),
+  maxReviewFixCycles: nonNegInt.optional(),
+  maxSameGapRepeats: nonNegInt.optional(),
+  maxNoProgressCycles: nonNegInt.optional(),
+  timeoutMin: positive.optional(),
+  codeReview: z.strictObject({
+    enabled: z.boolean().optional(),
+    role: roleEnum.optional(),
+    cadence: z.enum(['every_task', 'periodic', 'before_stop', 'off']).optional(),
+    everyNTasks: z.number().int().min(1).optional(),
+    minBlockingSeverity: severityEnum.optional(),
+  }).prefault({}),
+  artPass: z.strictObject({
+    enabled: z.boolean().optional(),
+    role: roleEnum.optional(),
+    cadence: z.enum(['on_ui_touch', 'every_task', 'periodic', 'before_stop', 'off']).optional(),
+    everyNTasks: z.number().int().min(1).optional(),
+    pathGlobs: z.array(nonEmpty).optional(),
+    minBlockingSeverity: severityEnum.optional(),
+  }).prefault({}),
 }).prefault({});
 
 const contextSchema = z.strictObject({
@@ -479,6 +620,7 @@ const verifySchema = z.strictObject({
   repair: z.boolean().optional(),
   repairAttempts: nonNegInt.optional(),
   repairTimeoutMin: positive.optional(),
+  profiles: z.record(nonEmpty, nonEmpty).optional(),
 }).prefault({});
 
 const gitSchema = z.strictObject({
@@ -530,6 +672,10 @@ const slackEventsSchema = z.strictObject({
   budgetExceeded: z.boolean().optional(),
   halt: z.boolean().optional(),
   runEnd: z.boolean().optional(),
+  gapAnalysis: z.boolean().optional(),
+  codeReview: z.boolean().optional(),
+  artPass: z.boolean().optional(),
+  goalsMet: z.boolean().optional(),
 }).prefault({});
 
 const slackSchema = z.strictObject({
@@ -553,6 +699,7 @@ const hooksSchema = z.strictObject({
 const pathsSchema = z.strictObject({
   docs: z.string().optional(),
   roadmap: z.string().optional(),
+  goals: z.string().optional(),
   progress: z.string().optional(),
   progressDir: z.string().optional(),
   tasks: z.string().optional(),
@@ -568,6 +715,7 @@ const pathsSchema = z.strictObject({
 
 const taskSetSchema = z.strictObject({
   name: nonEmpty,
+  mode: executionModeEnum.optional(),
   docs: z.string().optional(),
   paths: pathsSchema.optional(),
 });
@@ -577,6 +725,7 @@ const rawConfigSchema = z.strictObject({
   providers: providersSchema,
   ralph: ralphSchema,
   advisor: advisorSchema,
+  goals: goalsSchema,
   timeoutCheck: timeoutCheckSchema,
   watch: watchSchema,
   flex: flexSchema,
@@ -649,6 +798,10 @@ export function isFlexVariant(config: Config, variant: string | undefined): bool
 }
 
 export interface CliOverrides {
+  mode?: string;
+  goalsPath?: string;
+  baseline?: string;
+  replan?: boolean;
   role?: string;
   provider?: string;
   model?: string;
@@ -774,9 +927,11 @@ export function resolveSession(config: Config, opts: ResolveSessionOptions = {})
     ?? (meta.timeoutMin && Number(meta.timeoutMin) > 0 ? Number(meta.timeoutMin) : undefined)
     ?? (opts.kind === 'advisor_pre' || opts.kind === 'advisor_post' || opts.kind === 'author_review' || opts.kind === 'advise_cli'
       ? config.advisor.timeoutMin
-      : opts.kind === 'timeout_check' ? config.timeoutCheck.timeoutMin
-        : opts.kind === 'watch' ? config.watch.timeoutMin
-          : config.timeoutCheck.hardTimeoutMin);
+      : opts.kind === 'gap_analysis' || opts.kind === 'code_review' || opts.kind === 'art_pass' || opts.kind === 'goal_stop_audit'
+        ? config.goals.timeoutMin
+        : opts.kind === 'timeout_check' ? config.timeoutCheck.timeoutMin
+          : opts.kind === 'watch' ? config.watch.timeoutMin
+            : config.timeoutCheck.hardTimeoutMin);
 
   const readOnly = opts.readOnly === true;
   return {
@@ -937,6 +1092,7 @@ export function loadConfig(paths: Paths, cli: CliOverrides = {}, env: NodeJS.Pro
     providers,
     ralph: mergeDeep(DEFAULTS.ralph as unknown as Record<string, unknown>, parsed.ralph) as unknown as RalphConfig,
     advisor: mergeDeep(DEFAULTS.advisor as unknown as Record<string, unknown>, parsed.advisor) as unknown as AdvisorConfig,
+    goals: mergeDeep(DEFAULTS.goals as unknown as Record<string, unknown>, parsed.goals) as unknown as GoalsConfig,
     timeoutCheck: mergeDeep(DEFAULTS.timeoutCheck as unknown as Record<string, unknown>, parsed.timeoutCheck) as unknown as TimeoutCheckConfig,
     watch: mergeDeep(DEFAULTS.watch as unknown as Record<string, unknown>, parsed.watch) as unknown as WatchConfig,
     flex: mergeDeep(DEFAULTS.flex as unknown as Record<string, unknown>, parsed.flex) as unknown as FlexConfig,
@@ -1033,9 +1189,18 @@ export function configToYaml(config: Config): string {
     `  maxWaitMin: ${config.flex.maxWaitMin}`,
     `  onMaxWaitExceeded: ${config.flex.onMaxWaitExceeded}`,
     `execution:`,
+    `  mode: ${config.execution.mode}`,
     `  autoApprove: ${config.execution.autoApprove}`,
     `  onBlocked: ${config.execution.onBlocked}`,
     `  nudgeOnMissingResult: ${config.execution.nudgeOnMissingResult}`,
+    `goals:`,
+    `  plannerRole: ${config.goals.plannerRole}`,
+    `  preReviewMode: ${config.goals.preReviewMode}`,
+    `  requireAdvisorStopApproval: ${config.goals.requireAdvisorStopApproval}`,
+    `  stopAuditRole: ${config.goals.stopAuditRole}`,
+    `  requireVerificationOnStop: ${config.goals.requireVerificationOnStop}`,
+    `  maxCycles: ${config.goals.maxCycles}`,
+    `  onMaxCycles: ${config.goals.onMaxCycles}`,
     `context:`,
     `  memoryBudgetChars: ${config.context.memoryBudgetChars}`,
     `  maxNotesPerSession: ${config.context.maxNotesPerSession}`,

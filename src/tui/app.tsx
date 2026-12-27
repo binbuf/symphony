@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useApp, useInput, useStdout } from 'ink';
 import type { Paths } from '../paths.js';
 import { readDaemonLock } from '../daemon/lock.js';
-import type { EventRow, RunRow, SymphonyStore, TaskRow } from '../store/index.js';
+import type { EventRow, GapAssessmentRow, GoalRow, ReviewFindingRow, ReviewPassRow, RunRow, SymphonyStore, TaskRow } from '../store/index.js';
 import { fmtCost, fmtDuration, fmtTime, squash } from '../util.js';
 
 export type StopAction = 'pause' | 'wrap_up' | 'force_stop';
@@ -17,7 +17,15 @@ export interface AppProps {
   onStop?: (action: StopAction, runId: string | undefined) => void;
   pollMs?: number;
   /** Optional initial snapshot (useful for tests / read-only attach to a completed run). */
-  initial?: { run?: RunRow; tasks?: TaskRow[]; events?: EventRow[] };
+  initial?: {
+    run?: RunRow;
+    tasks?: TaskRow[];
+    events?: EventRow[];
+    goals?: GoalRow[];
+    reviewPasses?: ReviewPassRow[];
+    openFindings?: ReviewFindingRow[];
+    latestAssessment?: GapAssessmentRow;
+  };
 }
 
 const FILTERS = ['all', 'text', 'tool', 'error'] as const;
@@ -29,11 +37,32 @@ function statusGlyph(status: string): string {
     case 'running': return '▶●';
     case 'verifying': return '▶';
     case 'advising': return '◆';
+    case 'finalizing': return '◉';
     case 'blocked':
     case 'failed': return '✗';
     case 'superseded': return '⊘';
     default: return '○';
   }
+}
+
+function goalGlyph(status: string): string {
+  switch (status) {
+    case 'met': return '✓';
+    case 'partial': return '◐';
+    case 'blocked': return '✗';
+    case 'deferred': return '⊘';
+    default: return '○';
+  }
+}
+
+function summarizeLatestReview(passes: ReviewPassRow[], kind: 'code_review' | 'art_pass'): string {
+  const p = [...passes].reverse().find((x) => x.pass_kind === kind);
+  if (!p) return 'none';
+  if (p.status === 'pending') return 'pending';
+  if (p.status === 'running') return 'running';
+  if (p.status === 'skipped') return 'skipped';
+  if (p.status === 'failed') return 'failed';
+  return p.blocking_open_count > 0 ? `${p.blocking_open_count} blocking` : (p.verdict ?? 'clean');
 }
 
 function eventMatchesFilter(e: EventRow, filter: typeof FILTERS[number]): boolean {
@@ -51,6 +80,10 @@ export function App(props: AppProps): React.ReactElement {
   const [run, setRun] = useState<RunRow | undefined>(initial?.run);
   const [tasks, setTasks] = useState<TaskRow[]>(initial?.tasks ?? []);
   const [events, setEvents] = useState<EventRow[]>(initial?.events ?? []);
+  const [goals, setGoals] = useState<GoalRow[]>(initial?.goals ?? []);
+  const [reviewPasses, setReviewPasses] = useState<ReviewPassRow[]>(initial?.reviewPasses ?? []);
+  const [openFindings, setOpenFindings] = useState<ReviewFindingRow[]>(initial?.openFindings ?? []);
+  const [latestAssessment, setLatestAssessment] = useState<GapAssessmentRow | undefined>(initial?.latestAssessment);
   const [roleCosts, setRoleCosts] = useState<Array<[string, number]>>([]);
   const [selected, setSelected] = useState(0);
   const [focus, setFocus] = useState<'tasks' | 'output'>('tasks');
@@ -59,6 +92,7 @@ export function App(props: AppProps): React.ReactElement {
   const [outputOffset, setOutputOffset] = useState(0);
   const [wrap, setWrap] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [goalsOpen, setGoalsOpen] = useState(false);
   const [stopMenu, setStopMenu] = useState(false);
   const lastEventId = useRef<number>(0);
   const runIdRef = useRef<string | undefined>(runId);
@@ -79,7 +113,14 @@ export function App(props: AppProps): React.ReactElement {
     if (r) {
       runIdRef.current = r.id;
       setRun(r);
-      setTasks(s.listTasks(r.task_set));
+      const modeScope = r.mode === 'goals' ? 'goals' : 'roadmap';
+      setTasks(s.listTasks(r.task_set, { modeScope }));
+      if (modeScope === 'goals') {
+        setGoals(s.listGoals(r.task_set));
+        setReviewPasses(s.listReviewPasses({ taskSet: r.task_set, limit: 20 }));
+        setOpenFindings(s.listReviewFindings({ taskSet: r.task_set, status: 'open', limit: 50 }));
+        setLatestAssessment(s.latestGapAssessment(r.task_set, r.id));
+      }
       const byRole = new Map<string, number>();
       for (const sess of s.listSessions({ taskSet: r.task_set })) {
         const key = sess.role ?? sess.kind;
@@ -100,6 +141,7 @@ export function App(props: AppProps): React.ReactElement {
     return () => clearInterval(timer);
   }, [pollMs]);
 
+  const isGoalsMode = run?.mode === 'goals' || goals.length > 0;
   const topTasks = tasks.filter((t) => !t.parent_id);
   const safeSelected = Math.min(selected, Math.max(0, topTasks.length - 1));
   const selectedTask = topTasks[safeSelected];
@@ -140,7 +182,8 @@ export function App(props: AppProps): React.ReactElement {
     if (input === 'q' || (key.ctrl && input === 'c')) { detach(); return; }
     if (input === 'S') { setStopMenu(true); return; }
     if (input === '?') { setHelpOpen((v) => !v); return; }
-    if (key.escape) { setHelpOpen(false); return; }
+    if (input === 'g' && isGoalsMode) { setGoalsOpen((v) => !v); return; }
+    if (key.escape) { setHelpOpen(false); setGoalsOpen(false); return; }
     if (key.tab) { setFocus((f) => (f === 'tasks' ? 'output' : 'tasks')); return; }
     if (key.pageUp || (focus === 'output' && key.upArrow)) {
       setFollow(false);
@@ -190,24 +233,39 @@ export function App(props: AppProps): React.ReactElement {
   const taskStart = Math.max(0, Math.min(safeSelected - Math.floor(taskLinesBudget / 2), Math.max(0, topTasks.length - taskLinesBudget)));
   const visibleTasks = topTasks.slice(taskStart, taskStart + taskLinesBudget);
 
+  const mustGoals = goals.filter((g) => g.priority === 'must');
+  const shouldGoals = goals.filter((g) => g.priority === 'should');
+  const mustMet = mustGoals.filter((g) => g.status === 'met').length;
+  const shouldMet = shouldGoals.filter((g) => g.status === 'met').length;
+  const codeRevSummary = summarizeLatestReview(reviewPasses, 'code_review');
+  const artPassSummary = summarizeLatestReview(reviewPasses, 'art_pass');
+
   return (
     <Box flexDirection="column">
       <Box borderStyle="single" paddingX={1} flexDirection="column">
-        <Text bold>Symphony v2 · {project} (run {run?.id ?? 'none'} · pid {run?.pid ?? '-'} · {(run?.status ?? 'offline').toUpperCase()} · {fmtDuration(elapsed)} · {fmtCost(run?.total_cost_usd ?? 0)})</Text>
+        <Text bold>Symphony v2{isGoalsMode ? ' [GOALS]' : ''} · {project} (run {run?.id ?? 'none'} · pid {run?.pid ?? '-'} · {(run?.status ?? 'offline').toUpperCase()} · {fmtDuration(elapsed)} · {fmtCost(run?.total_cost_usd ?? 0)})</Text>
+        {isGoalsMode ? (
+          <Text color="green">
+            Goals: must {mustMet}/{mustGoals.length}{shouldGoals.length ? ` · should ${shouldMet}/${shouldGoals.length}` : ''} · CodeRev: {codeRevSummary} · ArtPass: {artPassSummary} · Findings: {openFindings.length} · [g] Details
+          </Text>
+        ) : null}
         {watchEvent ? <Text color="cyan">[WATCH {fmtTime(new Date(watchEvent.created_at))}] {squash(watchEvent.message, 140)}</Text> : null}
         {roleCosts.length ? <Text dimColor>Role spend: {roleCosts.map(([role, cost]) => `${role} ${fmtCost(cost)}`).join(' · ')}</Text> : null}
       </Box>
 
       <Box borderStyle="single" paddingX={1} flexDirection="column">
-        <Text bold>Tasks & Ralph Subtasks (focus: {focus}){topTasks.length > taskLinesBudget ? ` [${taskStart + 1}-${Math.min(topTasks.length, taskStart + taskLinesBudget)}/${topTasks.length}]` : ''}</Text>
+        <Text bold>{isGoalsMode ? 'Synthesized Tasks & Subtasks' : 'Tasks & Ralph Subtasks'} (focus: {focus}){topTasks.length > taskLinesBudget ? ` [${taskStart + 1}-${Math.min(topTasks.length, taskStart + taskLinesBudget)}/${topTasks.length}]` : ''}</Text>
         {!topTasks.length ? <Text dimColor>(no tasks yet)</Text> : visibleTasks.map((t, idx) => {
           const realIdx = taskStart + idx;
           const isSel = realIdx === safeSelected && focus === 'tasks';
           const kids = subtasks(t.id);
+          const originBadge = isGoalsMode
+            ? ` [${t.origin || 'goal_gap'}${t.goalIds.length ? `·${t.goalIds.join(',')}` : ''}]`
+            : '';
           return (
             <Box key={t.id} flexDirection="column">
               <Text {...(isSel ? { color: 'yellow' as const } : {})}>
-                {isSel ? '›' : ' '} {statusGlyph(t.status)} {t.id}  {squash(t.title, 42)}  {(t.assigned_role ?? 'workhorse').padEnd(10)} {String(t.attempts).padStart(2)}×  {t.summary ? squash(t.summary, 30) : ''}
+                {isSel ? '›' : ' '} {statusGlyph(t.status)} {t.id}  {squash(t.title, 38)}{originBadge}  {(t.assigned_role ?? 'workhorse').padEnd(10)} {String(t.attempts).padStart(2)}×  {t.summary ? squash(t.summary, 28) : ''}
               </Text>
               {kids.map((k) => (
                 <Text key={k.id} dimColor>    ├─ {statusGlyph(k.status)} {k.id}  {squash(k.title, 40)}  {(k.assigned_role ?? 'workhorse').padEnd(10)}</Text>
@@ -216,6 +274,28 @@ export function App(props: AppProps): React.ReactElement {
           );
         })}
       </Box>
+
+      {goalsOpen && isGoalsMode ? (
+        <Box borderStyle="single" paddingX={1} flexDirection="column">
+          <Text bold color="green">Goals Scorecard, Reviews & Open Findings ([g]/Esc to close)</Text>
+          {goals.length ? goals.map((g) => (
+            <Text key={g.id}>  {goalGlyph(g.status)} {g.id} [{g.priority}] {g.status.padEnd(8)} {squash(g.title, 70)}</Text>
+          )) : <Text dimColor>  (no goals recorded yet)</Text>}
+          {latestAssessment ? (
+            <Text dimColor>  Gap #{latestAssessment.assessment_num}: {latestAssessment.decision} — {squash(latestAssessment.rationale, 100)}</Text>
+          ) : null}
+          {openFindings.length ? (
+            <Box flexDirection="column">
+              <Text bold>Open Findings ({openFindings.length}):</Text>
+              {openFindings.slice(0, 6).map((f) => (
+                <Text key={f.id} color={f.severity === 'critical' || f.severity === 'high' ? 'red' : 'yellow'}>
+                  {'  '}[{f.severity}] {f.pass_kind} {f.finding_key}: {squash(f.title, 70)}
+                </Text>
+              ))}
+            </Box>
+          ) : <Text dimColor>  Open findings: none</Text>}
+        </Box>
+      ) : null}
 
       <Box borderStyle="single" paddingX={1} flexDirection="column">
         <Text bold>Live Output · {selectedTask?.id ?? 'run'} (filter: {filter} · follow: {follow ? 'ON' : 'OFF'} · wrap: {wrap ? 'ON' : 'OFF'}){!follow && filteredEvents.length > outputLinesBudget ? ` [scroll -${clampedOffset}/${maxOffset}]` : ''}</Text>
@@ -233,12 +313,12 @@ export function App(props: AppProps): React.ReactElement {
       {helpOpen ? (
         <Box borderStyle="single" paddingX={1} flexDirection="column">
           <Text bold>Keys</Text>
-          <Text>[q] Detach · [S] Stop Menu · [p] Pause/Resume · [a] Accept · [w] Watch · [f/F] Filter · [t] Follow · [z] Wrap · [Tab] Focus · [n/N] Next/Prev · [?] Help</Text>
+          <Text>[q] Detach · [S] Stop Menu · [p] Pause/Resume · [a] Accept · [w] Watch · {isGoalsMode ? '[g] Goals · ' : ''}[f/F] Filter · [t] Follow · [z] Wrap · [Tab] Focus · [n/N] Next/Prev · [?] Help</Text>
           <Text dimColor>Detaching never stops the daemon or active LLM session.</Text>
         </Box>
       ) : null}
 
-      <Text dimColor>[q] Detach  [S] Stop Menu  [p] Pause  [a] Accept  [w] Watch  [f] Filter  [t] Follow  [Tab] Focus  [PgUp/PgDn] Scroll  [?] Help</Text>
+      <Text dimColor>[q] Detach  [S] Stop Menu  [p] Pause  [a] Accept  [w] Watch  {isGoalsMode ? '[g] Goals  ' : ''}[f] Filter  [t] Follow  [Tab] Focus  [PgUp/PgDn] Scroll  [?] Help</Text>
     </Box>
   );
 }

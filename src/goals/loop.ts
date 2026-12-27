@@ -1,0 +1,944 @@
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
+import { acceptanceExcludes } from '../acceptance.js';
+import {
+  atomicReplaceIndexPreserving,
+  changedFilesSince,
+  commitTreeRevision,
+  createCheckpoint,
+  currentBranch,
+  EMPTY_TREE_SHA,
+  git,
+  headSha,
+  nonProtectedDirtyFiles,
+  resolveBaselineRef,
+  restoreCheckpoint,
+  worktreeRevision,
+} from '../git.js';
+import { buildRepoMap } from '../repomap.js';
+import { buildContextPack } from '../ralph/context.js';
+import {
+  addEvent,
+  checkLoopControlsAndBudgets,
+  collectDirtyPreviouslyProtectedPaths,
+  evidenceMode,
+  finalizeTaskOutcome,
+  haltResult,
+  makeRunner,
+  newRunControl,
+  parsePersistedSnapshot,
+  runTask,
+  slackNotify,
+  unionProtectedPaths,
+  type LoopBudgetState,
+  type RalphRunOptions,
+  type RalphRunResult,
+  type SharedRunCtx,
+} from '../ralph/executor.js';
+import type { GoalRow, ReviewPassRow, TaskRow } from '../store/index.js';
+import type { Task } from '../tasks.js';
+import { UsageError, atomicWriteSync, ensureDir, nowIso, squash, stamp } from '../util.js';
+import { runVerify } from '../verify.js';
+import { buildDesignManifest, renderDesignContext, resolveProtectedPaths, summarizeGoalChanges } from './design.js';
+import { buildGapAnalysisPrompt, runLiveGapAnalysis } from './gap.js';
+import { loadGoalsDoc, type ParsedGoalsDoc } from './parser.js';
+import { enqueuePostTaskReviewsInTx, executeReviewPass, openBlockingFindings } from './review.js';
+import { runStopProtocol } from './stop.js';
+import { resolveGoalVerifyPlan } from './verify.js';
+
+export const GLOBAL_STEERING_KEY = '__global__';
+
+export interface ProgressVector {
+  goalStatusVector: string;
+  goalStatusMap: Record<string, string>;
+  mustMetCount: number;
+  totalMetCount: number;
+  openBlockingCount: number;
+  openBlockingKeySetHash: string;
+  passingGatesCount: number;
+}
+
+const GOAL_RANK: Record<string, number> = {
+  blocked: 0,
+  unmet: 1,
+  deferred: 1,
+  partial: 2,
+  met: 3,
+};
+
+export function computeProgressVector(
+  activeGoals: GoalRow[],
+  blockingKeys: string[],
+  passingGatesCount: number,
+): ProgressVector {
+  const sortedGoals = [...activeGoals].sort((a, b) => a.id.localeCompare(b.id));
+  const goalStatusMap: Record<string, string> = {};
+  let mustMetCount = 0;
+  let totalMetCount = 0;
+  for (const g of sortedGoals) {
+    goalStatusMap[g.id] = g.status;
+    if (g.status === 'met') {
+      totalMetCount += 1;
+      if (g.priority === 'must') mustMetCount += 1;
+    }
+  }
+  const goalStatusVector = sortedGoals.map((g) => `${g.id}:${g.status}`).join(',');
+  const sortedKeys = [...new Set(blockingKeys)].sort();
+  return {
+    goalStatusVector,
+    goalStatusMap,
+    mustMetCount,
+    totalMetCount,
+    openBlockingCount: sortedKeys.length,
+    openBlockingKeySetHash: createHash('sha256').update(JSON.stringify(sortedKeys)).digest('hex'),
+    passingGatesCount,
+  };
+}
+
+/** True iff `next` strictly improved over `prev` in goals, blocking findings, or passing gates. */
+export function hasSemanticProgress(prev: ProgressVector, next: ProgressVector): boolean {
+  if (next.mustMetCount > prev.mustMetCount) return true;
+  if (next.totalMetCount > prev.totalMetCount) return true;
+  if (next.openBlockingCount < prev.openBlockingCount) return true;
+  if (next.passingGatesCount > prev.passingGatesCount) return true;
+  for (const [id, status] of Object.entries(next.goalStatusMap)) {
+    const prevRank = GOAL_RANK[prev.goalStatusMap[id] ?? 'unmet'] ?? 1;
+    const nextRank = GOAL_RANK[status] ?? 1;
+    if (nextRank > prevRank) return true;
+  }
+  return false;
+}
+
+function syncGoalsToStore(ctx: SharedRunCtx, doc: ParsedGoalsDoc, designSha256: string): { activeGoals: GoalRow[]; changeDiff?: string } {
+  const prevAll = ctx.store.listGoals(ctx.taskSet, { includeSuperseded: true });
+  const prevState = ctx.store.getGoalSetState(ctx.taskSet);
+  const nextIds = new Set(doc.goals.map((g) => g.id));
+  let changeDiff: string | undefined;
+
+  if (prevState && (prevState.last_goals_sha256 && prevState.last_goals_sha256 !== doc.sha256 || prevState.last_design_sha256 && prevState.last_design_sha256 !== designSha256)) {
+    changeDiff = summarizeGoalChanges(prevAll, doc);
+    addEvent(ctx, {
+      type: 'goals_changed',
+      level: 'warning',
+      message: `GOALS.md or docs/design/** changed mid-run: ${squash(changeDiff, 200)}`,
+    });
+  }
+
+  ctx.store.transaction(() => {
+    for (const g of doc.goals) {
+      ctx.store.upsertGoal({
+        id: g.id,
+        taskSet: ctx.taskSet,
+        priority: g.priority,
+        tags: g.tags,
+        title: g.title,
+        description: g.description,
+        acceptanceJson: g.acceptanceJson,
+        sortOrder: g.sortOrder,
+        contentHash: g.contentHash,
+      });
+    }
+    for (const old of prevAll) {
+      if (old.status !== 'superseded' && !nextIds.has(old.id)) {
+        ctx.store.updateGoalStatus(old.id, ctx.taskSet, {
+          status: 'superseded',
+          evidenceSummary: old.evidence_summary,
+          remainingSummary: 'removed from GOALS.md',
+        });
+      }
+    }
+    ctx.store.ensureGoalSetState(ctx.taskSet, headSha(ctx.paths.root) ?? EMPTY_TREE_SHA, {
+      goalsSha256: doc.sha256,
+      designSha256,
+    });
+  });
+
+  return { activeGoals: ctx.store.listGoals(ctx.taskSet), changeDiff };
+}
+
+function buildDryRunGoalRows(ctx: SharedRunCtx, doc: ParsedGoalsDoc): GoalRow[] {
+  const existingById = new Map(ctx.store.listGoals(ctx.taskSet, { includeSuperseded: true }).map((g) => [g.id, g]));
+  const ts = nowIso();
+  return doc.goals.map((g) => {
+    const prev = existingById.get(g.id);
+    return {
+      id: g.id,
+      task_set: ctx.taskSet,
+      priority: g.priority,
+      tags_json: JSON.stringify(g.tags),
+      tags: g.tags,
+      title: g.title,
+      description: g.description,
+      acceptance_json: g.acceptanceJson,
+      sort_order: g.sortOrder,
+      status: prev && prev.status !== 'superseded' ? prev.status : 'unmet',
+      evidence_summary: prev?.evidence_summary ?? null,
+      remaining_summary: prev?.remaining_summary ?? null,
+      last_assessed_cycle: prev?.last_assessed_cycle ?? null,
+      content_hash: g.contentHash,
+      created_at: prev?.created_at ?? ts,
+      updated_at: prev?.updated_at ?? ts,
+    };
+  });
+}
+
+function toDynamicTaskObject(row: TaskRow): Task {
+  const num = Number(/^D(\d+)/i.exec(row.id)?.[1] ?? 0);
+  return {
+    id: row.id,
+    num,
+    title: row.title,
+    phase: 'Goals',
+    order: row.sort_order,
+    meta: {},
+  };
+}
+
+/**
+ * Goal-Driven Execution Loop (`mode_scope = 'goals'`).
+ * - Step 0a: Reconcile `finalizing` tasks (Git landed before DB finalization), `--replan` recovery,
+ *   stale-plan invalidation when requirements drifted, or resume unfinished `D{nn}`.
+ * - Step 0b: Execute all pending durable `review_passes` BEFORE planning another task.
+ * - Step 0c: Optional Cycle 1 baseline verify.
+ * - Loop: Live Gap Analysis -> Multi-Gate Stop Protocol OR Synthesize `D{nn}` -> shared `runTask`
+ *   (with atomic 1-tx `done` + review enqueue) -> durable Code Review / Art Pass -> next Gap Analysis
+ *   (including mandatory final Gap Assessment after task #maxCycles).
+ */
+export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult> {
+  const flags = opts.flags ?? {};
+  const computeProtectedPaths = (doc: ParsedGoalsDoc): string[] => {
+    const current = resolveProtectedPaths(opts.paths, opts.config, doc);
+    const goalTasks = opts.store.listTasks(opts.taskSet, { modeScope: 'goals' });
+    const stickyDirty = collectDirtyPreviouslyProtectedPaths(opts.paths.root, goalTasks);
+    return unionProtectedPaths([...current, ...stickyDirty]);
+  };
+
+  let goalsDoc = loadGoalsDoc(opts.paths.goals, { maxBytes: opts.config.goals.maxGoalsBytes });
+  let manifest = buildDesignManifest(opts.paths, opts.config, goalsDoc);
+  let protectedPaths = computeProtectedPaths(goalsDoc);
+
+  const ctx: SharedRunCtx = {
+    ...opts,
+    control: opts.control ?? newRunControl(),
+    flags,
+    modeScope: 'goals',
+    goal: goalsDoc.intent || `Satisfy all mandatory goals in ${opts.paths.goals}`,
+    taskBodies: new Map(),
+    exclude: acceptanceExcludes(opts.paths, protectedPaths),
+    protectedPaths,
+  };
+
+  // Validate and resolve explicit --baseline ref to an immutable SHA BEFORE any persistence.
+  let initialBase: string;
+  if (flags.baseline !== undefined) {
+    const resolved = resolveBaselineRef(ctx.paths.root, flags.baseline);
+    if (!resolved) {
+      throw new UsageError(`--baseline "${flags.baseline}" is not a valid git commit or tree ref`, 4);
+    }
+    initialBase = resolved;
+  } else {
+    initialBase = headSha(ctx.paths.root) || EMPTY_TREE_SHA;
+  }
+
+  const runner = makeRunner(ctx);
+  const effectiveMaxCycles = goalsDoc.frontMatter.maxCycles ?? ctx.config.goals.maxCycles;
+
+  const currentDesignContextFor = (goalsList: GoalRow[], role: typeof ctx.config.goals.plannerRole) => {
+    const openMustRefs = goalsList
+      .filter((g) => g.priority === 'must' && g.status !== 'met')
+      .flatMap((g) => goalsDoc.goals.find((pg) => pg.id === g.id)?.designRefs ?? []);
+    return renderDesignContext(manifest, {
+      budgetChars: ctx.config.goals.inlineDesignBudgetChars,
+      priorityPaths: openMustRefs,
+      readOnlyEvidenceMode: evidenceMode(ctx.config, role),
+    });
+  };
+
+  // Strict read-only `--dry-run` fast path:
+  // Never execute verify commands, recovery mutations, --replan, or persistent goal-state writes.
+  if (flags.dryRun) {
+    const dryGoals = buildDryRunGoalRows(ctx, goalsDoc);
+    const allGoalTasksNow = ctx.store.listTasks(ctx.taskSet, { modeScope: 'goals' }).filter((t) => !t.parent_id);
+    const openFindings = ctx.store.listReviewFindings({ taskSet: ctx.taskSet, status: 'open' });
+    const recentReviews = ctx.store.listReviewPasses({ taskSet: ctx.taskSet, limit: 15 });
+    const globalSteerRows = ctx.store.pendingSteering(ctx.taskSet, GLOBAL_STEERING_KEY);
+    const goalSteerRows = dryGoals.map((g) => ({
+      goalId: g.id,
+      rows: ctx.store.pendingSteering(ctx.taskSet, g.id),
+    }));
+    const contextPack = buildContextPack({
+      store: ctx.store,
+      taskSet: ctx.taskSet,
+      budgetChars: ctx.config.context.memoryBudgetChars,
+      maxNotes: ctx.config.context.maxNotesPerSession,
+      goal: ctx.goal,
+      ...(ctx.config.context.repoMap ? { repoMap: buildRepoMap(ctx.paths.root) } : {}),
+    });
+    const gapPrompt = buildGapAnalysisPrompt({
+      assessmentNum: 1,
+      tasksExecuted: 0,
+      maxCycles: effectiveMaxCycles,
+      finalAssessment: false,
+      goalsDoc,
+      activeGoals: dryGoals,
+      designContext: currentDesignContextFor(dryGoals, ctx.config.goals.plannerRole),
+      repoMap: ctx.config.context.repoMap ? buildRepoMap(ctx.paths.root) : '',
+      gitLog: git(ctx.paths.root, ['log', '-n', '15', '--oneline']).stdout,
+      gitStatus: git(ctx.paths.root, ['status', '--short']).stdout,
+      baselineVerifySummary: 'Skipped (--dry-run: verification commands are not executed).',
+      completedTasks: allGoalTasksNow,
+      recentReviews,
+      openFindings,
+      contextPack,
+      globalSteering: globalSteerRows.map((s) => `${s.author ? `${s.author}: ` : ''}${s.note}`).join('\n'),
+      goalSteering: goalSteerRows.map((gs) => ({ goalId: gs.goalId, notes: gs.rows.map((s) => `${s.author ? `${s.author}: ` : ''}${s.note}`) })),
+      allowedVerifyProfiles: ctx.config.verify.profiles,
+      consecutiveReviewFixCycles: 0,
+      maxReviewFixCycles: ctx.config.goals.maxReviewFixCycles,
+      readOnlyEvidenceMode: evidenceMode(ctx.config, ctx.config.goals.plannerRole),
+    });
+    const gapRes = await runLiveGapAnalysis({
+      config: ctx.config,
+      runSession: runner,
+      prompt: gapPrompt,
+      validationCtx: {
+        activeGoals: dryGoals,
+        allowedVerifyProfiles: Object.keys(ctx.config.verify.profiles),
+        openFindingKeys: new Set(openFindings.map((f) => f.finding_key)),
+      },
+      taskId: 'gap_1',
+    });
+    if (!gapRes.ok || !gapRes.response) {
+      return haltResult(ctx, { category: 'planner_unavailable', reason: gapRes.error ?? 'Live Gap Analysis unavailable' }, 3, 0);
+    }
+    const decision = gapRes.response;
+    ctx.log.info(`dry-run (goals): decision=${decision.decision}`);
+    for (const gs of decision.goalStatuses) {
+      ctx.log.info(`  ${gs.id}: ${gs.status}${gs.evidence ? ` — ${squash(gs.evidence, 100)}` : ''}`);
+    }
+    if (decision.nextTask) {
+      ctx.log.info(`  proposed next task: ${decision.nextTask.title} [${decision.nextTask.origin}, role=${decision.nextTask.recommendedRole}]`);
+    }
+    return { exitCode: 0, status: 'done', processed: 0 };
+  }
+
+  // Establish immutable diff-gate baseline for this task set (reset only via reset --all or --baseline).
+  const goalSetState = ctx.store.ensureGoalSetState(ctx.taskSet, initialBase, {
+    forceBaseline: flags.baseline !== undefined,
+    goalsSha256: goalsDoc.sha256,
+    designSha256: manifest.sha256,
+  });
+  ctx.store.updateRun(ctx.runId, {
+    mode: 'goals',
+    goals_sha256: goalsDoc.sha256,
+    design_manifest_sha256: manifest.sha256,
+  });
+
+  let { activeGoals, changeDiff } = syncGoalsToStore(ctx, goalsDoc, manifest.sha256);
+
+  const maxTasks = flags.maxTasks !== undefined ? flags.maxTasks : ctx.config.limits.maxTasksPerRun;
+  if (flags.maxIterations && flags.maxIterations > 0) {
+    ctx.config = { ...ctx.config, ralph: { ...ctx.config.ralph, maxSessionsPerTask: flags.maxIterations } };
+  }
+  const budgetState: LoopBudgetState = { processed: 0, consecutiveFailures: 0, budgetCloseSent: false, maxTasks };
+
+  const currentDesignContext = (role: typeof ctx.config.goals.plannerRole) =>
+    currentDesignContextFor(activeGoals, role);
+
+  const refreshPlanningDocs = () => {
+    goalsDoc = loadGoalsDoc(ctx.paths.goals, { maxBytes: ctx.config.goals.maxGoalsBytes });
+    manifest = buildDesignManifest(ctx.paths, ctx.config, goalsDoc);
+    protectedPaths = computeProtectedPaths(goalsDoc);
+    ctx.protectedPaths = protectedPaths;
+    ctx.exclude = acceptanceExcludes(ctx.paths, protectedPaths);
+    ctx.goal = goalsDoc.intent || `Satisfy all mandatory goals in ${ctx.paths.goals}`;
+    const synced = syncGoalsToStore(ctx, goalsDoc, manifest.sha256);
+    activeGoals = synced.activeGoals;
+    if (synced.changeDiff) changeDiff = synced.changeDiff;
+    ctx.store.updateRun(ctx.runId, { goals_sha256: goalsDoc.sha256, design_manifest_sha256: manifest.sha256 });
+  };
+
+  /** Execute all pending durable review_passes for the current tree BEFORE planning another task. */
+  const drainPendingReviews = async (): Promise<RalphRunResult | undefined> => {
+    const liveNonProtected = worktreeRevision(ctx.paths.root, ctx.exclude)?.tree;
+    const liveCommitTree = commitTreeRevision(ctx.paths.root, ctx.protectedPaths)?.tree;
+    const pending = ctx.store.listReviewPasses({ taskSet: ctx.taskSet, status: 'pending' });
+    for (const pass of pending) {
+      if (liveNonProtected && pass.reviewed_tree_sha !== liveNonProtected) {
+        ctx.store.updateReviewPass(pass.id, { status: 'superseded', summary: 'worktree tree changed before pending review executed' });
+        continue;
+      }
+      const role = pass.pass_kind === 'art_pass' ? ctx.config.goals.artPass.role : ctx.config.goals.codeReview.role;
+      const ran = await executeReviewPass({
+        root: ctx.paths.root,
+        store: ctx.store,
+        config: ctx.config,
+        runSession: runner,
+        pass,
+        goalsDoc,
+        designContext: currentDesignContext(role),
+        commitTreeSha: liveCommitTree ?? pass.reviewed_tree_sha,
+        protectedPaths: ctx.protectedPaths,
+        readOnlyEvidenceMode: evidenceMode(ctx.config, role),
+      });
+      if (!ran.ok) {
+        return haltResult(ctx, { category: 'review_unavailable', reason: `${pass.pass_kind} failed: ${ran.error ?? 'unavailable'}`, taskId: pass.source_task_id ?? undefined }, 3, budgetState.processed);
+      }
+      addEvent(ctx, {
+        taskId: pass.source_task_id ?? undefined,
+        type: pass.pass_kind,
+        level: ran.blockingOpenCount > 0 ? 'warning' : 'info',
+        message: `${pass.pass_kind} #${pass.id} ${ran.pass.verdict} (new=${ran.pass.findings_new}, resolved=${ran.pass.findings_resolved}, blocking=${ran.blockingOpenCount})`,
+      });
+      if (pass.pass_kind === 'code_review') {
+        await slackNotify(ctx, 'codeReview', `Code review ${ran.pass.verdict}: ${pass.source_task_id ?? 'repo'}`, [ran.pass.summary ?? ''], pass.source_task_id ?? undefined);
+      } else {
+        await slackNotify(ctx, 'artPass', `Art pass ${ran.pass.verdict}: ${pass.source_task_id ?? 'repo'}`, [ran.pass.summary ?? ''], pass.source_task_id ?? undefined);
+      }
+    }
+    return undefined;
+  };
+
+  // ── Step 0a: Unfinished synthesized tasks (finalizing reconciliation, --replan, stale-plan check, resume) ──
+  const allGoalTasks = ctx.store.listTasks(ctx.taskSet, { modeScope: 'goals' }).filter((t) => !t.parent_id);
+  const unfinished = allGoalTasks.filter((t) => !['done', 'accepted', 'superseded'].includes(t.status));
+
+  for (const ut of unfinished) {
+    const utPreProtected = parsePersistedSnapshot(ut.pre_protected_snapshot_json);
+    const recoveryProtected = unionProtectedPaths(ctx.protectedPaths, utPreProtected);
+
+    // 1. Crash reconciliation for Git-committed / DB-unfinalized task (`status === 'finalizing'`).
+    if (ut.status === 'finalizing' && ut.finalizing_tree_sha) {
+      const headTree = git(ctx.paths.root, ['rev-parse', 'HEAD^{tree}']).stdout;
+      if (headTree === ut.finalizing_tree_sha) {
+        // Sync index atomically preserving staged protected edits (in case crash occurred between update-ref and index swap).
+        if (recoveryProtected.length) {
+          const swap = atomicReplaceIndexPreserving(ctx.paths.root, ut.finalizing_tree_sha, recoveryProtected, { runId: ctx.runId });
+          if (!swap.ok) {
+            return haltResult(ctx, { category: 'git', reason: `could not atomically sync index during finalizing recovery: ${swap.error}`, taskId: ut.id }, 3, 0);
+          }
+        }
+        const effectiveSha = headSha(ctx.paths.root) ?? null;
+        const nonProt = ut.finalizing_non_protected_tree_sha ?? worktreeRevision(ctx.paths.root, ctx.exclude)?.tree ?? ut.finalizing_tree_sha;
+        const completedCount = allGoalTasks.filter((t) => ['done', 'accepted'].includes(t.status)).length + 1;
+        const changed = changedFilesSince(ctx.paths.root, ut.base_sha ?? EMPTY_TREE_SHA, ctx.exclude);
+        ctx.store.transaction(() => {
+          ctx.store.updateTask(ut.id, ctx.taskSet, {
+            status: 'done',
+            ...(effectiveSha ? { final_commit_sha: effectiveSha } : {}),
+            final_commit_tree_sha: ut.finalizing_tree_sha,
+            final_non_protected_tree_sha: nonProt,
+            finalizing_tree_sha: null,
+            finalizing_non_protected_tree_sha: null,
+            summary: 'done (reconciled after finalizing crash)',
+          });
+          enqueuePostTaskReviewsInTx({
+            store: ctx.store,
+            config: ctx.config,
+            runId: ctx.runId,
+            taskSet: ctx.taskSet,
+            cycleNum: ut.cycle_num ?? completedCount,
+            tasksCompletedCount: completedCount,
+            sourceTaskId: ut.id,
+            baseSha: ut.base_sha ?? EMPTY_TREE_SHA,
+            reviewedTreeSha: nonProt,
+            goalsSha256: ut.planning_goals_sha256 ?? goalsDoc.sha256,
+            designManifestSha256: ut.planning_design_sha256 ?? manifest.sha256,
+            changedFiles: changed,
+            targetGoalIds: ut.goalIds,
+            activeGoals,
+          });
+        });
+        addEvent(ctx, { taskId: ut.id, type: 'status', message: `reconciled Git-committed finalizing task ${ut.id} -> done + enqueued reviews` });
+        continue;
+      }
+      // Git commit had not landed yet; downgrade to `reviewing` for normal resumption/replan.
+      ctx.store.updateTask(ut.id, ctx.taskSet, { status: 'reviewing' });
+    }
+
+    // 2. Explicit operator recovery via `--replan`: supersede unfinished task & safely restore non-protected code.
+    if (flags.replan) {
+      const dirtyNonProt = nonProtectedDirtyFiles(ctx.paths.root, recoveryProtected);
+      if (dirtyNonProt.length) {
+        if (!ut.pre_task_ref || (ut.branch && currentBranch(ctx.paths.root) !== ut.branch)) {
+          throw new UsageError(
+            `--replan cannot safely restore dirty non-protected files for ${ut.id} (${dirtyNonProt.slice(0, 5).join(', ')}): missing pre_task_ref or branch changed. Clean or commit non-protected files manually and retry.`,
+            4,
+          );
+        }
+        const saved = createCheckpoint(ctx.paths.root, ut.id, `replan-${stamp()}`, { preserveHeadFor: recoveryProtected });
+        if (!saved) throw new UsageError(`--replan could not checkpoint dirty non-protected code for ${ut.id}`, 4);
+        const restored = restoreCheckpoint(ctx.paths.root, ut.pre_task_ref, saved, ut.branch ?? undefined, {
+          skipPaths: recoveryProtected,
+          allowProtectedDrift: true,
+          preProtectedSnapshot: utPreProtected,
+          runId: ctx.runId,
+        });
+        if (!restored) {
+          throw new UsageError(`--replan could not safely restore ${ut.pre_task_ref} (dirty non-protected code saved at ${saved.ref}); inspect worktree manually`, 4);
+        }
+        ctx.store.addNote({
+          taskSet: ctx.taskSet,
+          taskId: ut.id,
+          category: 'handoff',
+          title: `Replan superseded ${ut.id}`,
+          content: `Operator invoked --replan; non-protected work saved to ${saved.ref} and restored to ${ut.pre_task_ref} while preserving protected planning docs.`,
+          tags: ['replan'],
+          importance: 3,
+        });
+      }
+      ctx.store.updateTask(ut.id, ctx.taskSet, { status: 'superseded', summary: 'superseded by --replan' });
+      addEvent(ctx, { taskId: ut.id, type: 'status', message: `superseded unfinished task ${ut.id} via --replan` });
+      continue;
+    }
+
+    // 3. Stale synthesized plan invalidation when requirements changed without --replan.
+    const reqChanged = (ut.planning_goals_sha256 && ut.planning_goals_sha256 !== goalsDoc.sha256)
+      || (ut.planning_design_sha256 && ut.planning_design_sha256 !== manifest.sha256);
+    if (reqChanged) {
+      const dirtyNonProt = nonProtectedDirtyFiles(ctx.paths.root, recoveryProtected);
+      if (ut.status === 'pending' && dirtyNonProt.length === 0) {
+        ctx.store.updateTask(ut.id, ctx.taskSet, { status: 'superseded', summary: 'superseded automatically: requirements changed before execution' });
+        addEvent(ctx, { taskId: ut.id, type: 'goals_changed', message: `superseded stale pending task ${ut.id} because GOALS.md/design docs changed` });
+        continue;
+      }
+      const msg = `stale_plan_requirements_changed: unfinished task ${ut.id} (${ut.status}) was synthesized against older GOALS.md/design docs. Run \`symphony run --replan\` to supersede ${ut.id} while keeping doc edits, or revert doc edits before resuming.`;
+      addEvent(ctx, { taskId: ut.id, type: 'blocked', level: 'error', message: msg });
+      return { exitCode: 2, status: 'error', processed: 0, reason: msg };
+    }
+
+    // 4. Held blocked/failed task without --retry stops cleanly when onBlocked=stop.
+    if ((ut.status === 'blocked' || ut.status === 'failed') && !flags.retry) {
+      if (ctx.config.execution.onBlocked === 'stop') {
+        return { exitCode: 2, status: 'error', processed: 0, reason: `task ${ut.id} is ${ut.status} (use --retry or --replan)` };
+      }
+      continue;
+    }
+
+    // 5. Resume unfinished `D{nn}` cleanly (respecting task/cycle limits).
+    if ((effectiveMaxCycles > 0 && budgetState.processed >= effectiveMaxCycles)
+      || (maxTasks > 0 && budgetState.processed >= maxTasks)) {
+      break;
+    }
+    const resumeCtrl = await checkLoopControlsAndBudgets(ctx, budgetState, { nextTaskId: ut.id, enforceMaxTasks: false });
+    if (resumeCtrl) return resumeCtrl;
+
+    const resumedTask = toDynamicTaskObject(ut);
+    if (ut.spec_markdown) ctx.taskBodies.set(ut.id, ut.spec_markdown);
+    const verifyPlan = resolveGoalVerifyPlan(ctx.config, ctx.paths.root, { goalsDoc, verifyProfiles: ut.verifyProfiles });
+    const completedSoFar = ctx.store.listTasks(ctx.taskSet, { modeScope: 'goals' }).filter((t) => !t.parent_id && ['done', 'accepted'].includes(t.status)).length;
+    const outcome = await runTask(ctx, resumedTask, {
+      preReviewMode: ctx.config.goals.preReviewMode,
+      verifyPlan,
+      onFinalizeInTx: (info) => {
+        const changed = changedFilesSince(ctx.paths.root, info.baseSha, ctx.exclude);
+        enqueuePostTaskReviewsInTx({
+          store: ctx.store,
+          config: ctx.config,
+          runId: ctx.runId,
+          taskSet: ctx.taskSet,
+          cycleNum: ut.cycle_num ?? completedSoFar + 1,
+          tasksCompletedCount: completedSoFar + 1,
+          sourceTaskId: ut.id,
+          baseSha: info.baseSha,
+          reviewedTreeSha: info.nonProtectedTreeSha,
+          goalsSha256: goalsDoc.sha256,
+          designManifestSha256: manifest.sha256,
+          changedFiles: changed,
+          targetGoalIds: ut.goalIds,
+          activeGoals,
+        });
+      },
+    });
+    const terminal = await finalizeTaskOutcome(ctx, resumedTask, outcome, budgetState);
+    if (terminal) return terminal;
+    if ((effectiveMaxCycles > 0 && budgetState.processed >= effectiveMaxCycles)
+      || (maxTasks > 0 && budgetState.processed >= maxTasks)) {
+      break;
+    }
+  }
+
+  // ── Step 0b: Complete all outstanding pending durable review_passes BEFORE Gap Analysis ──
+  const revHalt = await drainPendingReviews();
+  if (revHalt) return revHalt;
+
+  // ── Step 0c: Optional Cycle 1 Baseline Verify (non-fatal evidence) ──────────
+  let baselineVerifySummary: string | undefined;
+  let lastPassingGatesCount = 0;
+  if (ctx.config.goals.baselineVerifyOnStart) {
+    const basePlan = resolveGoalVerifyPlan(ctx.config, ctx.paths.root, { goalsDoc });
+    if (basePlan.baseline.length) {
+      const lines: string[] = [];
+      for (const step of basePlan.baseline) {
+        const r = await runVerify(ctx.paths.root, step.command, Math.max(1000, Math.round(step.timeoutMin * 60_000)));
+        if (r.ok) lastPassingGatesCount += 1;
+        lines.push(`[${step.label}] ${step.command}: ${r.ok ? 'pass' : `fail (exit ${r.code ?? 'none'})`}${r.output ? ` — ${squash(r.output, 240)}` : ''}`);
+      }
+      baselineVerifySummary = lines.join('\n');
+    } else {
+      baselineVerifySummary = 'No verify command configured or inferred yet (greenfield / unconfigured baseline).';
+    }
+  }
+
+  // ── Convergence tracking state ──────────────────────────────────────────────
+  let assessmentNum = 0;
+  let tasksExecuted = budgetState.processed;
+  let consecutiveStopAttempts = 0;
+  let totalStopAttempts = 0;
+  let stopRejections = 0;
+  let consecutiveReviewFixCycles = 0;
+  let noProgressStreak = 0;
+  let previousProgress: ProgressVector | undefined;
+  let taskExecutedSinceLastAssessment = false;
+  let lastTaskExecutedInfo: { gapKey: string; goalIds: string[]; role: string } | undefined;
+  const gapRepeatCounts = new Map<string, number>();
+  const visitedTrees = new Set<string>();
+  const startTree = worktreeRevision(ctx.paths.root, ctx.exclude)?.tree;
+  if (startTree) visitedTrees.add(startTree);
+
+  // Global belt-and-suspenders safety cap on assessments.
+  const hardAssessmentCap = effectiveMaxCycles > 0
+    ? effectiveMaxCycles * 2 + Math.max(2, ctx.config.goals.maxStopAttemptsPerRun) + 6
+    : 500;
+
+  for (;;) {
+    refreshPlanningDocs();
+    const ctrlStop = await checkLoopControlsAndBudgets(ctx, budgetState, { enforceMaxTasks: false });
+    if (ctrlStop) return ctrlStop;
+
+    assessmentNum += 1;
+    if (assessmentNum > hardAssessmentCap) {
+      return { exitCode: 2, status: 'error', processed: budgetState.processed, reason: `hard assessment ceiling (${hardAssessmentCap}) reached without convergence` };
+    }
+
+    const finalAssessment = (effectiveMaxCycles > 0 && tasksExecuted >= effectiveMaxCycles)
+      || (maxTasks > 0 && tasksExecuted >= maxTasks);
+
+    const allGoalTasksNow = ctx.store.listTasks(ctx.taskSet, { modeScope: 'goals' }).filter((t) => !t.parent_id);
+    const openFindings = ctx.store.listReviewFindings({ taskSet: ctx.taskSet, status: 'open' });
+    const recentReviews = ctx.store.listReviewPasses({ taskSet: ctx.taskSet, limit: 15 });
+    const globalSteerRows = ctx.store.pendingSteering(ctx.taskSet, GLOBAL_STEERING_KEY);
+    const goalSteerRows = activeGoals.map((g) => ({
+      goalId: g.id,
+      rows: ctx.store.pendingSteering(ctx.taskSet, g.id),
+    }));
+
+    const contextPack = buildContextPack({
+      store: ctx.store,
+      taskSet: ctx.taskSet,
+      budgetChars: ctx.config.context.memoryBudgetChars,
+      maxNotes: ctx.config.context.maxNotesPerSession,
+      goal: ctx.goal,
+      ...(ctx.config.context.repoMap ? { repoMap: buildRepoMap(ctx.paths.root) } : {}),
+    });
+
+    const gapPrompt = buildGapAnalysisPrompt({
+      assessmentNum,
+      tasksExecuted,
+      maxCycles: effectiveMaxCycles,
+      finalAssessment,
+      goalsDoc,
+      activeGoals,
+      designContext: currentDesignContext(ctx.config.goals.plannerRole),
+      repoMap: ctx.config.context.repoMap ? buildRepoMap(ctx.paths.root) : '',
+      gitLog: git(ctx.paths.root, ['log', '-n', '15', '--oneline']).stdout,
+      gitStatus: git(ctx.paths.root, ['status', '--short']).stdout,
+      baselineVerifySummary,
+      completedTasks: allGoalTasksNow,
+      recentReviews,
+      openFindings,
+      contextPack,
+      globalSteering: globalSteerRows.map((s) => `${s.author ? `${s.author}: ` : ''}${s.note}`).join('\n'),
+      goalSteering: goalSteerRows.map((gs) => ({ goalId: gs.goalId, notes: gs.rows.map((s) => `${s.author ? `${s.author}: ` : ''}${s.note}`) })),
+      goalsChangeDiff: changeDiff,
+      allowedVerifyProfiles: ctx.config.verify.profiles,
+      consecutiveReviewFixCycles,
+      maxReviewFixCycles: ctx.config.goals.maxReviewFixCycles,
+      readOnlyEvidenceMode: evidenceMode(ctx.config, ctx.config.goals.plannerRole),
+    });
+    changeDiff = undefined;
+
+    const gapRes = await runLiveGapAnalysis({
+      config: ctx.config,
+      runSession: runner,
+      prompt: gapPrompt,
+      validationCtx: {
+        activeGoals,
+        allowedVerifyProfiles: Object.keys(ctx.config.verify.profiles),
+        openFindingKeys: new Set(openFindings.map((f) => f.finding_key)),
+      },
+      taskId: `gap_${assessmentNum}`,
+    });
+    if (!gapRes.ok || !gapRes.response) {
+      return haltResult(ctx, { category: 'planner_unavailable', reason: gapRes.error ?? 'Live Gap Analysis unavailable' }, 3, budgetState.processed);
+    }
+
+    const decision = gapRes.response;
+    const currentTree = worktreeRevision(ctx.paths.root, ctx.exclude)?.tree ?? null;
+    const currentHead = headSha(ctx.paths.root) ?? null;
+
+    // Persist validated 1:1 goal statuses and assessment row atomically (and consume steering).
+    let assessmentRowId = 0;
+    ctx.store.transaction(() => {
+      for (const gs of decision.goalStatuses) {
+        ctx.store.updateGoalStatus(gs.id, ctx.taskSet, {
+          status: gs.status,
+          evidenceSummary: gs.evidence || null,
+          remainingSummary: gs.remaining || null,
+          lastAssessedCycle: assessmentNum,
+        });
+      }
+      const row = ctx.store.recordGapAssessment({
+        runId: ctx.runId,
+        taskSet: ctx.taskSet,
+        assessmentNum,
+        tasksExecuted,
+        headSha: currentHead,
+        treeSha: currentTree,
+        goalsSha256: goalsDoc.sha256,
+        designManifestSha256: manifest.sha256,
+        decision: decision.decision,
+        rationale: decision.rationale,
+        goalSnapshot: decision.goalStatuses,
+        gaps: decision.gaps,
+        lookahead: decision.lookahead,
+      });
+      assessmentRowId = row.id;
+      const consumedIds = [...globalSteerRows.map((r) => r.id), ...goalSteerRows.flatMap((g) => g.rows.map((r) => r.id))];
+      if (consumedIds.length) ctx.store.consumeSteering(consumedIds);
+    });
+
+    activeGoals = ctx.store.listGoals(ctx.taskSet);
+    addEvent(ctx, {
+      type: 'gap_analysis',
+      message: `Assessment #${assessmentNum}: ${decision.decision}${decision.nextTask ? ` -> "${decision.nextTask.title}" (${decision.nextTask.origin})` : ''} — ${squash(decision.rationale, 180)}`,
+    });
+    await slackNotify(ctx, 'gapAnalysis', `Gap analysis #${assessmentNum}: ${decision.decision}`, [decision.rationale]);
+
+    // ── Branch 1: BLOCKED ────────────────────────────────────────────────────
+    if (decision.decision === 'blocked') {
+      const reason = decision.blockReason || decision.rationale;
+      ctx.store.addDecision({ taskSet: ctx.taskSet, kind: 'gap_decision', summary: 'Gap Analysis returned BLOCKED', rationale: squash(reason, 500) });
+      addEvent(ctx, { type: 'blocked', level: 'error', message: `Goal run blocked by Gap Analysis: ${squash(reason, 300)}` });
+      await slackNotify(ctx, 'taskBlocked', 'Goal run blocked', [reason]);
+      return { exitCode: 2, status: 'error', processed: budgetState.processed, reason };
+    }
+
+    // ── Branch 2: GOALS_MET -> Multi-Gate Stop Protocol ──────────────────────
+    if (decision.decision === 'goals_met') {
+      const stopRes = await runStopProtocol({
+        ctx,
+        runner,
+        assessmentId: assessmentRowId,
+        cycleNum: Math.max(1, tasksExecuted),
+        tasksExecuted,
+        maxCycles: effectiveMaxCycles,
+        goalsDoc,
+        designSha256: manifest.sha256,
+        designContext: currentDesignContext(ctx.config.goals.stopAuditRole),
+        activeGoals,
+        assessment: decision,
+        goalSetBaseSha: goalSetState.base_sha,
+        completedTasks: ctx.store.listTasks(ctx.taskSet, { modeScope: 'goals' }).filter((t) => !t.parent_id && ['done', 'accepted'].includes(t.status)),
+      });
+      lastPassingGatesCount = Math.max(lastPassingGatesCount, stopRes.passingGatesCount);
+      ctx.store.updateGapAssessment(assessmentRowId, {
+        verify_status: stopRes.verifyStatus,
+        ...(stopRes.stopAuditVerdict ? { stop_audit_verdict: stopRes.stopAuditVerdict } : {}),
+        ...(stopRes.stopAuditFeedback ? { stop_audit_feedback: stopRes.stopAuditFeedback } : {}),
+      });
+
+      if (stopRes.outcome === 'approved') {
+        return { exitCode: 0, status: 'done', processed: budgetState.processed, reason: stopRes.reason };
+      }
+      if (stopRes.outcome === 'halted') {
+        return haltResult(ctx, stopRes.halt!, 3, budgetState.processed);
+      }
+      if (stopRes.outcome === 'blocked') {
+        addEvent(ctx, { type: 'blocked', level: 'error', message: stopRes.reason });
+        return { exitCode: 2, status: 'error', processed: budgetState.processed, reason: stopRes.reason };
+      }
+
+      // Downgraded GOALS_MET -> CONTINUE: enforce independent stop-attempt ceilings!
+      consecutiveStopAttempts += 1;
+      totalStopAttempts += 1;
+      if (stopRes.advisorRejected) stopRejections += 1;
+
+      if (ctx.config.goals.maxStopRejections > 0 && stopRejections > ctx.config.goals.maxStopRejections) {
+        const msg = `Advisor Stop Audit rejected GOALS_MET ${stopRejections} time(s) (exceeded maxStopRejections=${ctx.config.goals.maxStopRejections}): ${stopRes.reason}`;
+        addEvent(ctx, { type: 'blocked', level: 'error', message: msg });
+        return { exitCode: 2, status: 'error', processed: budgetState.processed, reason: msg };
+      }
+      if (ctx.config.goals.maxConsecutiveStopAttempts > 0 && consecutiveStopAttempts >= ctx.config.goals.maxConsecutiveStopAttempts) {
+        const msg = `maxConsecutiveStopAttempts (${ctx.config.goals.maxConsecutiveStopAttempts}) reached without an intervening task: ${stopRes.reason}`;
+        addEvent(ctx, { type: 'blocked', level: 'error', message: msg });
+        return { exitCode: 2, status: 'error', processed: budgetState.processed, reason: msg };
+      }
+      if (ctx.config.goals.maxStopAttemptsPerRun > 0 && totalStopAttempts >= ctx.config.goals.maxStopAttemptsPerRun) {
+        const msg = `maxStopAttemptsPerRun (${ctx.config.goals.maxStopAttemptsPerRun}) reached: ${stopRes.reason}`;
+        addEvent(ctx, { type: 'blocked', level: 'error', message: msg });
+        return { exitCode: 2, status: 'error', processed: budgetState.processed, reason: msg };
+      }
+      if (finalAssessment) {
+        const msg = `final stop verification after last permitted task (${tasksExecuted}) did not pass: ${stopRes.reason}`;
+        return ctx.config.goals.onMaxCycles === 'pause'
+          ? { exitCode: 0, status: 'paused', processed: budgetState.processed, reason: msg }
+          : { exitCode: 2, status: 'error', processed: budgetState.processed, reason: msg };
+      }
+      addEvent(ctx, { type: 'status', level: 'warning', message: `GOALS_MET downgraded to CONTINUE (attempt ${consecutiveStopAttempts}/${ctx.config.goals.maxConsecutiveStopAttempts}): ${squash(stopRes.reason, 220)}` });
+      continue;
+    }
+
+    // ── Branch 3: NEXT_TASK ──────────────────────────────────────────────────
+    // Evaluate Semantic Progress Vector ONLY AFTER the validated Gap Analysis has refreshed `goals`!
+    const blockingKeysNow = openBlockingFindings(ctx.store, ctx.taskSet, ctx.config).map((f) => `${f.pass_kind}:${f.finding_key}`);
+    const currentProgress = computeProgressVector(activeGoals, blockingKeysNow, lastPassingGatesCount);
+    ctx.store.updateGapAssessment(assessmentRowId, { progress_vector_json: JSON.stringify(currentProgress) });
+
+    if (taskExecutedSinceLastAssessment && previousProgress) {
+      const improved = hasSemanticProgress(previousProgress, currentProgress);
+      if (improved) {
+        noProgressStreak = 0;
+        if (lastTaskExecutedInfo) gapRepeatCounts.delete(lastTaskExecutedInfo.gapKey);
+      } else {
+        noProgressStreak += 1;
+        if (ctx.config.goals.maxNoProgressCycles > 0 && noProgressStreak >= ctx.config.goals.maxNoProgressCycles) {
+          const msg = `no_measurable_progress: ${noProgressStreak} consecutive completed task(s) produced zero improvement in goals, blocking findings, or passing gates`;
+          addEvent(ctx, { type: 'blocked', level: 'error', message: msg });
+          return { exitCode: 2, status: 'error', processed: budgetState.processed, reason: msg };
+        }
+      }
+    }
+    previousProgress = currentProgress;
+    taskExecutedSinceLastAssessment = false;
+
+    // Task execution caps (checked AFTER the mandatory final Gap Assessment!).
+    if (effectiveMaxCycles > 0 && tasksExecuted >= effectiveMaxCycles) {
+      const msg = `goals.maxCycles (${effectiveMaxCycles}) exhausted with unmet work remaining: ${decision.nextTask?.title ?? decision.rationale}`;
+      addEvent(ctx, { type: ctx.config.goals.onMaxCycles === 'pause' ? 'status' : 'blocked', level: ctx.config.goals.onMaxCycles === 'pause' ? 'warning' : 'error', message: msg });
+      return ctx.config.goals.onMaxCycles === 'pause'
+        ? { exitCode: 0, status: 'paused', processed: budgetState.processed, reason: msg }
+        : { exitCode: 2, status: 'error', processed: budgetState.processed, reason: msg };
+    }
+    if (maxTasks > 0 && tasksExecuted >= maxTasks) {
+      return { exitCode: 0, status: 'paused', processed: budgetState.processed, reason: `maxTasksPerRun (${maxTasks}) reached` };
+    }
+
+    const next = decision.nextTask!;
+    const isReviewFix = next.origin === 'code_review' || next.origin === 'art_pass';
+    if (isReviewFix && ctx.config.goals.maxReviewFixCycles > 0 && consecutiveReviewFixCycles >= ctx.config.goals.maxReviewFixCycles) {
+      const msg = `maxReviewFixCycles (${ctx.config.goals.maxReviewFixCycles}) reached without advancing a primary goal; parking for human triage`;
+      addEvent(ctx, { type: 'blocked', level: 'error', message: msg });
+      return { exitCode: 2, status: 'error', processed: budgetState.processed, reason: msg };
+    }
+
+    // Same-gap repeat anti-oscillation check (using freshly updated progress).
+    let assignedRole = next.recommendedRole;
+    const prevRepeats = gapRepeatCounts.get(next.gapKey) ?? 0;
+    if (ctx.config.goals.maxSameGapRepeats > 0 && prevRepeats >= ctx.config.goals.maxSameGapRepeats) {
+      if (assignedRole !== 'escalation' && prevRepeats === ctx.config.goals.maxSameGapRepeats) {
+        assignedRole = 'escalation';
+        addEvent(ctx, { type: 'warning', level: 'warning', message: `gap "${next.gapKey}" repeated ${prevRepeats} time(s); escalating role to "escalation"` });
+      } else {
+        const msg = `maxSameGapRepeats (${ctx.config.goals.maxSameGapRepeats}) exceeded for gap "${next.gapKey}" without advancing target goals or findings`;
+        addEvent(ctx, { type: 'blocked', level: 'error', message: msg });
+        return { exitCode: 2, status: 'error', processed: budgetState.processed, reason: msg };
+      }
+    }
+    gapRepeatCounts.set(next.gapKey, prevRepeats + 1);
+
+    // Materialize synthesized task D{nn} in SQLite + gitignored `.symphony/runs/tasks/D{nn}.md`.
+    const taskId = ctx.store.nextDynamicTaskId(ctx.taskSet);
+    const cycleNum = tasksExecuted + 1;
+    const taskRow = ctx.store.upsertTask({
+      id: taskId,
+      taskSet: ctx.taskSet,
+      modeScope: 'goals',
+      origin: next.origin,
+      goalIds: next.goalIds,
+      specMarkdown: next.specMarkdown,
+      verifyProfiles: next.verifyProfiles,
+      cycleNum,
+      gapKey: next.gapKey,
+      planningGoalsSha256: goalsDoc.sha256,
+      planningDesignSha256: manifest.sha256,
+      title: next.title,
+      phase: 'Goals',
+      sortOrder: cycleNum,
+      status: 'pending',
+      assignedRole,
+    });
+    ctx.store.updateGapAssessment(assessmentRowId, { selected_task_id: taskId });
+    ctx.taskBodies.set(taskId, next.specMarkdown);
+    try {
+      const archiveDir = join(ctx.paths.runs, 'tasks');
+      ensureDir(archiveDir);
+      const header = `---\nid: ${taskId}\norigin: ${next.origin}\ngoals: [${next.goalIds.join(', ')}]\ngapKey: ${next.gapKey}\nrole: ${assignedRole}\ncycle: ${cycleNum}\n---\n# ${taskId} — ${next.title}\n\n`;
+      atomicWriteSync(join(archiveDir, `${taskId}.md`), `${header}${next.specMarkdown}\n`);
+    } catch { /* non-fatal archive write */ }
+
+    const dynTask = toDynamicTaskObject(taskRow);
+    const verifyPlan = resolveGoalVerifyPlan(ctx.config, ctx.paths.root, { goalsDoc, verifyProfiles: next.verifyProfiles });
+
+    ctx.store.updateRun(ctx.runId, { current_task_id: taskId });
+    await slackNotify(ctx, 'taskStart', `Starting ${taskId} — ${next.title}`, [`origin=${next.origin}`, `goals=${next.goalIds.join(',') || '-'}`], taskId);
+
+    const treeBeforeTask = worktreeRevision(ctx.paths.root, ctx.exclude)?.tree;
+    const outcome = await runTask(ctx, dynTask, {
+      preReviewMode: ctx.config.goals.preReviewMode,
+      verifyPlan,
+      suggestedChecks: next.suggestedChecks,
+      onFinalizeInTx: (info) => {
+        const changed = changedFilesSince(ctx.paths.root, info.baseSha, ctx.exclude);
+        const completedCount = ctx.store.listTasks(ctx.taskSet, { modeScope: 'goals' }).filter((t) => !t.parent_id && ['done', 'accepted'].includes(t.status)).length;
+        enqueuePostTaskReviewsInTx({
+          store: ctx.store,
+          config: ctx.config,
+          runId: ctx.runId,
+          taskSet: ctx.taskSet,
+          cycleNum,
+          tasksCompletedCount: completedCount,
+          sourceTaskId: taskId,
+          baseSha: info.baseSha,
+          reviewedTreeSha: info.nonProtectedTreeSha,
+          goalsSha256: goalsDoc.sha256,
+          designManifestSha256: manifest.sha256,
+          changedFiles: changed,
+          targetGoalIds: next.goalIds,
+          activeGoals,
+        });
+      },
+    });
+
+    const terminal = await finalizeTaskOutcome(ctx, dynTask, outcome, budgetState);
+    if (terminal) return terminal;
+
+    // Count ALL executed tasks (done, blocked, failed, plus resumed tasks) toward both maxCycles and maxTasks!
+    tasksExecuted = budgetState.processed;
+    consecutiveStopAttempts = 0;
+    taskExecutedSinceLastAssessment = true;
+    lastTaskExecutedInfo = { gapKey: next.gapKey, goalIds: next.goalIds, role: assignedRole };
+    consecutiveReviewFixCycles = isReviewFix ? consecutiveReviewFixCycles + 1 : 0;
+
+    if (outcome.kind === 'done') {
+      if (verifyPlan.all.length > 0) lastPassingGatesCount = Math.max(lastPassingGatesCount, verifyPlan.baseline.length);
+
+      // Immediate post-commit visited-tree oscillation detection (A -> B -> A revert).
+      // A clean/no-op task (`landedTree === treeBeforeTask`) is not an A->B->A revert; unproductive
+      // no-op loops are bounded by post-assessment `maxNoProgressCycles` and `maxSameGapRepeats`.
+      const landedTree = outcome.nonProtectedTreeSha;
+      if (landedTree) {
+        if (treeBeforeTask && landedTree !== treeBeforeTask && visitedTrees.has(landedTree)) {
+          const msg = `oscillation_detected: task ${taskId} reverted to non-protected tree ${landedTree.slice(0, 12)} already visited in an earlier cycle`;
+          addEvent(ctx, { taskId, type: 'blocked', level: 'error', message: msg });
+          return { exitCode: 2, status: 'error', processed: budgetState.processed, reason: msg };
+        }
+        visitedTrees.add(landedTree);
+      }
+
+      // Execute the atomically-enqueued post-task Code Review & Art Pass before the next Gap Analysis.
+      const revHalt = await drainPendingReviews();
+      if (revHalt) return revHalt;
+    }
+  }
+}

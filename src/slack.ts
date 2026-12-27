@@ -16,7 +16,11 @@ export type SlackEvent =
   | 'budgetClose'
   | 'budgetExceeded'
   | 'halt'
-  | 'runEnd';
+  | 'runEnd'
+  | 'gapAnalysis'
+  | 'codeReview'
+  | 'artPass'
+  | 'goalsMet';
 
 const API_BASE = 'https://slack.com/api';
 
@@ -35,6 +39,10 @@ const EMOJI: Record<SlackEvent, string> = {
   budgetExceeded: ':money_with_wings:',
   halt: ':octagonal_sign:',
   runEnd: ':checkered_flag:',
+  gapAnalysis: ':compass:',
+  codeReview: ':mag:',
+  artPass: ':art:',
+  goalsMet: ':trophy:',
 };
 
 /** Upper bound on list pages walked when resolving a `#channel` or `@user` name. */

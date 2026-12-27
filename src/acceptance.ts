@@ -119,6 +119,9 @@ export interface GateResult {
   /** metric: every measured sample value. */
   samples?: number[];
   details?: string;
+  /** Goals-mode requirement hashes bound to this gate result. */
+  goalsSha256?: string;
+  designManifestSha256?: string;
 }
 
 export interface CriterionDecision {
@@ -388,7 +391,12 @@ interface StoredGateEnvelope {
 }
 
 /** Append one immutable gate result to SQLite (`gate_results`). */
-export function appendGateResult(paths: Paths, taskId: string, result: GateResult, opts: { store?: SymphonyStore; taskSet?: string } = {}): void {
+export function appendGateResult(
+  paths: Paths,
+  taskId: string,
+  result: GateResult,
+  opts: { store?: SymphonyStore; taskSet?: string; goalsSha256?: string; designManifestSha256?: string } = {},
+): void {
   const envelope: StoredGateEnvelope = {
     evidence: result.evidence,
     ...(result.command !== undefined ? { command: result.command } : {}),
@@ -410,6 +418,8 @@ export function appendGateResult(paths: Paths, taskId: string, result: GateResul
       status: result.status,
       revisionTree: result.revision.tree,
       evidence_json: JSON.stringify(envelope),
+      goalsSha256: opts.goalsSha256 ?? null,
+      designManifestSha256: opts.designManifestSha256 ?? null,
       createdAt: result.createdAt,
     });
   });
@@ -438,6 +448,8 @@ function rowToGateResult(row: ReturnType<SymphonyStore['listGateResults']>[numbe
     ...(env.value !== undefined ? { value: env.value } : {}),
     ...(env.samples !== undefined ? { samples: env.samples } : {}),
     ...(env.details !== undefined ? { details: env.details } : {}),
+    ...(row.goals_sha256 ? { goalsSha256: row.goals_sha256 } : {}),
+    ...(row.design_manifest_sha256 ? { designManifestSha256: row.design_manifest_sha256 } : {}),
   };
 }
 
@@ -458,8 +470,8 @@ export function readGateResults(paths: Paths, taskId: string, opts: { store?: Sy
  * Kept here (rather than in the runner) so the approval command and the gate engine compute exactly
  * the same revision.
  */
-export function acceptanceExcludes(paths: Paths): string[] {
-  return [
+export function acceptanceExcludes(paths: Paths, extra: string[] = []): string[] {
+  return [...new Set([
     rel(paths.root, paths.roadmap),
     rel(paths.root, paths.progress),
     rel(paths.root, paths.progressDir),
@@ -467,7 +479,8 @@ export function acceptanceExcludes(paths: Paths): string[] {
     rel(paths.root, paths.logsDir),
     rel(paths.root, paths.index),
     rel(paths.root, paths.stop),
-  ].filter(Boolean);
+    ...extra,
+  ].filter(Boolean))];
 }
 
 export function visualArtifactDir(paths: Paths, taskId: string): string {
@@ -488,10 +501,13 @@ export interface ApprovalRecord {
   criterionId: string;
   approver: string;
   at: string;
-  /** Worktree tree hash the human approved. */
+  /** Worktree tree hash the human approved (non-protected tree in goals mode). */
   revision: string;
   /** Hash of the non-human gate evidence at that revision. */
   evidenceHash: string;
+  /** Goals-mode requirement bindings: invalidates approval when GOALS.md or docs/design/** change. */
+  goalsSha256?: string;
+  designManifestSha256?: string;
   note?: string;
 }
 
@@ -503,6 +519,8 @@ export function readApprovals(paths: Paths, taskId: string, opts: { store?: Symp
     at: row.created_at,
     revision: row.revision_tree,
     evidenceHash: row.evidence_hash,
+    ...(row.goals_sha256 ? { goalsSha256: row.goals_sha256 } : {}),
+    ...(row.design_manifest_sha256 ? { designManifestSha256: row.design_manifest_sha256 } : {}),
     ...(row.note ? { note: row.note } : {}),
   })));
 }
@@ -516,6 +534,8 @@ export function appendApproval(paths: Paths, approval: ApprovalRecord, opts: { s
       approver: approval.approver,
       revisionTree: approval.revision,
       evidenceHash: approval.evidenceHash,
+      goalsSha256: approval.goalsSha256 ?? null,
+      designManifestSha256: approval.designManifestSha256 ?? null,
       note: approval.note ?? null,
       createdAt: approval.at,
     });
@@ -525,21 +545,28 @@ export function appendApproval(paths: Paths, approval: ApprovalRecord, opts: { s
 
 /**
  * Hash the non-human gate evidence supporting one criterion at one revision. Human approvals bind to
- * this value, so a different gate outcome (or a different worktree) requires a new approval. Gate
- * kinds, statuses and commands are used rather than raw output bytes: verify/test output often
- * contains timings, which would invalidate an approval on every harmless re-run.
+ * this value, so a different gate outcome (or a different worktree or requirement hash in goals mode)
+ * requires a new approval.
  */
 export function criterionEvidenceHash(
   criterion: AcceptanceCriterion,
   results: readonly GateResult[],
   revisionTree: string,
+  reqHashes?: { goalsSha256?: string; designManifestSha256?: string },
 ): string {
   const evidence = results
     .filter((r) => r.criterionId === criterion.id && r.gate !== 'human' && r.revision.tree === revisionTree)
     .map((r) => ({ gate: r.gate, status: r.status, command: r.command ?? '' }))
     .sort((a, b) => `${a.gate}\0${a.command}`.localeCompare(`${b.gate}\0${b.command}`));
   return createHash('sha256')
-    .update(JSON.stringify({ criterionId: criterion.id, text: criterion.text, revision: revisionTree, evidence }))
+    .update(JSON.stringify({
+      criterionId: criterion.id,
+      text: criterion.text,
+      revision: revisionTree,
+      ...(reqHashes?.goalsSha256 !== undefined ? { goalsSha256: reqHashes.goalsSha256 } : {}),
+      ...(reqHashes?.designManifestSha256 !== undefined ? { designManifestSha256: reqHashes.designManifestSha256 } : {}),
+      evidence,
+    }))
     .digest('hex');
 }
 
@@ -661,6 +688,9 @@ export interface EvaluateAcceptanceOptions {
   store?: SymphonyStore;
   /** Task set namespace for SQLite evidence (default "default"). */
   taskSet?: string;
+  /** Goals-mode requirement hashes: binds gate results and human approvals to GOALS.md + design manifest. */
+  goalsSha256?: string;
+  designManifestSha256?: string;
 }
 
 /** Last finite number in a command's output. */
@@ -913,12 +943,17 @@ async function runVisualGate(o: EvaluateAcceptanceOptions, gate: AcceptanceGateS
 
 function runHumanGate(o: EvaluateAcceptanceOptions, criterion: AcceptanceCriterion, gate: AcceptanceGateSpec, results: readonly GateResult[]): GateOutcome {
   const revision = o.revision.tree;
-  const evidenceHash = criterionEvidenceHash(criterion, results, revision);
+  const reqHashes = (o.goalsSha256 !== undefined || o.designManifestSha256 !== undefined)
+    ? { goalsSha256: o.goalsSha256, designManifestSha256: o.designManifestSha256 }
+    : undefined;
+  const evidenceHash = criterionEvidenceHash(criterion, results, revision, reqHashes);
   const approvals = readApprovals(o.paths, o.task.id, { store: o.store, taskSet: o.taskSet });
   const matching = approvals.filter((a) =>
     a.criterionId === criterion.id
     && a.revision === revision
     && a.evidenceHash === evidenceHash
+    && (o.goalsSha256 === undefined || a.goalsSha256 === o.goalsSha256)
+    && (o.designManifestSha256 === undefined || a.designManifestSha256 === o.designManifestSha256)
     && (!gate.approver || a.approver === gate.approver));
   const approval = matching[matching.length - 1];
   if (approval) {
@@ -940,8 +975,8 @@ function runHumanGate(o: EvaluateAcceptanceOptions, criterion: AcceptanceCriteri
     status: 'pending_human',
     evidence: [],
     details: stale
-      ? `approval for ${criterion.id} is stale: the worktree or its evidence changed since it was recorded`
-      : `waiting for human approval of ${criterion.id} (symphony approve ${o.task.id} ${criterion.id})`,
+      ? `approval for ${criterion.id} is stale: the worktree, evidence, or requirements changed since it was recorded`
+      : `waiting for human approval of ${criterion.id} (symphony approve ${o.task.id === '__goals_global__' ? '--global' : o.task.id} ${criterion.id})`,
   };
 }
 
@@ -1044,7 +1079,12 @@ export async function evaluateAcceptance(o: EvaluateAcceptanceOptions): Promise<
         details: `acceptance gate failed to run: ${(e as Error).message}`,
       });
     }
-    appendGateResult(o.paths, o.task.id, result, { store: o.store, taskSet: o.taskSet });
+    appendGateResult(o.paths, o.task.id, result, {
+      store: o.store,
+      taskSet: o.taskSet,
+      goalsSha256: o.goalsSha256,
+      designManifestSha256: o.designManifestSha256,
+    });
     results.push(result);
     o.log?.info(`${o.task.id}: acceptance ${criterion.id}/${gate.kind} ${result.status}${result.details ? ` — ${result.details}` : ''}`);
     return result;
