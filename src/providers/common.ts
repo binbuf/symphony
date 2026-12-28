@@ -81,9 +81,9 @@ export function usageFrom(record: unknown): TokenUsage | undefined {
   if (!isRecord(record)) return undefined;
   const flat = compactUsage({
     inputTokens: num(record.input_tokens) ?? num(record.inputTokens) ?? num(record.prompt_tokens) ?? num(record.promptTokens) ?? num(record.promptTokenCount),
-    cachedInputTokens: num(record.cached_input_tokens) ?? num(record.cachedInputTokens) ?? num(record.cache_read_input_tokens) ?? num(record.cacheReadInputTokens) ?? num(record.cachedContentTokenCount),
+    cachedInputTokens: num(record.cached_input_tokens) ?? num(record.cachedInputTokens) ?? num(record.cache_read_input_tokens) ?? num(record.cacheReadInputTokens) ?? num(record.cache_read_tokens) ?? num(record.cacheReadTokens) ?? num(record.cachedContentTokenCount),
     outputTokens: num(record.output_tokens) ?? num(record.outputTokens) ?? num(record.completion_tokens) ?? num(record.completionTokens) ?? num(record.candidatesTokenCount),
-    reasoningTokens: num(record.reasoning_tokens) ?? num(record.reasoningTokens) ?? num(record.reasoning_output_tokens) ?? num(record.thoughtsTokenCount),
+    reasoningTokens: num(record.reasoning_tokens) ?? num(record.reasoningTokens) ?? num(record.reasoning_output_tokens) ?? num(record.thinking_tokens) ?? num(record.thinkingTokens) ?? num(record.thoughtsTokenCount),
     totalTokens: num(record.total_tokens) ?? num(record.totalTokens) ?? num(record.totalTokenCount),
   });
   if (flat) return flat;

@@ -86,6 +86,9 @@ test('read-only provider commands enforce flags/config and never bypass sandbox'
   assert.equal(agy.args.includes('--workspace'), false);
   assert.equal(modelEncodesEffort('gemini-4-neon-high'), true);
   assert.equal(agy.args.includes('--effort'), false, 'effort-encoded model slug must not conflict with --effort');
+  assert.deepEqual(agy.args.slice(0, 2), ['--output-format', 'json']);
+  assert.equal(agy.args[agy.args.length - 1], '-p=hello', 'agy 1.6.4 needs the prompt attached to -p=');
+  assert.ok(!agy.args.includes('-p'), 'a bare -p would consume the following flag as its prompt');
   const agyPlain = antigravityProvider.buildCommand({ ...baseOpts, readOnly: false, model: 'gemini-4-neon', variant: 'high' });
   assert.ok(agyPlain.args.includes('--effort'));
   assert.ok(agyPlain.args.includes('--dangerously-skip-permissions'));
@@ -108,6 +111,26 @@ test('Antigravity adapter parses JSON events, usage and cost', () => {
   assert.equal(result.costUsd, 0.12);
   assert.equal(result.usage?.inputTokens, 100);
   assert.equal(parser.hints().usage?.outputTokens, 20);
+});
+
+test('Antigravity 1.6.4 single-document JSON result parses response, conversation id, turns and usage', () => {
+  const parser = new AntigravityParser();
+  const events = parser.parse(JSON.stringify({
+    conversation_id: 'conv-1',
+    status: 'SUCCESS',
+    response: 'VERDICT: APPROVED\n',
+    duration_seconds: 9.7617125,
+    num_turns: 1,
+    usage: { input_tokens: 15804, output_tokens: 556, thinking_tokens: 554, cache_read_tokens: 0, total_tokens: 16360 },
+  }));
+  assert.equal(events.some((e) => e.kind === 'init' && e.sessionId === 'conv-1'), true);
+  const result = events.find((e) => e.kind === 'result');
+  assert.ok(result && result.kind === 'result');
+  assert.equal(result.ok, true);
+  assert.equal(result.text, 'VERDICT: APPROVED\n');
+  assert.equal(result.turns, 1);
+  assert.equal(result.durationMs, 9762);
+  assert.deepEqual(result.usage, { inputTokens: 15804, cachedInputTokens: 0, outputTokens: 556, reasoningTokens: 554, totalTokens: 16360 });
 });
 
 test('advise same-draft convergence requires mutual SATISFIED on the exact draft hash', async () => {

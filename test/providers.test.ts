@@ -178,7 +178,7 @@ test('every provider passes the prompt on argv with no base-prompt or file wrapp
   ];
   for (const [name, c] of expected) {
     const text = c.args.join(' ');
-    assert.ok(c.args.includes('watch this'), `${name} carries the prompt on argv`);
+    assert.ok(c.args.includes('watch this') || c.args.includes('-p=watch this'), `${name} carries the prompt on argv`);
     assert.ok(!text.includes('Follow the instructions'), `${name} drops the base-prompt wrapper`);
     assert.equal(c.stdinPayload, undefined, `${name} sends nothing on stdin`);
   }
@@ -220,16 +220,19 @@ test('an oversized prompt offloads to the runner prompt file for a Windows .cmd 
   assert.deepEqual(cl.args.slice(0, 2), ['-p', promptFileHint('/tmp/p.md')]);
   assert.ok(!cl.args.includes(big));
 
-  // cursor/gemini/antigravity have no attach flag, so the message names the path.
+  // cursor/gemini have no attach flag, so the message names the path.
   const others = [
     ['cursor', cursorProvider.buildCommand(opts({ ...shim, prompt: big }))],
     ['gemini', geminiProvider.buildCommand(opts({ ...shim, prompt: big }))],
-    ['antigravity', antigravityProvider.buildCommand(opts({ ...shim, prompt: big }))],
   ] as const;
   for (const [name, c] of others) {
     assert.ok(c.args.includes(promptFileHint('/tmp/p.md')), `${name} names the prompt file`);
     assert.ok(!c.args.includes(big), `${name} keeps the payload off argv`);
   }
+  // antigravity attaches its prompt to `-p=...` as the final argument.
+  const agy = antigravityProvider.buildCommand(opts({ ...shim, prompt: big }));
+  assert.equal(agy.args[agy.args.length - 1], `-p=${promptFileHint('/tmp/p.md')}`);
+  assert.ok(!agy.args.includes(big), 'antigravity keeps the payload off argv');
 });
 
 test('codex parser: thread, items, turn.completed → result with last message; turn.failed → error result', () => {

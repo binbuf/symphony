@@ -24,13 +24,14 @@ export class AntigravityParser implements LineParser {
   }
 
   private parseObject(ev: Record<string, unknown>): NormalizedEvent[] {
-    const sid = str(ev.session_id) ?? str(ev.sessionId) ?? str(ev.thread_id) ?? str(ev.threadId);
+    const sid = str(ev.session_id) ?? str(ev.sessionId) ?? str(ev.thread_id) ?? str(ev.threadId) ?? str(ev.conversation_id) ?? str(ev.conversationId);
     if (sid) this.sessionId = sid;
     const out: NormalizedEvent[] = [];
     if (sid && !this.initEmitted) { this.initEmitted = true; out.push({ kind: 'init', sessionId: sid }); }
 
     const type = (str(ev.type) ?? str(ev.event) ?? str(ev.kind) ?? '').toLowerCase();
     const role = (str(ev.role) ?? '').toLowerCase();
+    const status = (str(ev.status) ?? '').toLowerCase();
     const msg = isRecord(ev.message) ? ev.message : undefined;
 
     if (type === 'error' || ev.error !== undefined) {
@@ -63,21 +64,25 @@ export class AntigravityParser implements LineParser {
 
     const isResult = ['result', 'complete', 'completed', 'done', 'final', 'response'].includes(type)
       || (role === 'assistant' && (ev.result !== undefined || ev.response !== undefined))
-      || (ev.response !== undefined && ev.stats !== undefined)
+      || (ev.response !== undefined && (ev.stats !== undefined || ev.usage !== undefined || ev.status !== undefined || ev.conversation_id !== undefined || ev.conversationId !== undefined))
       || (ev.result !== undefined && ev.usage !== undefined);
     if (isResult) {
       this.collectUsage(ev);
       const text = toText(ev.result ?? ev.response ?? ev.text ?? ev.content ?? (msg ? msg.content : undefined) ?? this.lastText);
-      const ok = ev.is_error !== true && ev.ok !== false && ev.success !== false && ev.status !== 'error' && ev.status !== 'failed';
+      const ok = ev.is_error !== true && ev.ok !== false && ev.success !== false && status !== 'error' && status !== 'failed' && status !== 'failure' && status !== 'cancelled';
       if (!ok && text) this.h.errorTexts.push(text);
       const usage = this.h.usage;
+      const durationSec = num(ev.duration_seconds) ?? num(ev.durationSeconds);
       out.push({
         kind: 'result',
         ok,
         text,
         sessionId: this.sessionId,
         costUsd: this.h.costUsd,
-        durationMs: num(ev.duration_ms) ?? num(ev.durationMs),
+        ...(num(ev.num_turns) !== undefined || num(ev.turns) !== undefined ? { turns: num(ev.num_turns) ?? num(ev.turns) } : {}),
+        ...(num(ev.duration_ms) !== undefined || num(ev.durationMs) !== undefined || durationSec !== undefined
+          ? { durationMs: num(ev.duration_ms) ?? num(ev.durationMs) ?? Math.round(durationSec! * 1000) }
+          : {}),
         ...(usage ? { usage } : {}),
       });
       return out;
@@ -129,7 +134,10 @@ export const antigravityProvider: Provider = {
   readOnlyNote: '--mode plan --sandbox --no-server (never --dangerously-skip-permissions) for auxiliary sessions',
   authCheckArgs: ['models'],
   buildCommand(o) {
-    const args = ['-p', '--output-format', 'json'];
+    // agy 1.6.4 parses `-p`/`--print` as taking the prompt value itself: a bare `-p` followed by
+    // `--output-format` consumes that flag as the prompt and exits 2. Put output/model flags first
+    // and attach the prompt with `-p=<prompt>` as the final argument.
+    const args = ['--output-format', 'json'];
     if (o.readOnly) {
       assertReadOnlyExtraArgs('antigravity', o.extraArgs);
     } else if (o.autoApprove) {
@@ -145,7 +153,8 @@ export const antigravityProvider: Provider = {
       // Enforced last so configured extraArgs cannot weaken the read-only profile.
       args.push('--mode', 'plan', '--sandbox', '--no-server');
     }
-    args.push(promptOverflowsArgv(o) ? promptFileHint(o.promptFile) : o.prompt);
+    const prompt = promptOverflowsArgv(o) ? promptFileHint(o.promptFile) : o.prompt;
+    args.push(`-p=${prompt}`);
     return { bin: o.bin, args };
   },
   createParser: () => new AntigravityParser(),
