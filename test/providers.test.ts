@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { antigravityProvider } from '../src/providers/antigravity.js';
 import { ClaudeParser, claudeProvider } from '../src/providers/claude.js';
 import { CodexParser, codexProvider } from '../src/providers/codex.js';
-import { ARGV_PROMPT_LIMIT, ATTACHED_PROMPT, promptFileHint, promptOverflowsArgv } from '../src/providers/common.js';
+import { ARGV_NATIVE_PROMPT_LIMIT, ARGV_PROMPT_LIMIT, ATTACHED_PROMPT, promptFileHint, promptOverflowsArgv } from '../src/providers/common.js';
 import { CursorParser, cursorProvider } from '../src/providers/cursor.js';
 import { GenericParser } from '../src/providers/generic.js';
 import { geminiProvider } from '../src/providers/gemini.js';
@@ -184,17 +184,22 @@ test('every provider passes the prompt on argv with no base-prompt or file wrapp
   }
 });
 
-test('prompt overflow predicate: only a Windows .cmd/.bat shim past the limit offloads', () => {
+test('prompt overflow predicate: Windows .cmd/.bat shims and native .exe command lines offload', () => {
   const big = 'x'.repeat(ARGV_PROMPT_LIMIT + 1);
   const atLimit = 'x'.repeat(ARGV_PROMPT_LIMIT);
-  // Wrong platform, a native .exe, or a prompt at/under the limit all stay inline.
+  const nativeBig = 'x'.repeat(ARGV_NATIVE_PROMPT_LIMIT + 1);
+  const nativeAtLimit = 'x'.repeat(ARGV_NATIVE_PROMPT_LIMIT);
+  // Wrong platform, a small prompt, or a prompt at/under the limit all stay inline.
   assert.equal(promptOverflowsArgv({ bin: 'opencode.cmd', prompt: big, cwd: '/p' }, 'linux'), false);
   assert.equal(promptOverflowsArgv({ bin: 'C:\\tools\\opencode.exe', prompt: big, cwd: '/p' }, 'win32'), false);
+  assert.equal(promptOverflowsArgv({ bin: 'C:\\tools\\opencode.exe', prompt: nativeAtLimit, cwd: '/p' }, 'win32'), false);
+  assert.equal(promptOverflowsArgv({ bin: 'C:\\tools\\opencode.exe', prompt: nativeBig, cwd: '/p' }, 'win32'), true);
   assert.equal(promptOverflowsArgv({ bin: 'C:\\tools\\opencode.cmd', prompt: atLimit, cwd: '/p' }, 'win32'), false);
   assert.equal(promptOverflowsArgv({ bin: 'C:\\tools\\opencode.cmd', prompt: big, cwd: '/p' }, 'win32'), true);
   assert.equal(promptOverflowsArgv({ bin: 'C:\\tools\\opencode.bat', prompt: big, cwd: '/p' }, 'win32'), true);
   // The limit is bytes, not UTF-16 code units, so a multibyte prompt past it offloads.
   assert.equal(promptOverflowsArgv({ bin: 'C:\\tools\\opencode.cmd', prompt: 'é'.repeat(ARGV_PROMPT_LIMIT), cwd: '/p' }, 'win32'), true);
+  assert.equal(promptOverflowsArgv({ bin: 'C:\\tools\\opencode.exe', prompt: 'é'.repeat(ARGV_NATIVE_PROMPT_LIMIT), cwd: '/p' }, 'win32'), true);
 });
 
 test('an oversized prompt offloads to the runner prompt file for a Windows .cmd shim', { skip: process.platform !== 'win32' }, () => {
@@ -290,8 +295,13 @@ test('codex buildCommand: full bypass by default, sandbox in safe mode, resume s
   assert.ok(!ro.args.join(' ').includes('workspace-write'));
   assert.ok(!ro.args.includes('--dangerously-bypass-approvals-and-sandbox'));
   const big = codexProvider.buildCommand(opts({ prompt: 'x'.repeat(9000) }));
-  assert.equal(big.args[big.args.length - 1].length, 9000, 'even a large prompt rides on argv');
+  assert.equal(big.args[big.args.length - 1].length, 9000, 'a prompt under the native Windows limit rides on argv');
   assert.equal(big.stdinPayload, undefined);
+  if (process.platform === 'win32') {
+    const nativeBig = codexProvider.buildCommand(opts({ bin: 'C:\\tools\\codex.exe', prompt: 'x'.repeat(ARGV_NATIVE_PROMPT_LIMIT + 1) }));
+    assert.equal(nativeBig.args[nativeBig.args.length - 1], '-', 'an oversized native Codex prompt uses stdin');
+    assert.equal(nativeBig.stdinPayload?.length, ARGV_NATIVE_PROMPT_LIMIT + 1);
+  }
 });
 
 test('generic parser: gemini-style stats models fold into hints usage', () => {

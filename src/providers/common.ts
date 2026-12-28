@@ -121,10 +121,17 @@ export function promptFileHint(promptFile: string): string {
 /**
  * Byte size at which a prompt is assumed to overflow a `cmd.exe` command line. cmd.exe caps the
  * whole line at ~8191 chars; escaping (quote-wrapping and `^`-prefixing every meta character) and
- * the provider's flags add overhead, so 6000 bytes of prompt leaves headroom. Only ever consulted
- * for a Windows `.cmd`/`.bat` shim: a native `.exe` uses CreateProcess's ~32 KB limit instead.
+ * the provider's flags add overhead, so 6000 bytes of prompt leaves headroom.
  */
 export const ARGV_PROMPT_LIMIT = 6000;
+
+/**
+ * Byte size at which a prompt is assumed to overflow a native Windows executable's CreateProcess
+ * command line. CreateProcess caps the whole line at ~32767 chars (including flags, quoting and
+ * the executable path); 24000 bytes of prompt leaves comfortable headroom. Large gap-analysis
+ * prompts routinely exceed this on native `.exe` CLIs such as Codex.
+ */
+export const ARGV_NATIVE_PROMPT_LIMIT = 24000;
 
 /**
  * Whether `bin` resolves to a Windows `.cmd`/`.bat` shim, which `resolveSpawn` launches through
@@ -137,11 +144,15 @@ export function isCmdShim(bin: string, cwd?: string, platform: NodeJS.Platform =
 }
 
 /**
- * Whether this prompt must leave argv for the session to launch. Only a cmd.exe shim can overflow
- * (native binaries get ~32 KB), and only past `ARGV_PROMPT_LIMIT`, so ordinary prompts stay inline.
+ * Whether this prompt must leave argv for the session to launch on Windows. A cmd.exe shim
+ * overflows past `ARGV_PROMPT_LIMIT`; a native `.exe` overflows CreateProcess's ~32 KB command
+ * line past `ARGV_NATIVE_PROMPT_LIMIT`. Ordinary prompts stay inline.
  */
 export function promptOverflowsArgv(o: Pick<BuildCommandOpts, 'bin' | 'prompt' | 'cwd'>, platform: NodeJS.Platform = process.platform): boolean {
-  return Buffer.byteLength(o.prompt, 'utf8') > ARGV_PROMPT_LIMIT && isCmdShim(o.bin, o.cwd, platform);
+  if (platform !== 'win32') return false;
+  const bytes = Buffer.byteLength(o.prompt, 'utf8');
+  if (isCmdShim(o.bin, o.cwd, platform)) return bytes > ARGV_PROMPT_LIMIT;
+  return bytes > ARGV_NATIVE_PROMPT_LIMIT;
 }
 
 /**
