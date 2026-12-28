@@ -1,8 +1,10 @@
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { expandHome } from './util.js';
 
 /** Every user-facing location can be overridden from symphony.config.json (`paths` section). */
 export interface PathOverrides {
+  workspacesDir?: string;
   /** Planning package directory. Default `docs/` (a legacy `.docs/` is honoured when present). */
   docs?: string;
   roadmap?: string;
@@ -26,6 +28,7 @@ export interface PathOverrides {
 }
 
 export interface Paths {
+  workspacesDir: string;
   root: string;
   docs: string;
   roadmap: string;
@@ -110,6 +113,7 @@ export function resolvePaths(rootOverride?: string, overrides: PathOverrides = {
   const designDir = abs(root, overrides.design ?? join(docs, 'design'));
   return {
     root,
+    workspacesDir: resolve(root, expandHome(overrides.workspacesDir ?? '~/.symphony/workspaces')),
     docs,
     roadmap: abs(root, overrides.roadmap ?? join(docs, 'ROADMAP.md')),
     goals: abs(root, overrides.goals ?? join(docs, 'GOALS.md')),
@@ -180,6 +184,7 @@ export function taskSetStateDir(name: string): string {
 export function taskSetOverrides(base: PathOverrides, name: string, set: PathOverrides): PathOverrides {
   const dir = taskSetStateDir(name);
   const out: PathOverrides = { ...set };
+  if (out.workspacesDir === undefined && base.workspacesDir !== undefined) out.workspacesDir = base.workspacesDir;
   if (out.stop === undefined && base.stop !== undefined) out.stop = base.stop;
   if (out.state === undefined) out.state = `${dir}/state.json`;
   if (out.runs === undefined) out.runs = `${dir}/runs`;

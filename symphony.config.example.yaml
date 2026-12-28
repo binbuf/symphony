@@ -87,6 +87,7 @@ flex:
   # standardVariant: high
 
 execution:
+  profile: standard              # trusted_local is inspection only during Stage 2A
   mode: roadmap                  # roadmap (default) | goals | auto (fails closed if both ROADMAP.md and GOALS.md exist)
   autoApprove: true              # Applies ONLY to execution sessions; auxiliary sessions are always read-only
   onBlocked: stop                # stop | continue
@@ -155,6 +156,10 @@ git:
   commitMessageTemplate: "{id}: {title} [{status}]"
 
 limits:
+  maxMinutesPerRun: 0            # Pilot active time, positive for trusted_local
+  # workspaceTtlHours: 72        # Optional calendar expiry, includes human pauses
+  strictPerCallBudget: false     # Pilot only. Refuse routes without a provider-enforced cap
+  acknowledgeUnmeteredRoutes: [] # Pilot only. Match exact resolved provider, model and variant
   maxTasksPerRun: 0
   maxSessionsPerRun: 0           # Independent session ceiling across all providers (including unmetered providers like Codex)
   maxTokensPerRun: 0             # Independent token ceiling (input + output + reasoning) across all sessions in a run
@@ -214,3 +219,18 @@ slack:
 hooks: {}
 paths: {}                        # Optional overrides including `goals: docs/GOALS.md`
 taskSets: []                     # Each entry may also set `mode: roadmap | goals | auto`
+
+# To inspect the trusted_local pilot with doctor or run --dry-run, edit the
+# sections above. Select a new set with --set pilot. No execution is enabled.
+#   execution.profile = trusted_local
+#   taskSets = [{name: pilot, mode: goals, paths: {docs: docs/pilot}}]
+#   git.checkpointMode = ref
+#   flex.maxWaitMin = 10
+#   limits.maxSessionsPerRun = 20
+#   limits.maxMinutesPerRun = 120
+#   limits.maxCostUsdPerRun = 5
+#   paths.workspacesDir = ~/.symphony/workspaces  (default, outside all checkouts)
+# Keep verification and reviews enabled. Set verify.command or supply a test script.
+# Reporting-only calls can overshoot the USD limit. Unmetered calls have no USD
+# guarantee. Only acknowledge routes you accept, e.g. for the default Codex model
+#   limits.acknowledgeUnmeteredRoutes = [{provider: codex, model: gpt-6.3-astra, variant: high}]

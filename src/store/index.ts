@@ -1,6 +1,8 @@
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, statSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { dirname } from 'node:path';
+import { assertPilotSet, workspaceLayout, type WorkspaceIdentity } from '../pilot/identity.js';
 import type { Paths } from '../paths.js';
 import { UsageError, nowIso } from '../util.js';
 import { LATEST_SCHEMA_VERSION, MIGRATIONS } from './schema.js';
@@ -79,8 +81,73 @@ export function assertSqliteCapabilities(): void {
 
 export type ModeScope = 'roadmap' | 'goals';
 
+export interface WorkspaceRow {
+  id: string;
+  task_set: string;
+  owner_root: string;
+  common_git_dir: string;
+  repo_hash: string;
+  workspaces_dir: string;
+  branch: string;
+  worktree_path: string;
+  base_sha: string;
+  current_sha: string | null;
+  assessment_tree_sha: string | null;
+  candidate_tree_sha: string | null;
+  contract_revision: string | null;
+  status: string;
+  created_at: string;
+  active_elapsed_ms: number;
+  active_since: string | null;
+  heartbeat_at: string | null;
+  expires_at: string | null;
+}
+
+function workspaceFor(db: DatabaseSync, set: string): WorkspaceRow | undefined {
+  return db.prepare('SELECT * FROM workspaces WHERE task_set = ?').get(set) as unknown as WorkspaceRow | undefined;
+}
+
+// The full controller history matters, including standalone notes, approvals and
+// runs that never produced a task. Only query known tables on pre-v8 databases.
+function hasHistory(db: DatabaseSync, set: string): boolean {
+  const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all().map(r => r.name));
+  return ['runs', 'tasks', 'task_dependencies', 'sessions', 'knowledge_notes', 'decisions', 'gate_results',
+    'approvals', 'events', 'steering', 'control_queue', 'goal_set_state', 'goals', 'gap_assessments',
+    'review_passes', 'review_findings'].some(table => tables.has(table) &&
+      db.prepare(`SELECT 1 FROM ${table} WHERE task_set = ? COLLATE NOCASE LIMIT 1`).get(set));
+}
+
+/** Inspect without opening a writable store, creating a database or applying migrations. */
+export function inspectTaskSet(paths: Paths, set: string, checkHistory = false): { workspace?: WorkspaceRow; nonempty: boolean } {
+  const file = paths.db;
+  const before = statSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!before) return { nonempty: false };
+  // Even readOnly creates -shm/-wal on a closed WAL database. Use immutable
+  // only for a quiet preview. Never ignore a live WAL or use a preview to bind.
+  const quiet = () => !['-wal', '-shm', '-journal'].some(s => existsSync(file + s));
+  const preview = checkHistory && quiet();
+  const db = new DatabaseSync(preview ? pathToFileURL(file).href + '?immutable=1' : file, { readOnly: true });
+  try {
+    db.exec('BEGIN');
+    const migrated = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspaces'").get();
+    if (!migrated && Number(db.prepare('PRAGMA user_version').get()?.user_version) >= 8) {
+      throw new UsageError('Workspace registry missing from the controller database');
+    }
+    const workspace = migrated ? workspaceFor(db, set) : undefined;
+    const nonempty = !workspace && checkHistory && hasHistory(db, set);
+    if (preview) {
+      const after = statSync(file, { bigint: true });
+      if (!quiet() || before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs) {
+        throw new UsageError('Controller changed during inspection. Retry doctor.');
+      }
+    }
+    return { workspace, nonempty };
+  } finally { db.close(); }
+}
+
 export interface RunRow {
   id: string;
+  workspace_id: string | null;
   task_set: string;
   mode: ModeScope;
   goals_sha256: string | null;
@@ -750,9 +817,31 @@ export class SymphonyStore {
     try { this.db.close(); } catch { /* already closed */ }
   }
 
+  getWorkspace(taskSet: string): WorkspaceRow | undefined {
+    return workspaceFor(this.db, taskSet);
+  }
+
+  /** Persist creation intent before any worktree operation. Caller holds the controller lock. */
+  prepareWorkspace(input: WorkspaceIdentity): WorkspaceRow {
+    assertPilotSet(input.taskSet);
+    const layout = workspaceLayout(input);
+    return this.transaction(() => {
+      if (this.getWorkspace(input.taskSet)) throw new UsageError(`task set ${input.taskSet} already bound to a workspace`);
+      if (hasHistory(this.db, input.taskSet)) throw new UsageError(`nonempty task set ${input.taskSet} cannot become a pilot`);
+      const created = new Date();
+      const expiry = input.ttlHours === undefined ? null : new Date(created.getTime() + input.ttlHours * 3600000).toISOString();
+      this.db.prepare(`INSERT INTO workspaces
+        (id, task_set, owner_root, common_git_dir, repo_hash, workspaces_dir, branch, worktree_path, base_sha, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(input.id, input.taskSet, input.ownerRoot,
+        input.commonGitDir, layout.repoHash, input.workspacesDir, layout.branch, layout.worktree, input.baseSha, created.toISOString(), expiry);
+      return this.getWorkspace(input.taskSet)!;
+    });
+  }
+
   // ── Runs ────────────────────────────────────────────────────────────────────
   createRun(input: {
     id: string;
+    workspaceId?: string;
     taskSet?: string;
     task_set?: string;
     mode?: ModeScope;
@@ -771,9 +860,10 @@ export class SymphonyStore {
     const now = input.startedAt ?? input.started_at ?? nowIso();
     const taskSet = input.taskSet ?? input.task_set ?? 'default';
     this.db.prepare(`INSERT INTO runs
-      (id, task_set, mode, goals_sha256, design_manifest_sha256, pid, branch, status, current_task_id, started_at, heartbeat_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      (id, workspace_id, task_set, mode, goals_sha256, design_manifest_sha256, pid, branch, status, current_task_id, started_at, heartbeat_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       input.id,
+      input.workspaceId ?? null,
       taskSet,
       input.mode ?? 'roadmap',
       input.goalsSha256 ?? null,

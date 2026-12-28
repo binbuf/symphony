@@ -14,6 +14,7 @@ import { createLogger } from './logger.js';
 import { migrateCommand } from './migrate.js';
 import { resolvePaths, taskSetOverrides, type PathOverrides } from './paths.js';
 import { runAttach } from './tui/attach.js';
+import { assertStandardExecution, PILOT_NOTICE } from './pilot/profile.js';
 import { UsageError, nowIso } from './util.js';
 
 const HELP = `symphony v2 — daemon-first, Ralph-loop + Advisor task runner (roadmap & goal-driven modes)
@@ -38,6 +39,7 @@ Usage
   symphony goals [--json] [--findings] live Goal Scorecard, Gap Analysis history, reviews & findings
   symphony logs [T05|D01]              list sessions or print a task's session log
   symphony doctor [--mode M]           preflight: Node>=24 FTS5, git, providers, catalog, read-only, verify
+    trusted_local (inspection only)   doctor or run --dry-run --set NAME, no provider calls
   symphony lint [--mode M]             check the docs package layout (ROADMAP or GOALS) and acceptance contracts
   symphony memory search "<query>"     search SQLite knowledge notes + decisions (FTS5)
   symphony memory notes [--task T05] [--path src/]
@@ -258,7 +260,15 @@ export async function main(argv: string[]): Promise<number> {
   const loaded = loadConfig(base, cli);
   const { config, warnings: cfgWarnings, fileExists: cfgExists, configPath } = loaded;
   const paths = resolvePaths(v.root, effectiveOverrides(config, v.set, base.config, v.goals));
-  const log = createLogger(paths.log);
+  const pilot = config.execution.profile === 'trusted_local';
+  if (pilot && cmd === 'run' && v['dry-run']) cmd = 'doctor';
+  // Legacy status, goals and memory readers also open a writable store and migrate it.
+  if (pilot && !['doctor', 'lint', 'stop'].includes(cmd)) throw new UsageError(PILOT_NOTICE);
+  if (['run', 'start', '__daemon', 'accept', 'approve', 'reset', 'steer', 'advise', 'clear-halt'].includes(cmd)
+      || (cmd === 'memory' && ['add', 'export'].includes(positionals[1]))) {
+    assertStandardExecution(paths, config, v.set);
+  }
+  const log = createLogger(pilot || cmd === 'doctor' ? undefined : paths.log);
   cfgWarnings.forEach((w) => log.warn(w));
   if (!cfgExists && cmd !== 'doctor' && cmd !== 'advise') log.info(`no YAML config found (${paths.config}); using defaults`);
 
@@ -316,7 +326,7 @@ export async function main(argv: string[]): Promise<number> {
     const { existsSync } = await import('node:fs');
     let taskCount: number | undefined;
     let roadmapError: string | undefined;
-    if (existsSync(paths.roadmap)) {
+    if (!pilot && existsSync(paths.roadmap)) {
       try {
         const rm = parseRoadmap(readFileSync(paths.roadmap, 'utf8'));
         taskCount = discoverTasks(paths, rm).tasks.length;

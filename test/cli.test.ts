@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { main } from '../src/cli.js';
 import { resolvePaths } from '../src/paths.js';
 import { openStore } from '../src/store/index.js';
-import { writeFakeConfig, writeFakeFixture, writeFakeProject, gitRepo, tempDir, writeRoadmapTask } from './helpers.js';
+import { writeFakeConfig, writeFakeFixture, writeFakeProject, gitRepo, tempDir, writeRoadmapTask, writePilotProject } from './helpers.js';
 
 async function capture(fn: () => Promise<number>): Promise<{ code: number; out: string }> {
   const chunks: string[] = [];
@@ -22,6 +22,53 @@ async function capture(fn: () => Promise<number>): Promise<{ code: number; out: 
     stream.write = original;
   }
 }
+
+test('pilot CLI inspection is offline, execution stays locked and standard cannot reopen bound sets', async () => {
+  const root = tempDir('pilot-cli-');
+  writePilotProject(root);
+  const paths = resolvePaths(root);
+  const base = ['--root', root, '--set', 'pilot'];
+  for (const args of [['doctor'], ['run', '--dry-run']]) {
+    const r = await capture(() => main([...args, ...base]));
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /trusted_local.*inspection only/i);
+    assert.match(r.out, /private.*worktree/i);
+  }
+  const invalid = await capture(() => main(['doctor', '--root', root]));
+  assert.equal(invalid.code, 4);
+  assert.match(invalid.out, /--set/);
+  const custom = join(root, 'custom.yaml');
+  writeFileSync(custom, readFileSync(paths.rootConfig, 'utf8').replace('paths: {docs: plan}', 'docs: plan'));
+  assert.equal((await capture(() => main(['doctor', ...base, '--config', custom]))).code, 0);
+  writeFileSync(custom, readFileSync(custom, 'utf8').replace('docs: plan', 'docs: other, paths: {docs: plan}'));
+  await assert.rejects(main(['doctor', ...base, '--config', custom]), /ambiguous.*docs/i);
+  for (const flags of [['--mode', 'roadmap'], ['--baseline', 'HEAD'], ['--replan']]) {
+    assert.equal((await capture(() => main(['run', '--dry-run', ...base, ...flags]))).code, 4);
+  }
+  await capture(() => main(['lint', ...base]));
+  for (const args of [['start'], ['run', '--foreground'], ['__daemon', '--run-id', 'r'], ['reset', '--all'],
+    ['approve', 'G01'], ['status'], ['clear-halt'], ['memory', 'notes']]) {
+    await assert.rejects(main([...args, ...base]), /trusted_local.*inspection only/i);
+  }
+  assert.equal(existsSync(paths.symphony), false);
+  const store = openStore(paths);
+  try {
+    store.addNote({ taskSet: 'pilot', category: 'learning', title: 'legacy', content: 'earlier work' });
+    const reused = await capture(() => main(['doctor', ...base]));
+    assert.equal(reused.code, 4);
+    assert.match(reused.out, /nonempty.*pilot/i);
+    store.prepareWorkspace({ id: 'a'.repeat(32), taskSet: 'bound', ownerRoot: root,
+      commonGitDir: join(root, '.git'), workspacesDir: paths.workspacesDir, baseSha: 'b'.repeat(40) });
+    writeFakeConfig(root, 'taskSets: [{name: bound}, {name: BOUND}]');
+    const doctor = await capture(() => main(['doctor', '--root', root, '--set', 'BOUND']));
+    assert.equal(doctor.code, 4);
+    assert.match(doctor.out, /bound.*workspace/i);
+    for (const flags of [['run', '--dry-run'], ['start'], ['reset', '--all'], ['accept', 'T01']]) {
+      await assert.rejects(main([...flags, '--root', root, '--set', 'bound']), /bound.*workspace/i);
+    }
+    assert.equal(store.listRuns().length, 0);
+  } finally { store.close(); }
+});
 
 test('memory CLI: add, FTS5 search, notes, decisions, export', async () => {
   const dir = tempDir('symphony-mem-');

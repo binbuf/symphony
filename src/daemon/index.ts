@@ -15,6 +15,7 @@ import type { Logger } from '../logger.js';
 import { notifySlack, slackProject } from '../slack.js';
 import { WatchMonitor, runWatchDigest } from '../monitors/watch.js';
 import type { Paths } from '../paths.js';
+import { assertStandardExecution } from '../pilot/profile.js';
 import { parsePersistedSnapshot, runRalphLoop, newRunControl, unionProtectedPaths, type RalphFlags, type RunControl } from '../ralph/index.js';
 import { openStore, type SymphonyStore } from '../store/index.js';
 import { UsageError, ensureDir, nowIso, sleep, squash, stamp } from '../util.js';
@@ -202,6 +203,7 @@ function newRunId(): string {
 /** The headless daemon engine: atomic lock -> crash recovery -> Ralph loop -> clean SQLite shutdown. */
 export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
   const { paths, config, log } = opts;
+  assertStandardExecution(paths, config, opts.taskSet);
   const runId = opts.runId ?? newRunId();
   const taskSet = opts.taskSet ?? 'default';
   const store = openStore(paths);
@@ -467,6 +469,7 @@ export interface PreflightOptions {
 
 export function runPreflight(opts: PreflightOptions): void {
   const { paths, config, cli } = opts;
+  assertStandardExecution(paths, config, opts.taskSet);
   if (!opts.skipGit) {
     if (!gitAvailable()) throw new UsageError('git not found on PATH', 4);
     const top = gitToplevel(paths.root);

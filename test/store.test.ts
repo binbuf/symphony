@@ -2,11 +2,82 @@ import assert from 'node:assert/strict';
 import { DEFAULTS } from '../src/config.js';
 import { openBlockingFindings } from '../src/goals/review.js';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { openMemoryStore, openStore, checkSqliteCapabilities, MIGRATIONS } from '../src/store/index.js';
+import { inspectTaskSet, openMemoryStore, openStore, checkSqliteCapabilities, MIGRATIONS } from '../src/store/index.js';
+import { resolvePaths } from '../src/paths.js';
 import { tempDir } from './helpers.js';
+
+test('pilot inspection leaves a closed controller untouched and sees live WAL history', () => {
+  const paths = resolvePaths(tempDir('pilot-wal-'));
+  openStore(paths).close();
+  const before = readdirSync(paths.symphony);
+  assert.equal(inspectTaskSet(paths, 'pilot', true).nonempty, false);
+  assert.deepEqual(readdirSync(paths.symphony), before);
+  const store = openStore(paths);
+  try {
+    store.createRun({ id: 'live', taskSet: 'pilot', pid: process.pid });
+    assert.equal(inspectTaskSet(paths, 'pilot', true).nonempty, true);
+  } finally { store.close(); }
+});
+
+test('pilot v8 migration preserves v7 history, refuses reuse, binds runs and survives reopen', () => {
+  const path = join(tempDir('pilot-store-'), 'controller.db');
+  const v7 = new DatabaseSync(path);
+  for (const m of MIGRATIONS.filter(m => m.version <= 7)) {
+    v7.exec(m.sql);
+    v7.prepare('INSERT INTO schema_migrations VALUES (?, ?, ?)').run(m.version, m.name, 'then');
+  }
+  v7.exec(`PRAGMA user_version=7;
+    INSERT INTO runs(id, task_set, pid, status, started_at, heartbeat_at) VALUES ('prior','old',1,'done','then','then');
+    INSERT INTO tasks(id, task_set, title, sort_order, status, created_at, updated_at, verification_state, verified_tree_sha)
+      VALUES ('T01','tasks-only','task',1,'done','then','then','passed','tree');
+    INSERT INTO goal_set_state(task_set, base_sha, created_at, updated_at) VALUES ('goals-only','base','then','then');
+    INSERT INTO approvals(task_set, task_id, criterion_id, approver, revision_tree, evidence_hash, created_at)
+      VALUES ('approved','G01','c1','owner','tree','digest','then');`);
+  v7.close();
+  const paths = { ...resolvePaths(), db: path };
+  assert.equal(inspectTaskSet(paths, 'APPROVED', true).nonempty, true);
+  assert.equal(inspectTaskSet(paths, 'fresh', true).nonempty, false);
+  const before = new DatabaseSync(path, { readOnly: true });
+  assert.equal(before.prepare('PRAGMA user_version').get()?.user_version, 7);
+  before.close();
+  const store = openStore(path);
+  const identity = { id: 'a'.repeat(32), taskSet: 'pilot', ownerRoot: join(process.cwd(), 'owner'),
+    commonGitDir: join(process.cwd(), 'owner', '.git'), workspacesDir: join(process.cwd(), 'private'), baseSha: 'b'.repeat(40) };
+  try {
+    assert.equal(store.getRun('prior')?.workspace_id, null);
+    assert.equal(store.getTask('T01', 'tasks-only')?.verified_tree_sha, 'tree');
+    assert.equal(store.db.prepare('SELECT evidence_hash FROM approvals').get()?.evidence_hash, 'digest');
+    for (const taskSet of ['old', 'tasks-only', 'goals-only', 'approved', 'default', '../x']) {
+      assert.throws(() => store.prepareWorkspace({ ...identity, taskSet }), /task set/);
+    }
+    const row = store.prepareWorkspace(identity);
+    assert.equal(row.status, 'preparing');
+    assert.equal(row.active_elapsed_ms, 0);
+    assert.equal(row.expires_at, null);
+    const expiring = store.prepareWorkspace({ ...identity, taskSet: 'ttl', id: 'd'.repeat(32), ttlHours: 72 });
+    assert.equal(Date.parse(expiring.expires_at!) - Date.parse(expiring.created_at), 72 * 3600000);
+    assert.throws(() => store.prepareWorkspace({ ...identity, taskSet: 'zero', id: 'e'.repeat(32), ttlHours: 0 }), /expiry/);
+    assert.throws(() => store.prepareWorkspace({ ...identity, taskSet: 'PILOT', id: 'f'.repeat(32) }), /bound/);
+    assert.equal(row.branch, 'symphony/pilot/' + identity.id);
+    assert.equal(row.worktree_path, join(identity.workspacesDir, row.repo_hash, row.id, 'worktree'));
+    assert.throws(() => store.prepareWorkspace({ ...identity, id: 'c'.repeat(32) }), /bound/);
+    assert.throws(() => store.createRun({ id: 'legacy', pid: 1, taskSet: 'pilot' }), /workspace/);
+    assert.throws(() => store.createRun({ id: 'wrong', pid: 1, taskSet: 'other', mode: 'goals', workspaceId: row.id }), /workspace/);
+    assert.throws(() => store.createRun({ id: 'roadmap', pid: 1, taskSet: 'pilot', workspaceId: row.id }), /workspace/);
+    store.createRun({ id: 'ok', pid: 1, taskSet: 'pilot', mode: 'goals', workspaceId: row.id });
+    assert.throws(() => store.updateRun('ok', { mode: 'roadmap' }), /workspace/);
+  } finally { store.close(); }
+  const again = openStore(path);
+  try {
+    assert.equal(again.getWorkspace('pilot')?.id, identity.id);
+    assert.equal(again.getRun('ok')?.workspace_id, identity.id);
+    assert.equal(again.createRun({ id: 'standard', pid: 1 }).workspace_id, null);
+    assert.deepEqual(again.db.prepare('PRAGMA foreign_key_check').all(), []);
+  } finally { again.close(); }
+});
 
 test('SQLite FTS5 search reflects INSERT, UPDATE and DELETE immediately for notes and decisions', () => {
   const store = openMemoryStore();

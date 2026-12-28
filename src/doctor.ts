@@ -13,6 +13,7 @@ import { resolveSpawn } from './spawn.js';
 import { checkSqliteCapabilities } from './store/index.js';
 import { isPathLike, resolveBinary } from './util.js';
 import { slackProblem } from './slack.js';
+import { assertStandardExecution, pilotChecks } from './pilot/profile.js';
 
 export interface Check { name: string; level: 'ok' | 'warn' | 'fail'; detail: string }
 
@@ -55,6 +56,11 @@ export function runDoctor(i: DoctorInput): Check[] {
   const checks: Check[] = [];
   const add = (name: string, level: Check['level'], detail: string) => checks.push({ name, level, detail });
   const { config, paths } = i;
+  const pilot = config.execution.profile === 'trusted_local';
+  if (!pilot && i.taskSet) {
+    try { assertStandardExecution(paths, config, i.taskSet); }
+    catch (e) { return [{ name: 'profile', level: 'fail', detail: (e as Error).message }]; }
+  }
 
   // Runtime baseline: Node >= 24 LTS with node:sqlite FTS5.
   const caps = checkSqliteCapabilities();
@@ -63,7 +69,7 @@ export function runDoctor(i: DoctorInput): Check[] {
     : `node ${process.versions.node}: ${caps.reason ?? 'node:sqlite/FTS5 unavailable'}`);
 
   if (!gitAvailable()) add('git', 'fail', 'git not found on PATH');
-  else {
+  else if (!pilot) {
     const top = gitToplevel(paths.root);
     if (!top) add('git', 'fail', `${paths.root} is not inside a git repository (run git init)`);
     else if (top !== paths.root) add('git', 'warn', `project root is inside a repo rooted at ${top}; commits go there`);
@@ -103,6 +109,15 @@ export function runDoctor(i: DoctorInput): Check[] {
   else if (i.taskCount === 0) add('roadmap', 'warn', 'ROADMAP.md has no task bullets yet');
   else add('roadmap', 'ok', `${i.taskCount ?? '?'} task${i.taskCount === 1 ? '' : 's'}`);
 
+  if (pilot) checks.push(...pilotChecks(paths, config, mode, i.taskSet, i.cli));
+  else checks.push(...providerChecks(i, mode));
+  return finishChecks(i, mode, checks);
+}
+
+function providerChecks(i: DoctorInput, mode: 'goals' | 'roadmap'): Check[] {
+  const { config, paths } = i;
+  const checks: Check[] = [];
+  const add = (name: string, level: Check['level'], detail: string) => checks.push({ name, level, detail });
   // Providers & model catalog validation for every configured role.
   const seenProviders = new Set<string>();
   for (const role of MODEL_ROLES) {
@@ -163,12 +178,20 @@ export function runDoctor(i: DoctorInput): Check[] {
     add('read-only', 'fail', (e as Error).message);
   }
 
+  return checks;
+}
+
+function finishChecks(i: DoctorInput, mode: 'goals' | 'roadmap', checks: Check[]): Check[] {
+  const { config, paths } = i;
+  const add = (name: string, level: Check['level'], detail: string) => checks.push({ name, level, detail });
   if (mode === 'goals' && config.goals.artPass.enabled && config.goals.artPass.cadence !== 'off') {
-    const reviewer = resolveSession(config, { role: config.goals.artPass.role, cli: i.cli }).spec;
-    const artist = resolveSession(config, { assignedRole: 'art', cli: i.cli }).spec;
-    const shared = artist.providerName === reviewer.providerName && artist.model === reviewer.model;
-    add('art-review', 'warn', (shared ? 'Art reviewer is not independent of the artist. ' : '') +
-      'Native multimodal delivery is unverified. Source review alone cannot certify rendered media.');
+    try {
+      const reviewer = resolveSession(config, { role: config.goals.artPass.role, cli: i.cli }).spec;
+      const artist = resolveSession(config, { assignedRole: 'art', cli: i.cli }).spec;
+      const shared = artist.providerName === reviewer.providerName && artist.model === reviewer.model;
+      add('art-review', 'warn', (shared ? 'Art reviewer is not independent of the artist. ' : '') +
+        'Native multimodal delivery is unverified. Source review alone cannot certify rendered media.');
+    } catch (e) { add('art-review', 'fail', (e as Error).message); }
   }
 
   const verify = resolveVerify(config, undefined, paths.root);

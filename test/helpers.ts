@@ -16,6 +16,25 @@ export function gitRepo(dir: string): void {
   execFileSync('git', ['-C', dir, 'commit', '-qm', 'init']);
 }
 
+export function writePilotProject(dir: string): void {
+  mkdirSync(join(dir, 'plan'), { recursive: true });
+  writeFileSync(join(dir, 'plan', 'GOALS.md'), '# Goals\n\n## Goals\n\n### G01 [must] Import CSV\nPersist transactions.\n');
+  writeFileSync(join(dir, 'symphony.config.yaml'), `models:
+  workhorse: {provider: fake, model: test}
+  art: {role: workhorse}
+  escalation: {role: workhorse}
+  author: {role: workhorse}
+  advisor: {role: workhorse}
+taskSets: [{name: pilot, mode: goals, paths: {docs: plan}}]
+execution: {profile: trusted_local}
+git: {checkpointMode: ref}
+verify: {command: "node --test"}
+flex: {maxWaitMin: 3}
+limits: {maxSessionsPerRun: 9, maxMinutesPerRun: 60, maxCostUsdPerRun: 5}
+`);
+  gitRepo(dir);
+}
+
 export function writeFakeConfig(dir: string, extra = ''): void {
   mkdirSync(join(dir, '.symphony'), { recursive: true });
   writeFileSync(join(dir, '.symphony', 'symphony.config.yaml'), `models:

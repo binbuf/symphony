@@ -1,12 +1,128 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { DEFAULTS, type Config } from '../src/config.js';
+import { DEFAULTS, loadConfig, type Config } from '../src/config.js';
+import { makeFakeBin, tempDir, writePilotProject } from './helpers.js';
 import { runDoctor } from '../src/doctor.js';
 import { resolvePaths, type Paths } from '../src/paths.js';
+import { inspectRepository } from '../src/pilot/identity.js';
+
+function pilot() {
+  const root = tempDir('symphony-pilot-');
+  writePilotProject(root);
+  const paths = resolvePaths(root, { docs: 'plan' });
+  return { paths, config: loadConfig(paths).config, taskSet: 'pilot' };
+}
+
+test('pilot repository key follows the common Git directory and refuses nested and overlapping roots', () => {
+  const { paths } = pilot();
+  const owner = inspectRepository(paths);
+  const linked = join(tempDir('pilot-linked-'), 'checkout');
+  execFileSync('git', ['-C', paths.root, 'worktree', 'add', '--detach', '-q', linked, 'HEAD']);
+  const other = inspectRepository(resolvePaths(linked));
+  assert.equal(owner.repoHash, other.repoHash);
+  assert.equal(owner.baseSha, other.baseSha);
+  assert.notEqual(owner.ownerRoot, other.ownerRoot);
+  assert.equal(existsSync(owner.repositoryDir), false);
+  assert.throws(() => inspectRepository(resolvePaths(paths.docs)), /exact Git checkout root/);
+  assert.throws(() => inspectRepository({ ...paths, workspacesDir: join(linked, 'private') }), /overlap/);
+});
+
+test('pilot doctor discloses least guarantee, effective overrides, strict rejection and exact unmetered route', t => {
+  const input = pilot();
+  const { config, paths } = input;
+  const report = (cli = {}) => runDoctor({ ...input, cli }).map(c => c.level + ' ' + c.name + ' ' + c.detail).join('\n');
+  const capped = report({ budgetUsd: 2 });
+  assert.doesNotMatch(capped, /^fail /m);
+  assert.match(capped, /fake.*capped.*simulat/i);
+  assert.match(capped, /9 sessions.*60 active minutes.*3.*flex/i);
+  assert.match(capped, /\$2.*per.call/i);
+  config.providers.opencode.bin = process.execPath;
+  config.providers.antigravity.bin = process.execPath;
+  config.providers.codex.bin = process.execPath;
+  config.providers.claude.bin = process.execPath;
+  config.models.art = { provider: 'opencode', model: 'report' };
+  assert.match(report(), /least.*reporting.only.*overshoot/i);
+  const prior = process.env.SYMPHONY_PROVIDER;
+  t.after(() => { if (prior === undefined) delete process.env.SYMPHONY_PROVIDER; else process.env.SYMPHONY_PROVIDER = prior; });
+  process.env.SYMPHONY_PROVIDER = 'antigravity';
+  assert.match(report(), /advisor.*antigravity.*reporting.only/i);
+  config.limits.strictPerCallBudget = true;
+  assert.match(report(), /fail .*strictPerCallBudget/);
+  const override = report({ provider: 'claude', model: 'explicit' });
+  assert.doesNotMatch(override, /^fail /m);
+  assert.match(override, /advisor.*claude.*explicit.*capped/i);
+  config.limits.strictPerCallBudget = false;
+  const cli = { provider: 'codex', model: 'code', variant: 'high' };
+  assert.match(report(cli), /fail .*acknowledgeUnmeteredRoutes/);
+  config.limits.acknowledgeUnmeteredRoutes = [{ provider: 'codex', model: 'code', variant: 'high' }];
+  config.limits.maxCostUsdPerRun = 0;
+  const unknown = report(cli);
+  assert.doesNotMatch(unknown, /^fail /m);
+  assert.match(unknown, /least.*unmetered.*no dollar guarantee/i);
+  assert.match(report({ ...cli, variant: 'low' }), /fail .*acknowledgeUnmeteredRoutes/);
+  config.limits.strictPerCallBudget = true;
+  assert.match(report(cli), /fail .*strictPerCallBudget/);
+  assert.match(report({ provider: 'gemini' }), /fail .*read.only/i);
+  assert.equal(existsSync(paths.symphony), false);
+});
+
+test('pilot inspects flex fallback, operator caps and read-only args without invoking a configured binary', () => {
+  const input = pilot();
+  const { config, paths } = input;
+  const marker = join(paths.root, 'probe');
+  const bin = makeFakeBin(paths.root, 'probe-bin', "require('fs').writeFileSync(" + JSON.stringify(marker) + ", 'called')");
+  config.providers.codex.bin = bin;
+  config.providers.claude.bin = bin;
+  config.models.art = { provider: 'codex', model: 'm', variant: 'flex-high' };
+  config.flex.onMaxWaitExceeded = 'standard';
+  config.limits.acknowledgeUnmeteredRoutes = [{ provider: 'codex', model: 'm', variant: 'flex-high' }];
+  const failures = (cli = {}) => runDoctor({ ...input, cli }).filter(c => c.level === 'fail').map(c => c.detail).join('\n');
+  assert.match(failures(), /m#high.*acknowledgeUnmeteredRoutes/);
+  config.limits.acknowledgeUnmeteredRoutes.push({ provider: 'codex', model: 'm', variant: 'high' });
+  assert.equal(failures(), '');
+  assert.match(failures({ maxCostUsd: 0 }), /max-cost/);
+  config.providers.claude.extraArgs = ['--max-budget-usd=1000'];
+  assert.match(failures({ provider: 'claude' }), /budget/);
+  config.providers.codex.extraArgs = ['--yolo'];
+  assert.match(failures({ provider: 'codex', model: 'm', variant: 'high' }), /read-only/i);
+  assert.equal(existsSync(marker), false);
+});
+
+test('pilot doctor rejects disabled checks, missing bounds, unsafe task sets and overlapping or temporary roots', () => {
+  const input = pilot();
+  const { config, paths } = input;
+  config.limits.maxSessionsPerRun = config.limits.maxMinutesPerRun = config.limits.maxCostUsdPerRun = 0;
+  config.flex.maxWaitMin = 0;
+  config.git.checkpointMode = 'commit';
+  config.goals.requireVerificationOnStop = config.goals.baselineVerifyOnStart = config.goals.requireAdvisorStopApproval = false;
+  config.goals.codeReview.cadence = 'periodic';
+  config.goals.artPass.enabled = false;
+  config.verify.command = '';
+  config.hooks.afterTask = 'exit 1';
+  const failures = () => runDoctor(input).filter(c => c.level === 'fail').map(c => c.detail).join('\n');
+  const failuresOnce = failures();
+  for (const key of ['maxSessionsPerRun', 'maxMinutesPerRun', 'maxCostUsdPerRun', 'maxWaitMin', 'checkpointMode',
+    'requireVerificationOnStop', 'baselineVerifyOnStart', 'requireAdvisorStopApproval', 'codeReview', 'artPass', 'verify.command', 'hooks']) {
+    assert.ok(failuresOnce.includes(key), key);
+  }
+  paths.workspacesDir = join(paths.root, 'storage');
+  assert.match(failures(), /overlap/);
+  paths.workspacesDir = join(tmpdir(), 'ephemeral');
+  assert.match(failures(), /temp/i);
+  const alias = join(paths.root, 'alias');
+  symlinkSync(paths.docs, alias, 'junction');
+  paths.workspacesDir = join(alias, 'new');
+  assert.match(failures(), /link|junction/i);
+  paths.workspacesDir = resolvePaths(paths.root).workspacesDir;
+  paths.runs = join(alias, 'runs');
+  assert.match(failures(), /link|junction/i);
+  input.taskSet = config.taskSets[0].name = '../unsafe';
+  assert.match(failures(), /task set/i);
+});
 
 function project(): { dir: string; paths: Paths } {
   const dir = mkdtempSync(join(tmpdir(), 'symphony-doctor-'));

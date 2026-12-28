@@ -408,6 +408,43 @@ ALTER TABLE tasks ADD COLUMN verification_state TEXT NOT NULL DEFAULT 'unverifie
   CHECK (verification_state IN ('passed','failed','unverified'));
 ALTER TABLE tasks ADD COLUMN verified_tree_sha TEXT;
 ` },
+  { version: 8, name: 'pilot-workspace-identity', sql: `
+CREATE TABLE workspaces (
+  id                    TEXT PRIMARY KEY NOT NULL,
+  task_set              TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (task_set <> 'default'),
+  owner_root            TEXT NOT NULL,
+  common_git_dir        TEXT NOT NULL,
+  repo_hash             TEXT NOT NULL,
+  workspaces_dir        TEXT NOT NULL,
+  branch                TEXT NOT NULL UNIQUE,
+  worktree_path         TEXT NOT NULL UNIQUE,
+  base_sha              TEXT NOT NULL,
+  current_sha           TEXT,
+  assessment_tree_sha   TEXT,
+  candidate_tree_sha    TEXT,
+  contract_revision     TEXT,
+  status                TEXT NOT NULL DEFAULT 'preparing',
+  created_at            TEXT NOT NULL,
+  active_elapsed_ms     INTEGER NOT NULL DEFAULT 0 CHECK(active_elapsed_ms >= 0),
+  active_since          TEXT,
+  heartbeat_at          TEXT,
+  expires_at            TEXT
+);
+ALTER TABLE runs ADD COLUMN workspace_id TEXT REFERENCES workspaces(id);
+CREATE INDEX idx_runs_workspace ON runs(workspace_id) WHERE workspace_id IS NOT NULL;
+
+-- A nullable FK alone would allow an ordinary run on a pilot set, or a run
+-- carrying a different set's workspace. Match exact spelling even on Windows.
+CREATE TRIGGER runs_workspace_insert BEFORE INSERT ON runs
+WHEN NEW.workspace_id IS NOT (SELECT id FROM workspaces WHERE task_set = NEW.task_set)
+  OR (NEW.workspace_id IS NOT NULL AND (NEW.mode <> 'goals'
+    OR NEW.task_set <> (SELECT task_set FROM workspaces WHERE id = NEW.workspace_id)))
+BEGIN SELECT RAISE(ABORT, 'run does not match workspace identity'); END;
+CREATE TRIGGER runs_workspace_update BEFORE UPDATE OF workspace_id, task_set, mode ON runs
+WHEN OLD.workspace_id IS NOT NEW.workspace_id OR OLD.task_set <> NEW.task_set
+  OR (NEW.workspace_id IS NOT NULL AND NEW.mode <> 'goals')
+BEGIN SELECT RAISE(ABORT, 'cannot change run workspace identity'); END;
+` },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

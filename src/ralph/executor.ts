@@ -12,7 +12,7 @@ import {
   type PreReviewResult,
 } from '../advisor/index.js';
 import type { CliOverrides, Config, ModelRoleName, PreReviewMode } from '../config.js';
-import { isFlexVariant, resolveSession, resolveVerify } from '../config.js';
+import { isFlexVariant, resolveSession, resolveVerify, standardFlexVariant } from '../config.js';
 import { getProvider } from '../providers/index.js';
 import { prepareReviewDiff } from '../review-diff.js';
 import { classifyFailure, type ErrorCategory, type FailureEvidence } from '../classify.js';
@@ -271,11 +271,9 @@ export function isFlexCapacityFailure(category: ErrorCategory, message: string):
 export function resolveFlexDecision(config: Config, variant: string | undefined, category: ErrorCategory, message: string): FlexDecision {
   if (!isFlexCapacityFailure(category, message)) return { action: 'fail' };
   const v = variant?.trim();
-  const isFlex = Boolean(v && ((config.flex.variantPrefix && v.startsWith(config.flex.variantPrefix)) || config.flex.variants.includes(v)));
-  if (!isFlex) return { action: 'fail' };
+  if (!v || !isFlexVariant(config, v)) return { action: 'fail' };
   if (config.flex.onUnavailable === 'block') return { action: 'block' };
-  const standardVariant = config.flex.standardVariant
-    ?? (v && config.flex.variantPrefix && v.startsWith(config.flex.variantPrefix) ? v.slice(config.flex.variantPrefix.length) : v);
+  const standardVariant = standardFlexVariant(config, v);
   if (config.flex.onUnavailable === 'standard') return { action: 'standard', standardVariant };
   if (config.flex.maxWaitMin > 0) {
     return { action: 'wait', waitMs: config.flex.maxWaitMin * 60_000, standardVariant };
@@ -284,7 +282,7 @@ export function resolveFlexDecision(config: Config, variant: string | undefined,
 }
 
 function applyStandardVariant(config: Config, variant: string | undefined, standardVariant: string | undefined): string | undefined {
-  return standardVariant ?? config.flex.standardVariant ?? (variant && config.flex.variantPrefix && variant.startsWith(config.flex.variantPrefix) ? variant.slice(config.flex.variantPrefix.length) : variant);
+  return standardVariant ?? (variant === undefined ? config.flex.standardVariant : standardFlexVariant(config, variant));
 }
 
 // ── Auxiliary session runner ───────────────────────────────────────────────────

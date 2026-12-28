@@ -92,6 +92,7 @@ export type ArtPassCadence = 'on_ui_touch' | 'every_task' | 'periodic' | 'before
 export type FindingSeverity = 'critical' | 'high' | 'medium' | 'low';
 
 export interface ExecutionConfig {
+  profile: 'standard' | 'trusted_local';
   mode: ExecutionMode;
   autoApprove: boolean;
   onBlocked: 'stop' | 'continue';
@@ -166,6 +167,10 @@ export interface GitConfig {
 }
 
 export interface LimitsConfig {
+  maxMinutesPerRun: number;
+  workspaceTtlHours?: number;
+  strictPerCallBudget: boolean;
+  acknowledgeUnmeteredRoutes: Array<{ provider: ProviderName; model: string; variant?: string }>;
   maxTasksPerRun: number;
   maxSessionsPerRun: number;
   maxTokensPerRun: number;
@@ -379,6 +384,7 @@ export const DEFAULTS: Config = {
     onMaxWaitExceeded: 'block',
   },
   execution: {
+    profile: 'standard',
     mode: 'roadmap',
     autoApprove: true,
     onBlocked: 'stop',
@@ -409,6 +415,9 @@ export const DEFAULTS: Config = {
     commitMessageTemplate: '{id}: {title} [{status}]',
   },
   limits: {
+    maxMinutesPerRun: 0,
+    strictPerCallBudget: false,
+    acknowledgeUnmeteredRoutes: [],
     maxTasksPerRun: 0,
     maxSessionsPerRun: 0,
     maxTokensPerRun: 0,
@@ -566,6 +575,7 @@ const executionModeEnum = z.enum(['roadmap', 'goals', 'auto']);
 const severityEnum = z.enum(['critical', 'high', 'medium', 'low']);
 
 const executionSchema = z.strictObject({
+  profile: z.enum(['standard', 'trusted_local']).optional(),
   mode: executionModeEnum.optional(),
   autoApprove: z.boolean().optional(),
   onBlocked: z.enum(['stop', 'continue']).optional(),
@@ -636,6 +646,12 @@ const gitSchema = z.strictObject({
 }).prefault({});
 
 const limitsSchema = z.strictObject({
+  maxMinutesPerRun: nonNeg.optional(),
+  workspaceTtlHours: positive.optional(),
+  strictPerCallBudget: z.boolean().optional(),
+  acknowledgeUnmeteredRoutes: z.array(z.strictObject({
+    provider: providerEnum, model: nonEmpty, variant: nonEmpty.optional(),
+  })).optional(),
   maxTasksPerRun: nonNegInt.optional(),
   maxSessionsPerRun: nonNegInt.optional(),
   maxTokensPerRun: nonNegInt.optional(),
@@ -703,6 +719,7 @@ const hooksSchema = z.strictObject({
 }).prefault({});
 
 const pathsSchema = z.strictObject({
+  workspacesDir: nonEmpty.optional(),
   docs: z.string().optional(),
   roadmap: z.string().optional(),
   goals: z.string().optional(),
@@ -801,6 +818,12 @@ export function isFlexVariant(config: Config, variant: string | undefined): bool
   if (!v) return false;
   if (config.flex.variantPrefix && v.startsWith(config.flex.variantPrefix)) return true;
   return config.flex.variants.includes(v);
+}
+
+/** Keep the variant shown in pilot preflight in sync with the execution fallback. */
+export function standardFlexVariant(config: Config, variant: string): string {
+  const prefix = config.flex.variantPrefix;
+  return config.flex.standardVariant ?? (prefix && variant.startsWith(prefix) ? variant.slice(prefix.length) : variant);
 }
 
 export interface CliOverrides {
@@ -1118,6 +1141,17 @@ export function loadConfig(paths: Paths, cli: CliOverrides = {}, env: NodeJS.Pro
   };
   // Deep merge for slack.events happened above; ensure events defaults survive.
   config.slack.events = { ...DEFAULTS.slack.events, ...(parsed.slack.events as Partial<SlackEvents> | undefined) };
+  // The brief and v1 migration also emit taskSets[].docs. Never inspect the
+  // default package when the operator explicitly selected another pilot root.
+  if (config.execution.profile === 'trusted_local') {
+    for (const set of config.taskSets) {
+      if (set.docs === undefined) continue;
+      if (!set.docs.trim() || (set.paths?.docs !== undefined && set.paths.docs !== set.docs)) {
+        throw new UsageError(`Ambiguous docs root for task set ${set.name}. Specify one paths.docs location.`);
+      }
+      set.paths = { ...set.paths, docs: set.docs };
+    }
+  }
 
   return {
     config,
@@ -1196,6 +1230,7 @@ export function configToYaml(config: Config): string {
     `  maxWaitMin: ${config.flex.maxWaitMin}`,
     `  onMaxWaitExceeded: ${config.flex.onMaxWaitExceeded}`,
     `execution:`,
+    `  profile: ${config.execution.profile}`,
     `  mode: ${config.execution.mode}`,
     `  autoApprove: ${config.execution.autoApprove}`,
     `  onBlocked: ${config.execution.onBlocked}`,
@@ -1229,6 +1264,12 @@ export function configToYaml(config: Config): string {
     `  extraIgnore: ${JSON.stringify(config.git.extraIgnore)}`,
     `  commitMessageTemplate: ${JSON.stringify(config.git.commitMessageTemplate)}`,
     `limits:`,
+    `  maxMinutesPerRun: ${config.limits.maxMinutesPerRun}`,
+    `  maxSessionsPerRun: ${config.limits.maxSessionsPerRun}`,
+    `  maxTokensPerRun: ${config.limits.maxTokensPerRun}`,
+    ...(config.limits.workspaceTtlHours === undefined ? [] : [`  workspaceTtlHours: ${config.limits.workspaceTtlHours}`]),
+    `  strictPerCallBudget: ${config.limits.strictPerCallBudget}`,
+    `  acknowledgeUnmeteredRoutes: ${JSON.stringify(config.limits.acknowledgeUnmeteredRoutes)}`,
     `  maxTasksPerRun: ${config.limits.maxTasksPerRun}`,
     `  maxCostUsdPerRun: ${config.limits.maxCostUsdPerRun}`,
     `  maxCostUsdPerTask: ${config.limits.maxCostUsdPerTask}`,

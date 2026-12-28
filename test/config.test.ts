@@ -1,12 +1,46 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { assertValidModelCatalog, clearCatalogCache, getProviderCatalog, validateModelCatalog } from '../src/catalog.js';
-import { DEFAULTS, loadConfig, resolveSession } from '../src/config.js';
-import { resolvePaths } from '../src/paths.js';
+import { DEFAULTS, loadConfig, resolveSession, configToYaml } from '../src/config.js';
+import { resolvePaths, taskSetOverrides } from '../src/paths.js';
 import { UsageError } from '../src/util.js';
 import { makeFakeBin, tempDir } from './helpers.js';
+
+test('pilot config is opt-in, strict, round trips and inherits only the durable root across sets', () => {
+  const p = resolvePaths(tempDir('symphony-profile-'));
+  writeFileSync(p.rootConfig, '{}');
+  const legacy = loadConfig(p).config;
+  assert.equal(legacy.execution.profile, 'standard');
+  assert.equal(legacy.limits.workspaceTtlHours, undefined);
+  assert.equal(p.workspacesDir, join(homedir(), '.symphony', 'workspaces'));
+  writeFileSync(p.rootConfig, `execution: {profile: trusted_local}
+limits:
+  maxMinutesPerRun: 60
+  maxSessionsPerRun: 9
+  workspaceTtlHours: 72
+  strictPerCallBudget: false
+  acknowledgeUnmeteredRoutes: [{provider: codex, model: m, variant: high}]
+paths: {docs: elsewhere, workspacesDir: "~/private"}
+`);
+  const cfg = loadConfig(p).config;
+  assert.equal(cfg.execution.profile, 'trusted_local');
+  const overrides = taskSetOverrides(cfg.paths, 'pilot', {});
+  assert.equal(overrides.docs, undefined);
+  assert.equal(resolvePaths(p.root, overrides).workspacesDir, join(homedir(), 'private'));
+  assert.equal(taskSetOverrides(cfg.paths, 'pilot', { workspacesDir: '../x' }).workspacesDir, '../x');
+  writeFileSync(p.rootConfig, configToYaml(cfg));
+  const again = loadConfig(p).config;
+  assert.deepEqual(again.limits, cfg.limits);
+  assert.equal(again.execution.profile, 'trusted_local');
+  for (const bad of ['execution: {profile: hardened}', 'limits: {workspaceTtlHours: 0}',
+    'limits: {maxMinutesPerRun: .inf}', 'limits: {acknowledgeUnmeteredRoutes: true}', 'paths: {workspacesDir: ""}']) {
+    writeFileSync(p.rootConfig, bad);
+    assert.throws(() => loadConfig(p), UsageError);
+  }
+});
 
 test('dual-location YAML config discovery, --config override, and legacy JSON error', () => {
   const dir = tempDir('symphony-cfg-');
