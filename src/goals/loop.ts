@@ -193,14 +193,17 @@ function syncGoalsToStore(ctx: SharedRunCtx, doc: ParsedGoalsDoc, designSha256: 
 
   if (prevState && (prevState.last_goals_sha256 && prevState.last_goals_sha256 !== doc.sha256 || prevState.last_design_sha256 && prevState.last_design_sha256 !== designSha256)) {
     changeDiff = summarizeGoalChanges(prevAll, doc);
-    addEvent(ctx, {
-      type: 'goals_changed',
-      level: 'warning',
-      message: `GOALS.md or docs/design/** changed mid-run: ${squash(changeDiff, 200)}`,
-    });
+    if (prevState.last_design_sha256 !== designSha256) changeDiff = 'Design manifest changed. ' + changeDiff;
   }
 
   ctx.store.transaction(() => {
+    if (changeDiff !== undefined) {
+      ctx.store.invalidateGoalAssessments(ctx.taskSet);
+      addEvent(ctx, {
+        type: 'goals_changed', level: 'warning',
+        message: 'Requirements changed since last sync: ' + squash(changeDiff, 200),
+      });
+    }
     for (const g of doc.goals) {
       ctx.store.upsertGoal({
         id: g.id,
@@ -322,7 +325,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     return renderDesignContext(manifest, {
       budgetChars: ctx.config.goals.inlineDesignBudgetChars,
       priorityPaths: openMustRefs,
-      readOnlyEvidenceMode: evidenceMode(ctx.config, role),
+      readOnlyEvidenceMode: evidenceMode(ctx.config, role, ctx),
     });
   };
 
@@ -332,7 +335,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     const dryGoals = buildDryRunGoalRows(ctx, goalsDoc);
     const allGoalTasksNow = ctx.store.listTasks(ctx.taskSet, { modeScope: 'goals' }).filter((t) => !t.parent_id);
     const openFindings = ctx.store.listReviewFindings({ taskSet: ctx.taskSet, status: 'open' });
-    const recentReviews = ctx.store.listReviewPasses({ taskSet: ctx.taskSet, limit: 15 });
+    const recentReviews = ctx.store.recentReviewPasses(ctx.taskSet, 8);
     const globalSteerRows = ctx.store.pendingSteering(ctx.taskSet, GLOBAL_STEERING_KEY);
     const goalSteerRows = dryGoals.map((g) => ({
       goalId: g.id,
@@ -367,7 +370,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
       allowedVerifyProfiles: ctx.config.verify.profiles,
       consecutiveReviewFixCycles: 0,
       maxReviewFixCycles: ctx.config.goals.maxReviewFixCycles,
-      readOnlyEvidenceMode: evidenceMode(ctx.config, ctx.config.goals.plannerRole),
+      readOnlyEvidenceMode: evidenceMode(ctx.config, ctx.config.goals.plannerRole, ctx),
     });
     const gapRes = await runLiveGapAnalysis({
       config: ctx.config,
@@ -397,9 +400,8 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
 
   // Establish immutable diff-gate baseline for this task set (reset only via reset --all or --baseline).
   const goalSetState = ctx.store.ensureGoalSetState(ctx.taskSet, initialBase, {
+    // Leave the old hashes intact until syncGoalsToStore compares and advances them atomically.
     forceBaseline: flags.baseline !== undefined,
-    goalsSha256: goalsDoc.sha256,
-    designSha256: manifest.sha256,
   });
   ctx.store.updateRun(ctx.runId, {
     mode: 'goals',
@@ -437,8 +439,9 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     const liveCommitTree = commitTreeRevision(ctx.paths.root, ctx.protectedPaths)?.tree;
     const pending = ctx.store.listReviewPasses({ taskSet: ctx.taskSet, status: 'pending' });
     for (const pass of pending) {
-      if (liveNonProtected && pass.reviewed_tree_sha !== liveNonProtected) {
-        ctx.store.updateReviewPass(pass.id, { status: 'superseded', summary: 'worktree tree changed before pending review executed' });
+      if (!liveNonProtected || pass.reviewed_tree_sha !== liveNonProtected ||
+          pass.goals_sha256 !== goalsDoc.sha256 || pass.design_manifest_sha256 !== manifest.sha256) {
+        ctx.store.updateReviewPass(pass.id, { status: 'superseded', summary: 'candidate or requirements changed before pending review executed' });
         continue;
       }
       const reviewCeiling = checkRunCeilings(ctx, pass.source_task_id ?? undefined);
@@ -457,7 +460,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         designContext: currentDesignContext(role),
         commitTreeSha: liveCommitTree ?? pass.reviewed_tree_sha,
         protectedPaths: ctx.protectedPaths,
-        readOnlyEvidenceMode: evidenceMode(ctx.config, role),
+        readOnlyEvidenceMode: evidenceMode(ctx.config, role, ctx),
       });
       if (!ran.ok) {
         return haltResult(ctx, { category: ran.haltCategory ?? 'review_unavailable', reason: `${pass.pass_kind} failed: ${ran.error ?? 'unavailable'}`, taskId: pass.source_task_id ?? undefined }, 3, budgetState.processed);
@@ -487,7 +490,10 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     const recoveryProtected = unionProtectedPaths(ctx.protectedPaths, utPreProtected);
 
     // 1. Crash reconciliation for Git-committed / DB-unfinalized task (`status === 'finalizing'`).
-    if (ut.status === 'finalizing' && ut.finalizing_tree_sha) {
+    if (ut.status === 'finalizing' && ctx.store.pendingSubtasks(ut.id, ctx.taskSet).length) {
+      // A prior version may have promoted this parent with an unfinished obligation.
+      ctx.store.updateTask(ut.id, ctx.taskSet, { status: 'running', approved_tree_sha: null });
+    } else if (ut.status === 'finalizing' && ut.finalizing_tree_sha) {
       const headTree = git(ctx.paths.root, ['rev-parse', 'HEAD^{tree}']).stdout;
       if (headTree === ut.finalizing_tree_sha) {
         // Sync index atomically preserving staged protected edits (in case crash occurred between update-ref and index swap).
@@ -509,7 +515,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
             final_non_protected_tree_sha: nonProt,
             finalizing_tree_sha: null,
             finalizing_non_protected_tree_sha: null,
-            summary: 'done (reconciled after finalizing crash)',
+            summary: ut.summary || 'done (reconciled after finalizing crash)',
           });
           enqueuePostTaskReviewsInTx({
             store: ctx.store,
@@ -605,7 +611,12 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
 
     const resumedTask = toDynamicTaskObject(ut);
     if (ut.spec_markdown) ctx.taskBodies.set(ut.id, ut.spec_markdown);
-    const verifyPlan = resolveGoalVerifyPlan(ctx.config, ctx.paths.root, { goalsDoc, verifyProfiles: ut.verifyProfiles });
+    let verifyPlan;
+    try {
+      verifyPlan = resolveGoalVerifyPlan(ctx.config, ctx.paths.root, { goalsDoc, verifyProfiles: ut.verifyProfiles });
+    } catch (error) {
+      return haltResult(ctx, { category: 'verification', reason: (error as Error).message, taskId: ut.id }, 3, budgetState.processed);
+    }
     const completedSoFar = ctx.store.listTasks(ctx.taskSet, { modeScope: 'goals' }).filter((t) => !t.parent_id && ['done', 'accepted'].includes(t.status)).length;
     const outcome = await runTask(ctx, resumedTask, {
       preReviewMode: ctx.config.goals.preReviewMode,
@@ -700,7 +711,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
 
     const allGoalTasksNow = ctx.store.listTasks(ctx.taskSet, { modeScope: 'goals' }).filter((t) => !t.parent_id);
     const openFindings = ctx.store.listReviewFindings({ taskSet: ctx.taskSet, status: 'open' });
-    const recentReviews = ctx.store.listReviewPasses({ taskSet: ctx.taskSet, limit: 15 });
+    const recentReviews = ctx.store.recentReviewPasses(ctx.taskSet, 8);
     const globalSteerRows = ctx.store.pendingSteering(ctx.taskSet, GLOBAL_STEERING_KEY);
     const goalSteerRows = activeGoals.map((g) => ({
       goalId: g.id,
@@ -738,7 +749,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
       allowedVerifyProfiles: ctx.config.verify.profiles,
       consecutiveReviewFixCycles,
       maxReviewFixCycles: ctx.config.goals.maxReviewFixCycles,
-      readOnlyEvidenceMode: evidenceMode(ctx.config, ctx.config.goals.plannerRole),
+      readOnlyEvidenceMode: evidenceMode(ctx.config, ctx.config.goals.plannerRole, ctx),
     });
     changeDiff = undefined;
 

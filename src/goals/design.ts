@@ -5,6 +5,7 @@ import type { Config } from '../config.js';
 import { dirtyFiles, type ProtectedSnapshot } from '../git.js';
 import { rel, type Paths } from '../paths.js';
 import type { SymphonyStore, TaskRow } from '../store/index.js';
+import { UsageError } from '../util.js';
 import type { ParsedGoalsDoc } from './parser.js';
 
 export interface DesignDocEntry {
@@ -39,21 +40,19 @@ function extractHeadings(markdown: string): string[] {
   return out;
 }
 
-function walkMarkdown(absTarget: string, root: string, out: Map<string, string>, depth = 6): void {
+function walkDesignFiles(absTarget: string, root: string, out: Map<string, string>, depth = 6): void {
   if (depth < 0 || !existsSync(absTarget)) return;
   let st;
   try { st = statSync(absTarget); } catch { return; }
   if (st.isFile()) {
-    if (/\.md$/i.test(absTarget)) {
-      const r = rel(root, absTarget);
-      if (r && !out.has(r)) out.set(r, absTarget);
-    }
+    const r = rel(root, absTarget);
+    if (r && !out.has(r)) out.set(r, absTarget);
     return;
   }
   if (!st.isDirectory()) return;
   for (const name of readdirSync(absTarget).sort()) {
     if (SKIP_DIRS.has(name)) continue;
-    walkMarkdown(join(absTarget, name), root, out, depth - 1);
+    walkDesignFiles(join(absTarget, name), root, out, depth - 1);
   }
 }
 
@@ -163,11 +162,12 @@ export function resolveEffectiveProtectedPaths(
 /** Discover `docs/design/**` and configured extra design docs and compute a deterministic SHA-256 manifest. */
 export function buildDesignManifest(paths: Paths, config: Config, goalsDoc?: ParsedGoalsDoc): DesignManifest {
   const files = new Map<string, string>();
-  walkMarkdown(paths.designDir, paths.root, files);
+  walkDesignFiles(paths.designDir, paths.root, files);
   const extra = [...config.goals.designDocs, ...(goalsDoc?.frontMatter.designDocs ?? [])];
   for (const entry of extra) {
     const abs = isAbsolute(entry) ? entry : resolve(paths.root, entry);
-    walkMarkdown(abs, paths.root, files);
+    if (!existsSync(abs) && abs !== paths.designDir) throw new UsageError('Missing design reference: ' + entry, 4);
+    walkDesignFiles(abs, paths.root, files);
   }
   const goalsRel = rel(paths.root, paths.goals);
   files.delete(goalsRel);
@@ -175,14 +175,13 @@ export function buildDesignManifest(paths: Paths, config: Config, goalsDoc?: Par
   const entries: DesignDocEntry[] = [];
   for (const relPath of [...files.keys()].sort()) {
     const absPath = files.get(relPath)!;
-    let content = '';
-    try { content = readFileSync(absPath, 'utf8'); } catch { continue; }
+    const bytes = readFileSync(absPath);
     entries.push({
       relPath,
       absPath,
-      bytes: Buffer.byteLength(content, 'utf8'),
-      sha256: sha256(content),
-      headings: extractHeadings(content),
+      bytes: bytes.length,
+      sha256: createHash('sha256').update(bytes).digest('hex'),
+      headings: /\.md$/i.test(relPath) ? extractHeadings(bytes.toString('utf8')) : [],
     });
   }
   const aggregate = sha256(JSON.stringify(entries.map((e) => ({ p: e.relPath, h: e.sha256 }))));
@@ -225,6 +224,7 @@ export function renderDesignContext(
   const omitted: string[] = [];
 
   for (const e of ordered) {
+    if (!/\.md$/i.test(e.relPath)) { omitted.push(e.relPath); continue; }
     let text = '';
     try { text = readFileSync(e.absPath, 'utf8').trim(); } catch { continue; }
     const section = `#### ${e.relPath}\n${text}`;

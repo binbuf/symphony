@@ -91,3 +91,18 @@ test('doctor fails on a daemon lock held by a live process', async () => {
     child.kill();
   }
 });
+
+test('doctor warns about an aliased art reviewer without failing text projects', () => {
+  const { paths } = project();
+  const config = structuredClone(fakeConfig());
+  config.execution.mode = 'goals';
+  config.models.advisor = { role: 'art' };
+  config.goals.artPass.role = 'advisor';
+  const checks = runDoctor({ paths, config, skipCatalog: true, skipAuth: true });
+  const warning = checks.find(c => c.name === 'art-review');
+  assert.equal(warning?.level, 'warn');
+  assert.match(warning!.detail, /independent/);
+  assert.match(warning!.detail, /multimodal/);
+  assert.equal(DEFAULTS.goals.artPass.role, 'advisor');
+  assert.equal(DEFAULTS.goals.codeReview.cadence, 'every_task');
+});

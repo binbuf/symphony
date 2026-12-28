@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { activeAuxiliaryRoles, assertAuxiliaryReadOnly } from './advisor/index.js';
 import { validateModelCatalog } from './catalog.js';
-import { MODEL_ROLES, resolveRole, resolveVerify, type CliOverrides, type Config } from './config.js';
+import { MODEL_ROLES, resolveRole, resolveSession, resolveVerify, type CliOverrides, type Config } from './config.js';
 import { dirtyFiles, gitAvailable, gitToplevel } from './git.js';
 import { loadGoalsDoc, resolveExecutionMode } from './goals/index.js';
 import { pidAlive, readDaemonLock } from './daemon/lock.js';
@@ -161,6 +161,14 @@ export function runDoctor(i: DoctorInput): Check[] {
     add('read-only', 'ok', `auxiliary sessions fail-closed read-only: ${details || '(none active)'}`);
   } catch (e) {
     add('read-only', 'fail', (e as Error).message);
+  }
+
+  if (mode === 'goals' && config.goals.artPass.enabled && config.goals.artPass.cadence !== 'off') {
+    const reviewer = resolveSession(config, { role: config.goals.artPass.role, cli: i.cli }).spec;
+    const artist = resolveSession(config, { assignedRole: 'art', cli: i.cli }).spec;
+    const shared = artist.providerName === reviewer.providerName && artist.model === reviewer.model;
+    add('art-review', 'warn', (shared ? 'Art reviewer is not independent of the artist. ' : '') +
+      'Native multimodal delivery is unverified. Source review alone cannot certify rendered media.');
   }
 
   const verify = resolveVerify(config, undefined, paths.root);

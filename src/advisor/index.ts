@@ -1,3 +1,5 @@
+import { z } from 'zod';
+import { controlJson, legacyLine, runControl, verdictOf, version } from '../control-response.js';
 import { createHash } from 'node:crypto';
 import type { Config, ModelRoleName } from '../config.js';
 import { resolveRole } from '../config.js';
@@ -15,39 +17,29 @@ export function sha256(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
-/** Parse `AUTHOR_STATUS: SATISFIED|REVISE` and extract the draft text preceding it. */
+const status = z.enum(['SATISFIED', 'REVISE']);
+function authorDecision(text: string) {
+  const legacy = legacyLine(text, 'AUTHOR_STATUS');
+  const parsed = z.strictObject({ version, status, draft: z.string() }).safeParse(
+    legacy ? { status: legacy.value, draft: legacy.body } : controlJson(text));
+  return parsed.success ? parsed.data : undefined;
+}
+
 export function parseAuthorOutput(text: string): { draft: string; status: AuthorStatus; reply: string } {
-  const matches = [...text.matchAll(/^\s*AUTHOR_STATUS\s*:\s*(SATISFIED|REVISE)\b\s*$/gim)];
-  const last = matches[matches.length - 1];
-  if (!last || last.index === undefined) {
-    return { draft: cleanDraft(text), status: 'REVISE', reply: '' };
-  }
-  const draft = cleanDraft(text.slice(0, last.index));
-  const reply = text.slice(last.index + last[0].length).trim();
-  return { draft, status: last[1].toUpperCase() as AuthorStatus, reply };
+  const decision = authorDecision(text);
+  return { draft: cleanDraft(decision?.draft ?? ''), status: decision?.status ?? 'REVISE', reply: '' };
 }
 
-/** Parse `ADVISOR_STATUS: SATISFIED|REVISE` and extract feedback. */
 export function parseAdvisorOutput(text: string): { status: AdvisorStatus; feedback: string } {
-  const matches = [...text.matchAll(/^\s*ADVISOR_STATUS\s*:\s*(SATISFIED|REVISE)\b\s*$/gim)];
-  const last = matches[matches.length - 1];
-  if (!last || last.index === undefined) {
-    return { status: 'REVISE', feedback: text.trim() || 'Advisor returned no status.' };
-  }
-  const feedback = `${text.slice(0, last.index)}${text.slice(last.index + last[0].length)}`.trim();
-  return { status: last[1].toUpperCase() as AdvisorStatus, feedback };
+  const legacy = legacyLine(text, 'ADVISOR_STATUS');
+  const parsed = z.strictObject({ version, status, feedback: z.string() }).safeParse(
+    legacy ? { status: legacy.value, feedback: legacy.body } : controlJson(text));
+  return parsed.success ? parsed.data : { status: 'REVISE', feedback: 'Invalid advisor decision' };
 }
 
-/** Parse a pre/post review verdict (`APPROVED`, `NEEDS_CHANGES`, `PIVOT_NEEDED`, `BLOCKED`). */
 export function parseReviewVerdict(text: string): { verdict: ReviewVerdict | undefined; feedback: string } {
-  const re = /^\s*(?:VERDICT|ADVISOR_STATUS)\s*:\s*(APPROVED|NEEDS_CHANGES|PIVOT_NEEDED|BLOCKED|SATISFIED|REVISE)\b\s*$/gim;
-  const matches = [...text.matchAll(re)];
-  const last = matches[matches.length - 1];
-  if (!last) return { verdict: undefined, feedback: text.trim() };
-  let raw = last[1].toUpperCase();
-  if (raw === 'SATISFIED') raw = 'APPROVED';
-  if (raw === 'REVISE') raw = 'NEEDS_CHANGES';
-  return { verdict: raw as ReviewVerdict, feedback: text.trim() };
+  const decision = verdictOf(text, ['APPROVED', 'NEEDS_CHANGES', 'PIVOT_NEEDED', 'BLOCKED']);
+  return { verdict: decision?.verdict, feedback: decision?.feedback || text.trim() };
 }
 
 function cleanDraft(text: string): string {
@@ -182,7 +174,7 @@ export async function runAdvisorPreReview(opts: {
     const skipAuthor = round === 1 && opts.mode === 'advisor_only' && Boolean(plan);
     if (!skipAuthor) {
       const advisorNote = advisorApprovedSha === planSha && authorStatus === 'REVISE'
-        ? `The Advisor approved your previous draft (sha256 ${planSha.slice(0, 12)}), but you marked AUTHOR_STATUS: REVISE.\nReview the complete current draft below. Either return a complete revised plan, OR confirm the exact draft below unchanged by repeating it in full (or writing \`CONFIRM_DRAFT_SHA: ${planSha.slice(0, 12)}\`) followed by AUTHOR_STATUS: SATISFIED.\nAdvisor notes:\n${advisorFeedback}`
+        ? `The Advisor approved your previous draft (sha256 ${planSha.slice(0, 12)}), but you marked AUTHOR_STATUS: REVISE.\nReview the complete current draft below. Either return a complete revised plan, OR confirm the exact draft below unchanged by repeating it in full (or writing \`CONFIRM_DRAFT_SHA: ${planSha.slice(0, 12)}\`) with JSON status SATISFIED.\nAdvisor notes:\n${advisorFeedback}`
         : (advisorFeedback ? `Advisor feedback from the previous round:\n${advisorFeedback}` : 'This is the first drafting round.');
       const authorPrompt = [
         `You are the Author reviewing the design for task ${opts.taskId}.`,
@@ -195,15 +187,15 @@ export async function runAdvisorPreReview(opts: {
         plan
           ? `Return the complete, implementation-ready plan (or confirm the exact current draft unchanged with \`CONFIRM_DRAFT_SHA: ${planSha.slice(0, 12)}\`). Do not modify files.`
           : 'Draft a concrete, implementation-ready plan against the live codebase and memory. Do not modify files.',
-        'End with exactly one line: AUTHOR_STATUS: SATISFIED or AUTHOR_STATUS: REVISE.',
+        'Return only JSON {"status":"SATISFIED|REVISE","draft":"full draft or CONFIRM_DRAFT_SHA line"}.',
       ].filter(Boolean).join('\n\n');
-      const authorRes = await opts.runSession({
+      const authorRes = await runControl(opts.runSession, {
         kind: 'author_review',
         role: config.advisor.authorRole,
         prompt: authorPrompt,
         taskId: opts.taskId,
         timeoutMin: config.advisor.timeoutMin,
-      });
+      }, text => authorDecision(text) ? undefined : 'Invalid author_review response');
       history.push({ round, role: 'author', prompt: authorPrompt, response: authorRes.text, ok: authorRes.ok });
       if (!authorRes.ok) {
         return {
@@ -217,9 +209,9 @@ export async function runAdvisorPreReview(opts: {
           history,
         };
       }
-      const confirmSha = parseConfirmDraftSha(authorRes.text);
-      const strippedConfirm = authorRes.text.replace(/^\s*CONFIRM_DRAFT_SHA\s*:\s*[a-f0-9]{8,64}\b\s*$/gim, '');
-      const parsedAuthor = parseAuthorOutput(strippedConfirm);
+      const parsedAuthor = parseAuthorOutput(authorRes.text);
+      const confirmSha = parseConfirmDraftSha(parsedAuthor.draft);
+      if (confirmSha && /^CONFIRM_DRAFT_SHA:\s*[a-f0-9]{8,64}$/i.test(parsedAuthor.draft)) parsedAuthor.draft = '';
       const explicitConfirm = Boolean(plan && confirmSha && planSha.startsWith(confirmSha) && !parsedAuthor.draft);
 
       if (explicitConfirm) {
@@ -263,15 +255,15 @@ export async function runAdvisorPreReview(opts: {
       `Structured context pack:\n${opts.contextPack}`,
       `Author's draft plan (sha256 ${planSha.slice(0, 12)}, authorStatus=${authorStatus}):\n${plan}`,
       selectionRubric,
-      'End with exactly one line: VERDICT: APPROVED or VERDICT: NEEDS_CHANGES.',
+      'Return only JSON {"verdict":"APPROVED|NEEDS_CHANGES","feedback":"..."}',
     ].filter(Boolean).join('\n\n');
-    const advisorRes = await opts.runSession({
+    const advisorRes = await runControl(opts.runSession, {
       kind: 'advisor_pre',
       role: config.advisor.advisorRole,
       prompt: advisorPrompt,
       taskId: opts.taskId,
       timeoutMin: config.advisor.timeoutMin,
-    });
+    }, text => verdictOf(text, ['APPROVED', 'NEEDS_CHANGES']) ? undefined : 'Invalid advisor_pre response');
     history.push({ round, role: 'advisor', prompt: advisorPrompt, response: advisorRes.text, ok: advisorRes.ok });
     if (!advisorRes.ok) {
       return {
@@ -338,16 +330,16 @@ export async function runAdvisorPostReview(opts: {
     `Candidate tree: ${opts.candidateTree}`,
     `Diff (taskBaseSha..candidateTree):\n${opts.diff || '(empty diff)'}`,
     `Deterministic gate evidence:\n${opts.gateEvidence || '(none)'}`,
-    'Verify the implementation matches the plan and task. Do not modify files.',
-    'Return exactly one verdict line: VERDICT: APPROVED, VERDICT: NEEDS_CHANGES, VERDICT: PIVOT_NEEDED, or VERDICT: BLOCKED.',
+    'Check the task contract against this candidate and current observations. Try a counterexample, check for weakened tests and explain missing evidence. Distinguish repairs from strategy changes. Do not modify files.',
+    'Return only JSON {"verdict":"APPROVED|NEEDS_CHANGES|PIVOT_NEEDED|BLOCKED","feedback":"..."}',
   ].join('\n\n');
-  const res = await opts.runSession({
+  const res = await runControl(opts.runSession, {
     kind: 'advisor_post',
     role: opts.config.advisor.advisorRole,
     prompt,
     taskId: opts.taskId,
     timeoutMin: opts.config.advisor.timeoutMin,
-  });
+  }, text => parseReviewVerdict(text).verdict ? undefined : 'Invalid advisor_post response');
   if (!res.ok) {
     return {
       ok: false,

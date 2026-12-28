@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,9 +14,11 @@ import { main } from '../src/cli.js';
 import { gitRepo, tempDir, writeFakeProject } from './helpers.js';
 
 function deadPid(): number {
-  const r = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
-  assert.ok(r.pid);
-  return r.pid!;
+  // A freshly exited PID can already belong to another process by the daemon's liveness check.
+  // This positive signed PID is above Unix PID limits and cannot be a Windows process ID.
+  const pid = 0x7fffffff;
+  assert.equal(pidAlive(pid), false, 'expected absent daemon PID');
+  return pid;
 }
 
 test('atomic single-checkout lock: live PID with stale heartbeat is never auto-reclaimed', () => {
@@ -180,6 +182,7 @@ test('orphan reconciliation kills orphan process trees, marks sessions interrupt
     assert.equal(res.sessionsInterrupted, 1);
     assert.equal(res.tasksReset, 1);
     assert.equal(store.getSession('s_orphan')?.status, 'interrupted');
+    assert.equal((await reconcileOrphans(store, paths, DEFAULTS)).sessionsInterrupted, 0);
     const task = store.getTask('T01');
     assert.equal(task?.status, 'pending');
     assert.equal(task?.attempts, 2, 'crash recovery must not burn an attempt');
@@ -236,4 +239,23 @@ test('daemon startup reaps the previous worker even after --wait records a crash
     store.close();
     if (child.pid && pidAlive(child.pid)) child.kill('SIGKILL');
   }
+});
+
+test('orphan fixture uses a stable absent PID and reconciliation is idempotent', async () => {
+  const dir = tempDir('symphony-reconcile-unit-');
+  const paths = resolvePaths(dir);
+  const store = openStore(paths);
+  try {
+    const pid = deadPid();
+    assert.equal(pidAlive(pid), false);
+    store.createRun({ id: 'crashed', pid, status: 'running' });
+    store.upsertTask({ id: 'T01', title: 'work', status: 'running' });
+    store.updateTask('T01', 'default', { attempts: 2 });
+    store.createSession({ id: 's', runId: 'crashed', taskId: 'T01', kind: 'execution', provider: 'fake', status: 'running' });
+    const first = await reconcileOrphans(store, paths, DEFAULTS);
+    assert.equal(first.sessionsInterrupted, 1);
+    assert.equal(first.tasksReset, 1);
+    assert.equal(store.getTask('T01')?.attempts, 2);
+    assert.deepEqual(await reconcileOrphans(store, paths, DEFAULTS), { sessionsInterrupted: 0, tasksReset: 0, worktreesRecovered: 0 });
+  } finally { store.close(); }
 });

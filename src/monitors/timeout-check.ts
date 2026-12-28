@@ -1,3 +1,5 @@
+import { z } from 'zod';
+import { controlJson, version } from '../control-response.js';
 import { nowIso } from '../util.js';
 
 export type TimeoutVerdict = 'healthy' | 'kill_and_rerun' | 'block' | 'inconclusive';
@@ -11,40 +13,12 @@ export interface ParsedTimeoutVerdict {
 /** Parse a timeoutCheck LLM response. Any malformed/empty response is `inconclusive`, never a kill. */
 export function parseTimeoutVerdict(text: string | undefined): ParsedTimeoutVerdict {
   const raw = (text ?? '').trim();
-  if (!raw) return { verdict: 'inconclusive', diagnosis: 'empty timeoutCheck response', raw };
-  // JSON object response, possibly inside a fenced block.
-  const jsonCandidate = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-  if (jsonCandidate.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(jsonCandidate) as Record<string, unknown>;
-      const rawVerdict = typeof parsed.verdict === 'string' ? parsed.verdict : typeof parsed.action === 'string' ? parsed.action : '';
-      const verdict = normalizeVerdict(rawVerdict);
-      if (verdict) {
-        const diagnosis = typeof parsed.diagnosis === 'string'
-          ? parsed.diagnosis
-          : typeof parsed.reason === 'string' ? parsed.reason : '';
-        return { verdict, diagnosis, raw };
-      }
-    } catch { /* fall through to line parsing */ }
-  }
-  const re = /^\s*(?:VERDICT|ACTION|STATUS)\s*:\s*([A-Za-z_-]+)\s*$/gim;
-  const matches = [...raw.matchAll(re)];
-  const last = matches[matches.length - 1];
-  if (!last) return { verdict: 'inconclusive', diagnosis: 'timeoutCheck response had no parseable verdict', raw };
-  const verdict = normalizeVerdict(last[1]);
-  if (!verdict) return { verdict: 'inconclusive', diagnosis: `unrecognised timeoutCheck verdict "${last[1]}"`, raw };
-  const diagnosisMatch = /^\s*DIAGNOSIS\s*:\s*(.+)$/gim.exec(raw);
-  const diagnosis = diagnosisMatch ? diagnosisMatch[1].trim() : raw.split(/\r?\n/).filter((l) => l.trim() && !/^\s*(VERDICT|ACTION|STATUS)\s*:/i.test(l)).join(' ').trim();
-  return { verdict, diagnosis, raw };
-}
-
-function normalizeVerdict(raw: string): TimeoutVerdict | undefined {
-  const v = raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
-  if (v === 'healthy' || v === 'ok' || v === 'continue') return 'healthy';
-  if (v === 'kill_and_rerun' || v === 'kill_rerun' || v === 'rerun' || v === 'kill') return 'kill_and_rerun';
-  if (v === 'block' || v === 'blocked' || v === 'stop') return 'block';
-  if (v === 'inconclusive') return 'inconclusive';
-  return undefined;
+  const legacy = /^VERDICT:[ \t]*([a-z_]+)(?:\r?\nDIAGNOSIS:[ \t]*([^\r\n]+))?$/i.exec(raw);
+  const input = legacy ? { verdict: legacy[1].toLowerCase(), diagnosis: legacy[2] } : controlJson(raw);
+  const parsed = z.strictObject({
+    version, verdict: z.enum(['healthy', 'kill_and_rerun', 'block', 'inconclusive']), diagnosis: z.string().default(''),
+  }).safeParse(input);
+  return parsed.success ? { ...parsed.data, raw } : { verdict: 'inconclusive', diagnosis: 'Invalid timeout decision', raw };
 }
 
 export interface CheckVerdictEnvelope {

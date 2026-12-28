@@ -171,3 +171,11 @@ test('a deliberate quit kill interrupts the session and ends it promptly', async
   assert.equal(out.result.ok, false);
   assert.equal(out.result.errorSubtype, 'interrupted');
 });
+
+test('verify repair uses the repair deadline, independent of worker limits', async () => {
+  const { DEFAULTS, resolveSession } = await import('../src/config.js');
+  const cfg = structuredClone(DEFAULTS);
+  assert.equal(resolveSession(cfg, { kind: 'verify_repair' }).spec.timeoutMin, 45);
+  cfg.verify.repairTimeoutMin = 7;
+  assert.equal(resolveSession(cfg, { kind: 'verify_repair' }).spec.timeoutMin, 7);
+});

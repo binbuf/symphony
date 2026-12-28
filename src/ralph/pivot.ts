@@ -47,6 +47,10 @@ function taskStatus(store: SymphonyStore, taskSet: string, id: string): string |
   return store.getTask(id, taskSet)?.status;
 }
 
+export function isChildId(id: string, parent: string): boolean {
+  return id.startsWith(parent + '.') && /^[1-9]\d*$/.test(id.slice(parent.length + 1));
+}
+
 function nextSubtaskId(parentId: string, existing: Set<string>): string {
   const base = parentId.includes('.') ? parentId : parentId;
   for (let i = 1; i < 1000; i++) {
@@ -122,11 +126,13 @@ export function validatePivotProposal(
   }
 
   const subtasks = proposal.subtasks ?? [];
-  if (opts.maxSubtasksPerTask !== undefined && subtasks.length > opts.maxSubtasksPerTask) {
+  const existingCount = opts.parentTaskId ? tasks.filter(t => t.parent_id === opts.parentTaskId).length : 0;
+  if (opts.maxSubtasksPerTask !== undefined && existingCount + subtasks.length > opts.maxSubtasksPerTask) {
     issues.push(`pivot creates ${subtasks.length} subtasks, above maxSubtasksPerTask (${opts.maxSubtasksPerTask})`);
   }
   const subtaskIds: string[] = [];
   for (const st of subtasks) {
+    if (st.role && !['art', 'workhorse', 'escalation'].includes(st.role)) issues.push('invalid execution role: ' + st.role);
     const parentId = st.parent_id ?? st.parentId ?? opts.parentTaskId;
     if (opts.allowCrossTaskPivot === false && opts.parentTaskId && parentId !== opts.parentTaskId) {
       issues.push(`cross-task subtask creation disallowed in goals mode: subtask "${st.title}" must target ${opts.parentTaskId}`);
@@ -135,15 +141,17 @@ export function validatePivotProposal(
       if (otherScopeIds.has(parentId)) issues.push(`subtask "${st.title}" references parent ${parentId} in another mode_scope`);
       const parent = existing.get(parentId);
       if (!parent && !newIds.has(parentId)) issues.push(`subtask "${st.title}" has unknown parent ${parentId}`);
-      else if (parent && parent.status !== 'pending' && !opts.allowNonPendingParent) {
+      else if (parent && parent.status !== 'pending' && !(opts.allowNonPendingParent
+        && parentId === opts.parentTaskId && ['running', 'verifying', 'reviewing'].includes(parent.status))) {
         issues.push(`parent task ${parentId} is ${parent.status} (immutable); pivots may only modify pending tasks`);
       }
     }
     const id = st.id ?? (parentId ? nextSubtaskId(parentId, new Set([...existing.keys(), ...otherScopeIds, ...newIds])) : nextSubtaskId('S', new Set([...existing.keys(), ...otherScopeIds, ...newIds])));
+    if (parentId && !isChildId(id, parentId)) issues.push(`subtask id ${id} must be ${parentId}.<positive integer>`);
     if (newIds.has(id) || existing.has(id) || otherScopeIds.has(id)) issues.push(`subtask id ${id} already exists`);
     newIds.add(id);
     subtaskIds.push(id);
-    const depth = splitDepth(id.replace('.', '')) || id.split('.').length - 1;
+    const depth = Math.max(splitDepth(id), id.split('.').length - 1, parentId?.split('.').length ?? 0);
     if (opts.maxSubtaskDepth !== undefined && opts.maxSubtaskDepth > 0 && depth > opts.maxSubtaskDepth) {
       issues.push(`subtask ${id} exceeds maxSubtaskDepth (${opts.maxSubtaskDepth})`);
     }
@@ -181,6 +189,13 @@ export function validatePivotProposal(
       if (dep === id) issues.push(`task ${id} depends on itself`);
     }
   }
+  // A parent waits for its children even when there is no explicit dependency row.
+  // Include those edges in cycle detection only, without persisting artificial dependencies.
+  const addChild = (parent: string | undefined | null, id: string) => {
+    if (parent && deps.has(parent)) deps.get(parent)!.push(id);
+  };
+  for (const t of tasks) addChild(t.parent_id, t.id);
+  subtasks.forEach((st, i) => addChild(st.parent_id ?? st.parentId ?? opts.parentTaskId, subtaskIds[i]));
   const contracts = new Map([...deps.entries()].map(([id, list]) => [id, { dependsOn: list, blocks: [], acceptance: [] }]));
   const cycle = findCycle([...known], contracts);
   if (cycle) issues.push(`dependency cycle: ${cycle.join(' -> ')}`);
@@ -244,7 +259,8 @@ export function applyPivotProposal(
         title: st.title,
         sortOrder: 9000 + createdIds.indexOf(st.id),
         status: 'pending',
-        assignedRole: st.role ?? null,
+        assignedRole: st.parentId && store.getTask(st.parentId, taskSet)?.assigned_role === 'escalation'
+          ? 'escalation' : st.role ?? null,
       });
     }
     for (const [id, deps] of newDeps) store.setTaskDependencies(taskSet, id, deps);

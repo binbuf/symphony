@@ -1,3 +1,4 @@
+import { runControl, verdictOf } from '../control-response.js';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { evaluateAcceptance, parseAcceptanceSpec } from '../acceptance.js';
@@ -11,7 +12,9 @@ import {
   type PreReviewResult,
 } from '../advisor/index.js';
 import type { CliOverrides, Config, ModelRoleName, PreReviewMode } from '../config.js';
-import { isFlexVariant, resolveRole, resolveSession, resolveVerify } from '../config.js';
+import { isFlexVariant, resolveSession, resolveVerify } from '../config.js';
+import { getProvider } from '../providers/index.js';
+import { prepareReviewDiff } from '../review-diff.js';
 import { classifyFailure, type ErrorCategory, type FailureEvidence } from '../classify.js';
 import {
   changedFilesSince,
@@ -288,6 +291,16 @@ function applyStandardVariant(config: Config, variant: string | undefined, stand
 
 export function makeRunner(ctx: SharedRunCtx, opts: { retry?: boolean } = {}): AdvisorSessionRunner {
   return async (req): Promise<AdvisorSessionResult> => {
+    if (req.kind === 'art_pass') {
+      const reviewer = resolveSession(ctx.config, { role: req.role, cli: ctx.cli, env: ctx.env }).spec;
+      const contributors = new Set(ctx.store.listTasks(ctx.taskSet, { modeScope: ctx.modeScope })
+        .filter(t => req.taskId === 'art_pass' ? ['done', 'accepted'].includes(t.status)
+          : t.id === req.taskId || t.parent_id === req.taskId).map(t => t.id));
+      const sameProducer = ctx.store.listSessions({ taskSet: ctx.taskSet }).some(s =>
+        !!s.task_id && contributors.has(s.task_id) && ['execution', 'nudge', 'verify_repair'].includes(s.kind)
+        && s.provider === reviewer.providerName && (!s.model || !reviewer.model || s.model === reviewer.model));
+      if (sameProducer) return { ok: false, text: '', error: 'Art unassessed: choose an independent reviewer model', haltCategory: 'review_unavailable' };
+    }
     const attempts = opts.retry === false ? 1 : Math.max(1, ctx.config.retry.maxAttempts);
     let lastError = '';
     for (let attempt = 1; attempt <= attempts; attempt++) {
@@ -329,9 +342,9 @@ export function makeRunner(ctx: SharedRunCtx, opts: { retry?: boolean } = {}): A
   };
 }
 
-export function evidenceMode(config: Config, role: ModelRoleName): boolean {
-  const spec = resolveRole(config, role);
-  return spec.provider === 'fake';
+export function evidenceMode(config: Config, role: ModelRoleName, overrides: Pick<SharedRunCtx, 'cli' | 'env'> = {}): boolean {
+  const { spec } = resolveSession(config, { role, cli: overrides.cli, env: overrides.env, readOnly: true });
+  return getProvider(spec.providerName).readOnlyEnforcement !== 'flags';
 }
 
 // ── Fingerprint, candidate trees & approval binding ───────────────────────────
@@ -387,17 +400,9 @@ export function candidateTreeForReview(
   return headTree.code === 0 && headTree.stdout ? { tree: headTree.stdout } : undefined;
 }
 
-export function diffForReview(root: string, baseSha: string | null | undefined, candidateTree: string, excludePaths: string[] = []): string {
-  const base = baseSha?.trim() || EMPTY_TREE_SHA;
-  const excludes = excludePaths
-    .map((p) => p.replace(/\\/g, '/').replace(/^\.?\//, '').replace(/\/+$/, ''))
-    .filter(Boolean)
-    .map((p) => `:(exclude)${p}`);
-  const args = ['diff', '--no-color', base, candidateTree, ...(excludes.length ? ['--', '.', ...excludes] : [])];
-  const diff = git(root, args);
-  if (diff.code === 0) return diff.stdout;
-  const fallback = git(root, ['diff-tree', '-p', '--no-commit-id', base, candidateTree]);
-  return fallback.code === 0 ? fallback.stdout : '';
+export function diffForReview(root: string, baseSha: string | null | undefined, candidateTree: string, excludePaths: string[] = []): string | undefined {
+  const result = prepareReviewDiff(root, baseSha, candidateTree, excludePaths, Infinity, true);
+  return result.ok ? result.diff : undefined;
 }
 
 /** Verify the candidate commit tree still equals `approved_tree_sha`; invalidates approval on drift. */
@@ -665,6 +670,9 @@ function timeoutEvidence(ctx: SharedRunCtx, sessionId: string, handle: AgentSess
   ].join('\n\n');
 }
 
+class RepairDrift extends Error {}
+class RepairBlocked extends Error {}
+
 async function runExecutionWithTimeoutCheck(
   ctx: SharedRunCtx,
   task: Task,
@@ -672,7 +680,7 @@ async function runExecutionWithTimeoutCheck(
   item: TaskRow,
   role: ModelRoleName | undefined,
   prompt: string,
-  opts: { kind?: 'execution' | 'nudge'; variantOverride?: string; timeoutMin?: number } = {},
+  opts: { reserve: () => void; kind?: 'execution' | 'nudge' | 'verify_repair'; variantOverride?: string; timeoutMin?: number },
 ): Promise<ExecutionResult> {
   let timeoutKills = 0;
   let reruns = 0;
@@ -690,6 +698,18 @@ async function runExecutionWithTimeoutCheck(
       ...(ctx.cli ?? {}),
       ...(opts.variantOverride ? { variant: opts.variantOverride } : {}),
     };
+    const guardRepair = () => {
+      if (opts.kind !== 'verify_repair') return;
+      const drift = checkProtectedDrift(ctx, task.id);
+      if (drift.drifted) throw new RepairDrift('protected_docs_modified: ' + drift.files.join(', '));
+    };
+    guardRepair();
+    opts.reserve();
+    if (ctx.modeScope === 'goals') {
+      const reset = { verification_state: 'unverified', verified_tree_sha: null };
+      ctx.store.updateTask(task.id, ctx.taskSet, reset);
+      if (item.id !== task.id) ctx.store.updateTask(item.id, ctx.taskSet, reset);
+    }
     const handle = launchAgentSession({
       paths: ctx.paths,
       config: ctx.config,
@@ -821,6 +841,7 @@ async function runExecutionWithTimeoutCheck(
       monitor?.stop();
       if (monitor?.isInFlight) checkAbort.abort();
       await monitor?.drain();
+      guardRepair();
     });
     if (res.outcome.shutdownError) {
       ctx.store.updateTask(item.id, ctx.taskSet, { status: 'blocked', summary: res.outcome.shutdownError });
@@ -896,14 +917,18 @@ async function runSingleVerifyWithRepair(
   timeoutMin: number,
   sessionId: string | undefined,
   baseSha: string | undefined,
+  reserve: () => void,
   variantOverride?: string,
-): Promise<{ ok: boolean; summary: string }> {
+  planBudget?: { remaining: number },
+): Promise<{ ok: boolean; summary: string; restart?: boolean }> {
   const timeoutMs = Math.max(1000, Math.round(timeoutMin * 60_000));
   let res = await runVerify(ctx.paths.root, command, timeoutMs);
   if (!res.ok && ctx.config.verify.repair && ctx.config.verify.repairAttempts > 0) {
     for (let attempt = 1; attempt <= ctx.config.verify.repairAttempts; attempt++) {
+      if (planBudget && planBudget.remaining <= 0) break;
+      if (planBudget) planBudget.remaining--;
       addEvent(ctx, { taskId: item.id, type: 'status', message: `verify failed (exit ${res.code ?? 'none'}); starting repair session ${attempt}/${ctx.config.verify.repairAttempts}` });
-      const changed = git(ctx.paths.root, ['diff', '--name-only', baseSha || 'HEAD']).stdout.split('\n').filter(Boolean);
+      const changed = changedFilesSince(ctx.paths.root, baseSha, ctx.exclude);
       const protectedNote = ctx.protectedPaths.length
         ? `\n\nDo NOT modify protected human-authored documents: ${ctx.protectedPaths.join(', ')}.`
         : '';
@@ -915,23 +940,15 @@ async function runSingleVerifyWithRepair(
         verifyOutput: res.output,
         changedFiles: changed,
       })}${protectedNote}`;
-      const repair = await launchAgentSession({
-        paths: ctx.paths,
-        config: ctx.config,
-        store: ctx.store,
-        runId: ctx.runId,
-        taskSet: ctx.taskSet,
-        taskId: item.id,
-        fixtureTaskId: item.id,
-        kind: 'verify_repair',
-        assignedRole: item.assigned_role ?? undefined,
-        prompt,
-        task,
-        cli: { ...(ctx.cli ?? {}), ...(variantOverride ? { variant: variantOverride } : {}) },
-        env: ctx.env,
-        log: ctx.log,
-      }).done;
-      if (!repair.outcome.result.ok) break;
+      const parent = ctx.store.getTask(task.id, ctx.taskSet)!;
+      const repair = await runExecutionWithTimeoutCheck(ctx, task, parent, item, undefined, prompt, {
+        kind: 'verify_repair', variantOverride, reserve, timeoutMin: ctx.config.verify.repairTimeoutMin,
+      });
+      if (repair.blockedReason || repair.reportedStatus === 'blocked') {
+        throw new RepairBlocked(repair.blockedReason || repair.summary);
+      }
+      if (!repair.providerResultOk || repair.reportedStatus !== 'done') break;
+      if (planBudget) return { ok: false, restart: true, summary: 'repair completed, restarting all checks' };
       res = await runVerify(ctx.paths.root, command, timeoutMs);
       if (res.ok) break;
     }
@@ -957,7 +974,7 @@ async function verifyAndGate(
   item: TaskRow,
   sessionId: string | undefined,
   baseSha: string | undefined,
-  opts: { variantOverride?: string; verifyPlan?: GoalVerifyPlan } = {},
+  opts: { variantOverride?: string; verifyPlan?: GoalVerifyPlan; repairBudget: { remaining: number }; reserve: () => void },
 ): Promise<{ ok: boolean; blocked: boolean; verifyOk: boolean; verifySummary: string; gateSummary: string; reason?: string }> {
   let verifyOk = true;
   const verifySummaries: string[] = [];
@@ -965,18 +982,26 @@ async function verifyAndGate(
   if (ctx.modeScope === 'goals') {
     // Goals mode: strictly human-authored additive VerifyPlan (baseline first, then allowlisted profiles).
     const steps = opts.verifyPlan?.all ?? [];
-    if (!steps.length) {
-      verifySummaries.push('no verify command configured');
-    } else {
-      for (const step of steps) {
-        const stepRes = await runSingleVerifyWithRepair(ctx, task, item, step.command, step.timeoutMin, sessionId, baseSha, opts.variantOverride);
-        verifySummaries.push(`[${step.label}] ${stepRes.summary}`);
-        if (!stepRes.ok) {
-          verifyOk = false;
-          break;
-        }
+    const budget = opts.repairBudget;
+    let tree: string | undefined;
+    if (!steps.length) verifySummaries.push('unverified: no verify command configured');
+    for (let i = 0; i < steps.length; i++) {
+      if (i === 0) tree = worktreeRevision(ctx.paths.root, ctx.exclude)?.tree;
+      const step = steps[i];
+      const result = await runSingleVerifyWithRepair(ctx, task, item, step.command, step.timeoutMin, sessionId, baseSha, opts.reserve, opts.variantOverride, budget);
+      verifySummaries.push(`[${step.label}] ${result.summary}`);
+      if (result.restart) { i = -1; continue; }
+      if (!tree || worktreeRevision(ctx.paths.root, ctx.exclude)?.tree !== tree) {
+        verifySummaries.push('candidate changed during verification');
+        verifyOk = false;
+        break;
       }
+      if (!result.ok) { verifyOk = false; break; }
     }
+    const state = !steps.length ? 'unverified' : verifyOk ? 'passed' : 'failed';
+    const patch = { verification_state: state, verified_tree_sha: state === 'passed' ? tree : null };
+    ctx.store.updateTask(item.id, ctx.taskSet, patch);
+    if (item.id !== task.id) ctx.store.updateTask(task.id, ctx.taskSet, patch);
     // Never execute LLM-emitted `symphony-acceptance` blocks inside synthesized `spec_markdown`!
     const body = taskBody(ctx, task);
     if (/^[ \t]*```[ \t]*symphony-acceptance\b/im.test(body)) {
@@ -991,7 +1016,7 @@ async function verifyAndGate(
     return {
       ok: verifyOk,
       blocked: false,
-      verifyOk,
+      verifyOk: state === 'passed',
       verifySummary: verifySummaries.join('; '),
       gateSummary: '',
     };
@@ -1001,7 +1026,7 @@ async function verifyAndGate(
   const verifySpec = resolveVerify(ctx.config, task, ctx.paths.root);
   const runVerifyFn = (cmd: string, timeoutMs: number, env?: Record<string, string>) => runVerify(ctx.paths.root, cmd, timeoutMs, env);
   if (verifySpec) {
-    const stepRes = await runSingleVerifyWithRepair(ctx, task, item, verifySpec.command, verifySpec.timeoutMin, sessionId, baseSha, opts.variantOverride);
+    const stepRes = await runSingleVerifyWithRepair(ctx, task, item, verifySpec.command, verifySpec.timeoutMin, sessionId, baseSha, opts.reserve, opts.variantOverride);
     verifyOk = stepRes.ok;
     verifySummaries.push(stepRes.summary);
   } else {
@@ -1054,9 +1079,7 @@ async function verifyAndGate(
 // ── Subtask selection & creation ──────────────────────────────────────────────
 
 function pendingSubtasks(ctx: SharedRunCtx, parentId: string): TaskRow[] {
-  return ctx.store.listTasks(ctx.taskSet, { modeScope: ctx.modeScope })
-    .filter((t) => t.parent_id === parentId && !['done', 'accepted', 'superseded'].includes(t.status))
-    .sort((a, b) => a.sort_order - b.sort_order || a.id.localeCompare(b.id));
+  return ctx.store.pendingSubtasks(parentId, ctx.taskSet);
 }
 
 function selectReadySubtasks(ctx: SharedRunCtx, parentId: string): {
@@ -1082,15 +1105,14 @@ function selectReadySubtasks(ctx: SharedRunCtx, parentId: string): {
 function createBoundarySubtasks(ctx: SharedRunCtx, parentId: string, subtasks: BoundaryResponse['subtasks']): string[] {
   if (!subtasks.length) return [];
   const existing = ctx.store.listTasks(ctx.taskSet, { modeScope: ctx.modeScope }).filter((t) => t.parent_id === parentId).length;
-  const remaining = Math.max(0, ctx.config.ralph.maxSubtasksPerTask - existing);
-  if (remaining === 0) return [];
+  if (existing + subtasks.length > ctx.config.ralph.maxSubtasksPerTask) return [];
   const proposal: PivotProposal = {
-    subtasks: subtasks.slice(0, remaining).map((s) => ({ ...s, parent_id: parentId })),
+    subtasks: subtasks.map((s) => ({ ...s, parent_id: parentId })),
   };
   const res = applyPivotProposal(ctx.store, ctx.taskSet, proposal, {
     parentTaskId: parentId,
     maxSubtaskDepth: ctx.config.limits.maxSubtaskDepth,
-    maxSubtasksPerTask: remaining,
+    maxSubtasksPerTask: ctx.config.ralph.maxSubtasksPerTask,
     allowNonPendingParent: true,
     modeScope: ctx.modeScope,
     allowCrossTaskPivot: ctx.modeScope === 'roadmap',
@@ -1122,7 +1144,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
     return { kind: row.status === 'blocked' ? 'blocked' : 'failed', summary: row.summary ?? undefined };
   }
 
-  const resumeReview = row.status === 'reviewing';
+  const resumeReview = row.status === 'reviewing' && !pendingSubtasks(ctx, task.id).length;
   const baseSha = row.base_sha ?? headSha(ctx.paths.root) ?? EMPTY_TREE_SHA;
   const wasHeld = row.status === 'blocked' || row.status === 'failed';
   const nowBranch = currentBranch(ctx.paths.root);
@@ -1240,10 +1262,17 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
   }
 
   row = ctx.store.getTask(task.id, ctx.taskSet)!;
+  const repairBudget = { remaining: ctx.config.verify.repairAttempts };
   let sessionCount = 0;
+  const reserve = () => {
+    if (sessionCount >= ctx.config.ralph.maxSessionsPerTask) {
+      throw new RunCeilingError('maxSessionsPerTask exhausted before writable session', task.id);
+    }
+    sessionCount++;
+  };
   let subtasksCreated = 0;
   let readyForReview = false;
-  let lastVerifiedOk = false;
+  let canAdvance = false;
   let lastVerifySummary = '';
   let lastFingerprint: string | null = row.last_fingerprint;
   let stallRepeats = row.stall_repeats;
@@ -1289,7 +1318,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
       }
 
       const freshTaskRow = ctx.store.getTask(task.id, ctx.taskSet)!;
-      if (freshTaskRow.status === 'reviewing') { readyForReview = true; break; }
+      if (freshTaskRow.status === 'reviewing' && !pendingSubtasks(ctx, task.id).length) { readyForReview = true; break; }
       let selection = selectReadySubtasks(ctx, task.id);
       if (!selection.pending.length && ['done', 'accepted'].includes(freshTaskRow.status)) { readyForReview = true; break; }
 
@@ -1323,29 +1352,45 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
           pendingSubtasks: selection.pending.map((s) => s.id),
           ...(parentPlan ? { approvedPlan: parentPlan } : {}),
           ...(subtaskPlans.length ? { subtaskPlans } : {}),
-          readOnlyEvidenceMode: evidenceMode(ctx.config, managerRole),
+          readOnlyEvidenceMode: evidenceMode(ctx.config, managerRole, ctx),
         });
-        const boundaryRes = await runner({ kind: 'ralph_start', role: managerRole, prompt: startPrompt, taskId: task.id, timeoutMin: ctx.config.advisor.timeoutMin });
+        const boundaryRes = await runControl(runner, { kind: 'ralph_start', role: managerRole, prompt: startPrompt, taskId: task.id, timeoutMin: ctx.config.advisor.timeoutMin }, text => {
+          parseBoundaryResponse(text, { phase: 'start', parentTaskId: task.id });
+          return undefined;
+        });
         if (!boundaryRes.ok) {
           return { kind: 'halted', halt: { category: boundaryRes.haltCategory ?? 'ralph_unavailable', reason: `Ralph start boundary unavailable: ${boundaryRes.error ?? 'session failed'}`, taskId: task.id } };
         }
         boundary = parseBoundaryResponse(boundaryRes.text, { parentTaskId: task.id });
-        if (boundary.recommendedRole && !row.human_override_json) {
+        if (boundary.recommendedRole && !freshTaskRow.human_override_json && freshTaskRow.assigned_role !== 'escalation') {
           ctx.store.updateTask(task.id, ctx.taskSet, { assigned_role: boundary.recommendedRole });
         }
-        if (boundary.subtasks.length && ctx.config.ralph.allowSubtasks) {
-          const created = createBoundarySubtasks(ctx, task.id, boundary.subtasks);
+        if (boundary.subtasks.length && !ctx.config.ralph.allowSubtasks) {
+          const summary = 'Ralph Start requested subtasks but allowSubtasks is disabled';
+          ctx.store.updateTask(task.id, ctx.taskSet, { status: 'blocked', summary });
+          return { kind: 'blocked', summary };
+        }
+        if (boundary.subtasks.length) {
+          // Start may repeat the same explicit IDs on a later slice.
+          const proposed = boundary.subtasks.filter(st => {
+            const prior = st.id && ctx.store.getTask(st.id, ctx.taskSet);
+            return !prior || prior.parent_id !== task.id || prior.title !== st.title;
+          });
+          const created = createBoundarySubtasks(ctx, task.id, proposed);
+          if (proposed.length && !created.length) {
+            const summary = 'Unresolved Ralph Start subtask proposal. Reconcile dependencies or limits.';
+            ctx.store.updateTask(task.id, ctx.taskSet, { status: 'blocked', summary });
+            return { kind: 'blocked', summary };
+          }
           subtasksCreated += created.length;
           if (created.length) addEvent(ctx, { taskId: task.id, type: 'status', message: `Ralph start boundary created subtasks: ${created.join(', ')}` });
         }
         selection = selectReadySubtasks(ctx, task.id);
-        if (boundary.sliceComplete && !selection.pending.length && sessionCount > 0 && lastVerifiedOk) {
+        if (boundary.sliceComplete && !selection.pending.length && sessionCount > 0 && canAdvance) {
           ctx.store.updateTask(task.id, ctx.taskSet, { status: 'reviewing' });
           readyForReview = true;
           break;
         }
-      } else {
-        selection = { pending: [], ready: [], waiting: [] };
       }
 
       if (selection.pending.length && !selection.ready.length) {
@@ -1356,7 +1401,12 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
         return { kind: 'blocked', summary };
       }
 
-      const item: TaskRow = selection.ready[0] ?? ctx.store.getTask(task.id, ctx.taskSet)!;
+      const activeParent = ctx.store.getTask(task.id, ctx.taskSet)!;
+      const item = selection.ready[0] ?? activeParent;
+      if (!item.human_override_json && activeParent.assigned_role === 'escalation' && item.assigned_role !== 'escalation') {
+        item.assigned_role = 'escalation';
+        ctx.store.updateTask(item.id, ctx.taskSet, { assigned_role: 'escalation' });
+      }
       const parentPlan = freshTaskRow.implementation_plan ?? undefined;
       if (preMode !== 'off' && ctx.config.advisor.granularity === 'subtask' && item.id !== task.id && !item.implementation_plan) {
         const pre = await runAdvisorPreReview({
@@ -1403,6 +1453,11 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
       if (opts.suggestedChecks?.length) {
         extraHints.push(`Suggested checks to run inside your session:\n${opts.suggestedChecks.map((c) => `- ${c}`).join('\n')}`);
       }
+      const executionSpec = resolveSession(ctx.config, {
+        task, env: ctx.env, kind: 'execution',
+        cli: { ...ctx.cli, ...(variantOverride ? { variant: variantOverride } : {}) },
+        assignedRole: item.assigned_role ?? boundary.recommendedRole ?? row.assigned_role ?? undefined,
+      }).spec;
       const executionPrompt = [
         buildExecutionPrompt({
           taskId: task.id,
@@ -1410,7 +1465,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
           taskSpec: body || `${task.id} — ${task.title}`,
           contextPack,
           brief: boundary.brief ?? boundary.slice ?? '',
-          role: item.assigned_role ?? boundary.recommendedRole ?? 'workhorse',
+          role: executionSpec.role ?? 'workhorse',
           goal: ctx.goal,
           steering: steeringText,
           subtask: item.id === task.id ? undefined : `${item.id} — ${item.title}`,
@@ -1429,7 +1484,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
           item,
           (item.assigned_role ?? boundary.recommendedRole) as ModelRoleName | undefined,
           executionPrompt,
-          { variantOverride },
+          { variantOverride, reserve },
         );
       } catch (e) {
         if (e instanceof RunCeilingError) {
@@ -1437,7 +1492,6 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
         }
         throw e;
       }
-      sessionCount += 1;
       if (ctx.control.forceStopRequested) return { kind: 'paused' };
       addEvent(ctx, { taskId: item.id, sessionId: exec.sessionId, type: 'status', message: `execution session ${exec.sessionId} finished: ${exec.reportedStatus}${exec.costUsd !== undefined ? ` ($${exec.costUsd.toFixed(4)})` : ''}` });
 
@@ -1459,7 +1513,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
             item,
             (item.assigned_role ?? boundary.recommendedRole) as ModelRoleName | undefined,
             nudgePrompt,
-            { kind: 'nudge', variantOverride, timeoutMin: ctx.config.limits.nudgeTimeoutMin },
+            { kind: 'nudge', reserve, variantOverride, timeoutMin: ctx.config.limits.nudgeTimeoutMin },
           );
         } catch (e) {
           if (e instanceof RunCeilingError) {
@@ -1467,7 +1521,6 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
           }
           throw e;
         }
-        sessionCount += 1;
         exec = nudged;
         addEvent(ctx, { taskId: item.id, sessionId: exec.sessionId, type: 'status', message: `nudge session ${exec.sessionId} finished: ${exec.reportedStatus}` });
         const driftAfterNudge = checkProtectedDrift(ctx, task.id);
@@ -1487,20 +1540,25 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
       let verifySummary = '';
       let gateSummary = '';
       let verified: Awaited<ReturnType<typeof verifyAndGate>> | undefined;
-      lastVerifiedOk = false;
+      canAdvance = false;
       if (exec.outcome.result.ok || effectiveStatus === 'continue' || effectiveStatus === 'blocked') {
         flexEpisodeWaitMs = 0;
         if (exec.outcome.result.ok) ctx.store.updateTask(item.id, ctx.taskSet, { transient_retries: 0 });
         ctx.store.updateTask(item.id, ctx.taskSet, { status: 'verifying' });
         try {
-          verified = await verifyAndGate(ctx, task, item, exec.sessionId, baseSha, { variantOverride, verifyPlan: opts.verifyPlan });
+          verified = await verifyAndGate(ctx, task, item, exec.sessionId, baseSha, { variantOverride, verifyPlan: opts.verifyPlan, repairBudget, reserve });
         } catch (e) {
+          if (e instanceof RepairBlocked) {
+            ctx.store.updateTask(task.id, ctx.taskSet, { status: 'blocked', summary: e.message });
+            return { kind: 'blocked', summary: e.message };
+          }
+          if (e instanceof RepairDrift) return { kind: 'blocked', summary: e.message, protectedDrift: true };
           if (e instanceof RunCeilingError) {
             return { kind: 'halted', halt: { category: 'budget', reason: e.message, taskId: item.id } };
           }
           throw e;
         }
-        lastVerifiedOk = verified.ok;
+        canAdvance = verified.ok;
         if (effectiveStatus === 'continue') {
           if (verified.ok) ctx.store.updateTask(item.id, ctx.taskSet, { status: 'running' });
           else effectiveStatus = verified.blocked ? 'blocked' : 'failed';
@@ -1508,7 +1566,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
         verifySummary = verified.verifySummary;
         if (verifySummary) lastVerifySummary = verifySummary;
         gateSummary = verified.gateSummary;
-        lastGateSummary = gateSummary || lastGateSummary;
+        lastGateSummary = gateSummary;
         if (effectiveStatus === 'done' && !verified.ok) {
           effectiveStatus = verified.blocked ? 'blocked' : 'failed';
         }
@@ -1519,13 +1577,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
         if (fatalCategory(ctx.config, classified.category)) {
           return { kind: 'halted', halt: { category: classified.category, reason: classified.message, taskId: item.id } };
         }
-        const spec = resolveSession(ctx.config, {
-          role: (item.assigned_role ?? boundary.recommendedRole) as ModelRoleName | undefined,
-          task,
-          cli: ctx.cli,
-          env: ctx.env,
-          assignedRole: item.assigned_role ?? undefined,
-        }).spec;
+        const spec = executionSpec;
         const flex = isFlexVariant(ctx.config, spec.variant)
           ? resolveFlexDecision(ctx.config, spec.variant, classified.category, classified.message)
           : { action: 'fail' as const };
@@ -1600,7 +1652,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
         effectiveStatus = 'failed';
       }
 
-      const fp = progressFingerprint(ctx.paths.root, lastVerifiedOk, ctx.exclude);
+      const fp = progressFingerprint(ctx.paths.root, verified?.verifyOk ?? false, ctx.exclude);
       const stall = evaluateStall(lastFingerprint, stallRepeats, fp, ctx.config.ralph.stallDetection.maxRepeats);
       lastFingerprint = fp;
       stallRepeats = stall.repeats;
@@ -1615,7 +1667,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
       if (ctx.config.ralph.enabled) {
         const preFinishCeiling = checkRunCeilings(ctx, task.id);
         if (preFinishCeiling) return { kind: 'halted', halt: preFinishCeiling };
-        const diff = git(ctx.paths.root, ['diff', '--stat']).stdout;
+        const diff = changedFilesSince(ctx.paths.root, baseSha, ctx.exclude).join('\n');
         const pendingAfter = pendingSubtasks(ctx, task.id).map((t) => t.id);
         const finishPrompt = buildFinishBoundaryPrompt({
           taskId: task.id,
@@ -1629,9 +1681,12 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
           gateEvidence: gateSummary,
           pendingTasks: pendingAfter,
           ...(parentPlan ? { approvedPlan: parentPlan } : {}),
-          readOnlyEvidenceMode: evidenceMode(ctx.config, managerRole),
+          readOnlyEvidenceMode: evidenceMode(ctx.config, managerRole, ctx),
         });
-        const finishRes = await runner({ kind: 'ralph_end', role: managerRole, prompt: finishPrompt, taskId: task.id, timeoutMin: ctx.config.advisor.timeoutMin });
+        const finishRes = await runControl(runner, { kind: 'ralph_end', role: managerRole, prompt: finishPrompt, taskId: task.id, timeoutMin: ctx.config.advisor.timeoutMin }, text => {
+          parseBoundaryResponse(text, { phase: 'end', parentTaskId: task.id });
+          return undefined;
+        });
         if (!finishRes.ok) {
           return { kind: 'halted', halt: { category: finishRes.haltCategory ?? 'ralph_unavailable', reason: `Ralph finish boundary unavailable: ${finishRes.error ?? 'session failed'}`, taskId: task.id } };
         }
@@ -1651,10 +1706,12 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
         });
       }
       if (finished.pivot) {
-        if (!ctx.config.ralph.allowPivot) {
+        let appliedPivot = false;
+        if (!ctx.config.ralph.allowPivot || (!ctx.config.ralph.allowSubtasks && finished.pivot.subtasks?.length)) {
           addEvent(ctx, { taskId: item.id, type: 'pivot', level: 'warning', message: 'Ralph pivot rejected: allowPivot=false' });
         } else {
           const pivotOpts = {
+            allowNonPendingParent: true,
             parentTaskId: task.id,
             maxSubtaskDepth: ctx.config.limits.maxSubtaskDepth,
             maxSubtasksPerTask: ctx.config.ralph.maxSubtasksPerTask,
@@ -1672,15 +1729,17 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
                 `Holistic goal:\n${ctx.goal}`,
                 `Task specification:\n${body}`,
                 `Pivot proposal:\n${JSON.stringify(finished.pivot)}`,
-                'Only pending tasks may be changed and the DAG must remain acyclic. End with VERDICT: APPROVED or VERDICT: NEEDS_CHANGES.',
+                'Only pending tasks may be changed and the DAG must remain acyclic. Return only JSON {"verdict":"APPROVED|NEEDS_CHANGES","feedback":"..."}.',
               ].join('\n\n');
-              const adv = await runner({ kind: 'advisor_post', role: ctx.config.advisor.advisorRole, prompt: pivotPrompt, taskId: task.id, timeoutMin: ctx.config.advisor.timeoutMin });
+              const adv = await runControl(runner, { kind: 'advisor_post', role: ctx.config.advisor.advisorRole, prompt: pivotPrompt, taskId: task.id, timeoutMin: ctx.config.advisor.timeoutMin },
+                text => verdictOf(text, ['APPROVED', 'NEEDS_CHANGES']) ? undefined : 'Expected one pivot verdict');
               if (!adv.ok) return { kind: 'halted', halt: { category: adv.haltCategory ?? 'advisor_unavailable', reason: `Advisor pivot validation unavailable: ${adv.error ?? 'session failed'}`, taskId: task.id } };
-              approvedPivot = /VERDICT:\s*APPROVED\b/i.test(adv.text);
+              approvedPivot = verdictOf(adv.text, ['APPROVED', 'NEEDS_CHANGES'])?.verdict === 'APPROVED';
             }
             if (approvedPivot) {
               const applied = applyPivotProposal(ctx.store, ctx.taskSet, finished.pivot, pivotOpts);
               if (applied.ok) {
+                appliedPivot = true;
                 subtasksCreated += applied.applied?.subtasks.length ?? 0;
                 addEvent(ctx, { taskId: item.id, type: 'pivot', message: `Ralph pivot applied${applied.applied?.subtasks.length ? `: created ${applied.applied.subtasks.join(', ')}` : ''}` });
                 await slackNotify(ctx, 'ralphPivot', `Ralph pivot applied on ${task.id}`, [finished.pivot.summary ?? 'pending-task pivot'], task.id);
@@ -1691,6 +1750,12 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
               addEvent(ctx, { taskId: item.id, type: 'pivot', level: 'warning', message: 'Ralph pivot rejected by Advisor' });
             }
           }
+        }
+        if (!appliedPivot) {
+          const summary = 'Unresolved Ralph End pivot: ' + (finished.pivot.summary ?? JSON.stringify(finished.pivot));
+          ctx.store.updateTask(task.id, ctx.taskSet, { status: 'blocked', summary });
+          ctx.store.addDecision({ taskId: task.id, taskSet: ctx.taskSet, kind: 'pivot', summary, rationale: JSON.stringify(finished.pivot) });
+          return { kind: 'blocked', summary };
         }
       }
 
@@ -1715,27 +1780,17 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
         }
       }
 
-      if (effectiveStatus === 'done') {
-        if (item.id !== task.id) {
-          ctx.store.updateTask(item.id, ctx.taskSet, { status: 'done', summary: exec.summary });
-          const remaining = pendingSubtasks(ctx, task.id).filter((t) => !['done', 'accepted'].includes(t.status));
-          if (remaining.length) continue;
-          ctx.store.updateTask(task.id, ctx.taskSet, { status: 'reviewing', summary: exec.summary });
-          readyForReview = true;
-          break;
+      if (effectiveStatus === 'done' || (effectiveStatus === 'continue' && finished.sliceComplete && item.id === task.id && canAdvance)) {
+        if (item.id !== task.id) ctx.store.updateTask(item.id, ctx.taskSet, { status: 'done', summary: exec.summary });
+        if (pendingSubtasks(ctx, task.id).length) {
+          ctx.store.updateTask(task.id, ctx.taskSet, { status: 'running', summary: exec.summary });
+          continue;
         }
         ctx.store.updateTask(task.id, ctx.taskSet, { status: 'reviewing', summary: exec.summary });
         readyForReview = true;
         break;
       }
-      if (effectiveStatus === 'continue') {
-        if (finished.sliceComplete && item.id === task.id && lastVerifiedOk) {
-          ctx.store.updateTask(task.id, ctx.taskSet, { status: 'reviewing', summary: exec.summary });
-          readyForReview = true;
-          break;
-        }
-        continue;
-      }
+      if (effectiveStatus === 'continue') continue;
       if (effectiveStatus === 'blocked') {
         const summary = verified?.reason ?? exec.summary ?? verifySummary ?? 'blocked';
         ctx.store.updateTask(item.id, ctx.taskSet, { status: 'blocked', summary });
@@ -1772,21 +1827,26 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
       return { kind: 'blocked', summary: `protected_docs_modified: ${driftBeforeReview.files.join(', ')}`, protectedDrift: true };
     }
 
-    if (resumeReview || !lastVerifiedOk) {
+    if (resumeReview || !canAdvance) {
       const current = ctx.store.getTask(task.id, ctx.taskSet)!;
       ctx.store.updateTask(task.id, ctx.taskSet, { status: 'verifying' });
       let verified;
       try {
-        verified = await verifyAndGate(ctx, task, current, undefined, baseSha, { variantOverride, verifyPlan: opts.verifyPlan });
+        verified = await verifyAndGate(ctx, task, current, undefined, baseSha, { variantOverride, verifyPlan: opts.verifyPlan, repairBudget, reserve });
       } catch (e) {
+        if (e instanceof RepairBlocked) {
+          ctx.store.updateTask(task.id, ctx.taskSet, { status: 'blocked', summary: e.message });
+          return { kind: 'blocked', summary: e.message };
+        }
+        if (e instanceof RepairDrift) return { kind: 'blocked', summary: e.message, protectedDrift: true };
         if (e instanceof RunCeilingError) {
           return { kind: 'halted', halt: { category: 'budget', reason: e.message, taskId: task.id } };
         }
         throw e;
       }
-      lastVerifiedOk = verified.ok;
+      canAdvance = verified.ok;
       if (verified.verifySummary) lastVerifySummary = verified.verifySummary;
-      lastGateSummary = verified.gateSummary || lastGateSummary;
+      lastGateSummary = verified.gateSummary;
       if (!verified.ok) {
         const status = verified.blocked ? 'blocked' : 'failed';
         const summary = verified.reason ?? (verified.verifySummary || 'deterministic verification failed');
@@ -1796,7 +1856,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
       }
       ctx.store.updateTask(task.id, ctx.taskSet, { status: 'reviewing' });
     }
-    if (!lastVerifiedOk) {
+    if (!canAdvance) {
       const summary = 'task reached review without passing deterministic verification';
       ctx.store.updateTask(task.id, ctx.taskSet, { status: 'blocked', summary });
       addEvent(ctx, { taskId: task.id, type: 'blocked', level: 'error', message: `task ${task.id} blocked: ${summary}` });
@@ -1822,18 +1882,21 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
       if (!candidate) {
         return { kind: 'halted', halt: { category: 'git', reason: 'could not compute candidate tree for advisor post-review', taskId: task.id } };
       }
-      const diff = diffForReview(ctx.paths.root, baseSha, candidate.tree, ctx.protectedPaths);
-      const gates = ctx.store.listGateResults(task.id, ctx.taskSet).map((r) => `${r.criterion_id}/${r.gate_kind}:${r.status}`).join(', ');
+      const evidence = prepareReviewDiff(ctx.paths.root, baseSha, candidate.tree, ctx.protectedPaths, 60_000,
+        evidenceMode(ctx.config, ctx.config.advisor.advisorRole, ctx));
+      if (!evidence.ok) {
+        return { kind: 'halted', halt: { category: 'git', reason: evidence.error, taskId: task.id } };
+      }
       const post: PostReviewResult = await runAdvisorPostReview({
         config: ctx.config,
         runSession: runner,
         taskId: task.id,
         taskSpec: body || `${task.id} — ${task.title}`,
         plan: current.implementation_plan ?? '',
-        diff: diff.slice(0, 60_000),
+        diff: evidence.diff,
         candidateTree: candidate.tree,
         baseSha,
-        gateEvidence: gates || lastGateSummary,
+        gateEvidence: [lastVerifySummary, lastGateSummary].filter(Boolean).join('\n'),
       });
       if (!post.ok) {
         ctx.store.updateTask(task.id, ctx.taskSet, { status: 'reviewing' });
@@ -1890,7 +1953,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
               });
             }
             ctx.store.updateTask(task.id, ctx.taskSet, { status: 'running' });
-            lastVerifiedOk = false;
+            canAdvance = false;
             addEvent(ctx, { taskId: task.id, type: 'status', message: `Advisor post-review NEEDS_CHANGES: queued remediation subtask ${rem.join(', ')}` });
             continue;
           }
@@ -1919,7 +1982,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
   if (driftBeforeFinal.drifted) {
     return { kind: 'blocked', summary: `protected_docs_modified: ${driftBeforeFinal.files.join(', ')}`, protectedDrift: true };
   }
-  if (!lastVerifiedOk) {
+  if (!canAdvance) {
     const summary = 'deterministic verification did not pass before finalization';
     ctx.store.updateTask(task.id, ctx.taskSet, { status: 'blocked', summary });
     addEvent(ctx, { taskId: task.id, type: 'blocked', level: 'error', message: `task ${task.id} blocked: ${summary}` });
@@ -1955,6 +2018,12 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
   }
   const nonProtectedTreeSha = worktreeRevision(ctx.paths.root, ctx.exclude)?.tree ?? commitTreeSha;
 
+  if (ctx.modeScope === 'goals' && currentRow.verification_state === 'passed' && currentRow.verified_tree_sha !== nonProtectedTreeSha) {
+    const summary = 'candidate changed since verification';
+    ctx.store.updateTask(task.id, ctx.taskSet, { status: 'blocked', verification_state: 'unverified', verified_tree_sha: null, summary });
+    return { kind: 'blocked', summary };
+  }
+
   // Phase 1 of two-phase finalization: persist `finalizing_tree_sha` (commitTreeSha) BEFORE `commitExactTree`.
   ctx.store.updateTask(task.id, ctx.taskSet, {
     status: 'finalizing',
@@ -1986,7 +2055,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
       final_non_protected_tree_sha: nonProtectedTreeSha,
       finalizing_tree_sha: null,
       finalizing_non_protected_tree_sha: null,
-      summary: 'done',
+      summary: currentRow.summary || 'done',
     });
     opts.onFinalizeInTx?.({
       effectiveCommitSha,

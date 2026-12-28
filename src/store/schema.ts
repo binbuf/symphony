@@ -399,6 +399,15 @@ export const MIGRATIONS: Migration[] = [
   { version: 3, name: 'task-branch', sql: TASK_BRANCH_SCHEMA },
   { version: 4, name: 'goal-driven-mode', sql: GOAL_DRIVEN_SCHEMA },
   { version: 5, name: 'task-selection-context', sql: TASK_SELECTION_CONTEXT_SCHEMA },
+  { version: 6, name: 'review-coverage', sql: `
+ALTER TABLE review_passes ADD COLUMN review_policy TEXT;
+ALTER TABLE review_passes ADD COLUMN review_scope TEXT CHECK (review_scope IN ('task_diff','holistic'));
+` },
+  { version: 7, name: 'task-verification', sql: `
+ALTER TABLE tasks ADD COLUMN verification_state TEXT NOT NULL DEFAULT 'unverified'
+  CHECK (verification_state IN ('passed','failed','unverified'));
+ALTER TABLE tasks ADD COLUMN verified_tree_sha TEXT;
+` },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

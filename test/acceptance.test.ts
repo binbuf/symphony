@@ -102,3 +102,42 @@ test('failed verify/diff gates still fail acceptance', async () => {
   assert.equal(res.decision.criteria.find((c) => c.id === 'diff')?.status, 'fail');
   assert.equal(res.decision.criteria.find((c) => c.id === 'verify')?.status, 'fail');
 });
+
+test('approval requires each current gate and rejects a newer failed check', async () => {
+  const { completeApprovalEvidence } = await import('../src/acceptance.js');
+  const paths = resolvePaths(tempDir('symphony-receipts-'));
+  const c = { id: 'ship', text: 'verify', blocking: true, gates: [{ kind: 'verify' }, { kind: 'diff' }, { kind: 'human' }] } as import('../src/acceptance.js').AcceptanceCriterion;
+  const verify: import('../src/acceptance.js').GateResult = {
+    criterionId: 'ship', gate: 'verify', status: 'pass', evidence: [],
+    revision: { tree: 't' }, evaluator: { kind: 'harness', version: 'v1', configRevision: 'c' }, createdAt: 'now',
+  };
+  const diff = { ...verify, gate: 'diff' as const };
+  assert.equal(completeApprovalEvidence(c, [verify], paths), false);
+  assert.equal(completeApprovalEvidence(c, [verify, diff], paths), true);
+  assert.equal(completeApprovalEvidence(c, [verify, diff, { ...verify, status: 'fail' }], paths), false);
+});
+
+test('human approval accepts inline metric samples and expires when a passing value changes', async () => {
+  const { completeApprovalEvidence } = await import('../src/acceptance.js');
+  const paths = resolvePaths(tempDir('symphony-metric-receipt-'));
+  const spec = parseAcceptanceSpec('```symphony-acceptance\n' + JSON.stringify({
+    version: 2,
+    criteria: [{ id: 'speed', text: 'Throughput', blocking: true, gates: [
+      { kind: 'metric', command: 'measure', operator: '>=', target: 5 }, { kind: 'human' },
+    ] }],
+  }) + '\n```').spec!;
+  const criterion = spec.criteria[0];
+  const run = (value: number) => evaluateAcceptance({
+    paths, task, spec, config: DEFAULTS, revision: { tree: 'same' },
+    runVerify: async () => ({ ok: true, code: 0, output: String(value) }), changedFiles: () => [],
+  });
+  assert.equal((await run(5)).decision.status, 'pending_human');
+  const results = readGateResults(paths, task.id);
+  assert.equal(completeApprovalEvidence(criterion, results, paths), true);
+  appendApproval(paths, {
+    taskId: task.id, criterionId: criterion.id, approver: 'alice', at: new Date().toISOString(),
+    revision: 'same', evidenceHash: criterionEvidenceHash(criterion, results, 'same'),
+  });
+  assert.equal((await run(5)).decision.status, 'accepted');
+  assert.equal((await run(6)).decision.status, 'pending_human');
+});

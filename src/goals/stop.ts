@@ -1,4 +1,5 @@
-import { evaluateAcceptance, type AcceptanceDecision } from '../acceptance.js';
+import { runControl, verdictOf } from '../control-response.js';
+import { configRevision, evaluateAcceptance, type AcceptanceDecision } from '../acceptance.js';
 import type { AdvisorSessionRunner } from '../advisor/index.js';
 import type { Config } from '../config.js';
 import {
@@ -24,13 +25,8 @@ import { hasDeterministicStopVerification, resolveGoalVerifyPlan } from './verif
 export type StopAuditVerdict = 'APPROVED' | 'NEEDS_WORK' | 'BLOCKED';
 
 export function parseStopAuditVerdict(text: string): { verdict: StopAuditVerdict | undefined; feedback: string } {
-  const re = /^\s*VERDICT\s*:\s*(APPROVED|NEEDS_WORK|NEEDS_CHANGES|BLOCKED)\b\s*$/gim;
-  const matches = [...text.matchAll(re)];
-  const last = matches[matches.length - 1];
-  if (!last) return { verdict: undefined, feedback: text.trim() };
-  let raw = last[1].toUpperCase();
-  if (raw === 'NEEDS_CHANGES') raw = 'NEEDS_WORK';
-  return { verdict: raw as StopAuditVerdict, feedback: text.trim() };
+  const parsed = verdictOf(text, ['APPROVED', 'NEEDS_WORK', 'NEEDS_CHANGES', 'BLOCKED']);
+  return { verdict: parsed?.verdict === 'NEEDS_CHANGES' ? 'NEEDS_WORK' : parsed?.verdict, feedback: parsed?.feedback || text.trim() };
 }
 
 export interface PendingHumanApprovalItem {
@@ -70,9 +66,10 @@ export function formatGoalCliFlags(ctx: SharedRunCtx, opts: { includeMode?: bool
   return parts.length ? ` ${parts.join(' ')}` : '';
 }
 
-function trackedRepoFiles(root: string): string[] {
+function trackedRepoFiles(root: string): string[] | undefined {
   const r = git(root, ['ls-files']);
-  return r.code === 0 && r.stdout ? r.stdout.split('\n').filter(Boolean).map((f) => f.replace(/\\/g, '/')) : [];
+  if (r.code !== 0) return undefined;
+  return r.stdout ? r.stdout.split('\n').filter(Boolean).map((f) => f.replace(/\\/g, '/')) : [];
 }
 
 function syntheticGateTask(id: string, title: string): Task {
@@ -156,7 +153,16 @@ export async function runStopProtocol(opts: {
   const commitTreeSha = commitRev.tree;
 
   // ── Gate 2: Human-authored verify + GOALS.md version:2 JSON acceptance gates ─
-  const verifyPlan = resolveGoalVerifyPlan(config, paths.root, { goalsDoc });
+  // Profiles are enduring obligations for completed work under the current requirements.
+  const profiles = store.listTasks(taskSet, { modeScope: 'goals' })
+    .filter(t => ['accepted', 'done'].includes(t.status) && t.planning_goals_sha256 === goalsDoc.sha256)
+    .flatMap(t => t.verifyProfiles);
+  let verifyPlan;
+  try {
+    verifyPlan = resolveGoalVerifyPlan(config, paths.root, { goalsDoc, verifyProfiles: profiles });
+  } catch (error) {
+    return { outcome: 'blocked', reason: (error as Error).message, verifyStatus: 'fail', passingGatesCount };
+  }
   const hasDetCheck = hasDeterministicStopVerification(verifyPlan, goalsDoc);
   let verifyStatus: StopProtocolResult['verifyStatus'] = 'pass';
 
@@ -184,11 +190,14 @@ export async function runStopProtocol(opts: {
     verifyStatus = 'unconfigured_allowed';
   }
 
-  // Execute global baseline verify steps.
+  // Recheck the baseline and all enduring profiles on the same candidate.
   let qualifyingDeterministicPasses = 0;
   const verifyLogs: string[] = [];
-  for (const step of verifyPlan.baseline) {
+  for (const step of verifyPlan.all) {
     const res = await runVerify(paths.root, step.command, Math.max(1000, Math.round(step.timeoutMin * 60_000)));
+    if (worktreeRevision(paths.root, ctx.exclude)?.tree !== nonProtectedTreeSha) {
+      return { outcome: 'continue', reason: 'candidate drifted during ' + step.label, verifyStatus: 'fail', passingGatesCount };
+    }
     verifyLogs.push(`[${step.label}] ${step.command}: ${res.ok ? 'pass' : `fail (exit ${res.code ?? 'none'})`}`);
     if (!res.ok) {
       const detail = `Stop verification failed on "${step.command}" (exit ${res.code ?? 'none'}): ${squash(res.output, 400)}`;
@@ -314,18 +323,29 @@ export async function runStopProtocol(opts: {
     return { outcome: 'blocked', reason: msg, verifyStatus: 'fail', verifySummary: buildVerifySummary(), passingGatesCount };
   }
 
+  if (worktreeRevision(paths.root, ctx.exclude)?.tree !== nonProtectedTreeSha ||
+      loadGoalsDoc(paths.goals, { maxBytes: config.goals.maxGoalsBytes }).sha256 !== goalsDoc.sha256 ||
+      buildDesignManifest(paths, config, goalsDoc).sha256 !== designSha256) {
+    return { outcome: 'continue', reason: 'candidate or requirements changed during acceptance', verifyStatus: 'fail', passingGatesCount };
+  }
+
   // ── Gate 3: Durable Final Code Review & Art Pass Coverage ──────────────────
   // Run final automated reviews BEFORE requesting human approvals so any blocking review findings
   // are fixed autonomously first rather than invalidating a human sign-off afterwards.
   const ensurePassCoverage = async (kind: 'code_review' | 'art_pass'): Promise<{ ok: boolean; halt?: { category: string; reason: string }; pass?: ReviewPassRow }> => {
     const cfg = kind === 'art_pass' ? config.goals.artPass : config.goals.codeReview;
+    const reviewPolicy = 'review-v1:' + configRevision(config);
     if (!cfg.enabled || cfg.cadence === 'off') return { ok: true };
 
     if (kind === 'art_pass' && cfg.cadence === 'on_ui_touch') {
       const repoFiles = trackedRepoFiles(paths.root);
+      if (!repoFiles) return { ok: false, halt: { category: 'git', reason: 'Cannot determine art review applicability' } };
       const applicable = isArtPassApplicable({ files: repoFiles, pathGlobs: config.goals.artPass.pathGlobs, goals: activeGoals });
       if (!applicable) {
         const existingSkipped = store.findCompletedReviewPass({
+          reviewPolicy,
+          reviewScope: 'holistic',
+          baseSha: goalSetBaseSha,
           taskSet,
           passKind: 'art_pass',
           reviewedTreeSha: nonProtectedTreeSha,
@@ -339,6 +359,8 @@ export async function runStopProtocol(opts: {
             taskSet,
             cycleNum: opts.cycleNum,
             passKind: 'art_pass',
+            reviewPolicy,
+            reviewScope: 'holistic',
             triggerReason: 'before_stop',
             baseSha: goalSetBaseSha,
             reviewedTreeSha: nonProtectedTreeSha,
@@ -355,6 +377,9 @@ export async function runStopProtocol(opts: {
     }
 
     const existing = store.findCompletedReviewPass({
+      reviewPolicy,
+      reviewScope: 'holistic',
+      baseSha: goalSetBaseSha,
       taskSet,
       passKind: kind,
       reviewedTreeSha: nonProtectedTreeSha,
@@ -368,6 +393,8 @@ export async function runStopProtocol(opts: {
       taskSet,
       cycleNum: opts.cycleNum,
       passKind: kind,
+      reviewPolicy,
+      reviewScope: 'holistic',
       triggerReason: 'before_stop',
       baseSha: goalSetBaseSha,
       reviewedTreeSha: nonProtectedTreeSha,
@@ -385,7 +412,7 @@ export async function runStopProtocol(opts: {
       designContext: opts.designContext,
       commitTreeSha,
       protectedPaths: ctx.protectedPaths,
-      readOnlyEvidenceMode: evidenceMode(config, cfg.role),
+      readOnlyEvidenceMode: evidenceMode(config, cfg.role, ctx),
     });
     if (!ran.ok) {
       return { ok: false, halt: { category: ran.haltCategory ?? 'review_unavailable', reason: `${kind} before stop failed: ${ran.error ?? 'unavailable'}` } };
@@ -443,13 +470,13 @@ export async function runStopProtocol(opts: {
 
   if (config.goals.requireAdvisorStopApproval) {
     const reviewSummary = store.listReviewPasses({ taskSet, reviewedTreeSha: nonProtectedTreeSha })
-      .map((r) => `- ${r.pass_kind}: ${r.status}/${r.verdict ?? '-'} (new=${r.findings_new}, blocking=${r.blocking_open_count}) — ${r.summary ?? ''}`)
+      .map((r) => `- ${r.pass_kind}/${r.review_scope ?? 'legacy'}: ${r.status}/${r.verdict ?? '-'} (new=${r.findings_new}, blocking=${r.blocking_open_count}) — ${r.summary ?? ''}`)
       .join('\n');
     const scorecardLines = assessment.goalStatuses.map((s) => {
       const g = activeGoals.find((x) => x.id === s.id);
       return `- ${s.id} [${g?.priority ?? 'must'}] => ${s.status}: ${s.evidence}${s.remaining ? ` (remaining: ${s.remaining})` : ''}`;
     }).join('\n');
-    const commitLines = opts.completedTasks.map((t) => `- ${t.id} (${t.status}, ${t.final_commit_sha ?? '-'}) — ${t.title}`).join('\n');
+    const commitLines = opts.completedTasks.map((t) => `- ${t.id} (${t.status}, verification: ${t.verification_state}, ${t.final_commit_sha ?? '-'}) — ${t.title}`).join('\n');
     const auditPrompt = [
       'You are the independent Advisor performing a strict read-only Stop Audit (`goal_stop_audit`) before Symphony accepts GOALS_MET.',
       `## GOALS.md\n${goalsDoc.raw}`,
@@ -459,20 +486,20 @@ export async function runStopProtocol(opts: {
       `## Deterministic Verification & Acceptance Evidence (verifyStatus=${verifyStatus})\n${verifyLogs.join('\n') || '(none)'}\n${gateSummaries.join(', ') || '(no goal gates)'}`,
       `## Durable Review Passes on Tree ${nonProtectedTreeSha.slice(0, 12)}\n${reviewSummary || '(none)'}`,
       `## Completed Synthesized Tasks\n${commitLines || '(none)'}`,
-      evidenceMode(config, config.goals.stopAuditRole)
+      evidenceMode(config, config.goals.stopAuditRole, ctx)
         ? 'All repository/shell tools are disabled; rely only on the evidence above.'
         : 'Do NOT modify files. Inspect the live repository read-only to confirm claims are grounded.',
       'Decide whether all [must] goals and stop criteria are genuinely satisfied "good enough" to stop the run.',
-      'End with exactly one line: VERDICT: APPROVED, VERDICT: NEEDS_WORK, or VERDICT: BLOCKED.',
+      'Return only JSON {"verdict":"APPROVED|NEEDS_WORK|BLOCKED","feedback":"evidence and remaining gaps"}.',
     ].join('\n\n');
 
-    const auditRes = await opts.runner({
+    const auditRes = await runControl(opts.runner, {
       kind: 'goal_stop_audit',
       role: config.goals.stopAuditRole,
       prompt: auditPrompt,
       taskId: 'goal_stop_audit',
       timeoutMin: config.goals.timeoutMin,
-    });
+    }, text => parseStopAuditVerdict(text).verdict ? undefined : 'Expected one valid stop verdict');
     if (!auditRes.ok) {
       return {
         outcome: 'halted',

@@ -136,10 +136,13 @@ pending tasks only, and SQLite knowledge notes/handoffs. Context Packs are assem
 from SQLite (`decisions`, `knowledge_notes`, `steering`) under `context.memoryBudgetChars`.
 
 **Advisor mode** pairs an Author LLM with a read-only Advisor LLM for pre-execution plan review
-(requiring mutual `AUTHOR_STATUS: SATISFIED` + Advisor `VERDICT: APPROVED` on the same draft hash)
+(requiring Author `SATISFIED` and Advisor `APPROVED` on the same draft hash)
 and post-execution verification. Post-review diffs `taskBaseSha..candidateTree` (in `checkpointMode: ref`
 this is the checkpoint ref tree, never an empty `..HEAD`), binds approval to `approved_tree_sha`, and
-invalidates approval if any file or ref drifts before final commit.
+invalidates approval if any file or ref drifts before final commit. Control decisions use one
+strict JSON object, optionally inside a single whole-message JSON fence. A malformed decision
+or inconsistent review gets at most one read-only correction. Unambiguous
+legacy terminal verdicts are accepted during migration. Invalid timeout advice never kills a worker.
 
 With `execution.onBlocked: continue`, Symphony saves unsuccessful work under
 `refs/symphony/checkpoints/` and restores the checkout before starting a different task.
@@ -199,20 +202,33 @@ How it works:
    same Ralph + Advisor pipeline (`preReviewMode: auto` uses `advisor_only` when the planner is
    already the Author role, or `full` otherwise). Task verification is strictly **additive** over
    human-authored baseline commands and allowlisted `verify.profiles` — planner-generated tasks can
-   never weaken or inject arbitrary verification shell commands.
+   never weaken or inject arbitrary verification shell commands. A repair counts toward the task
+   session limit, uses `verify.repairTimeoutMin` and restarts the full plan. Work without checks is
+   `unverified`. Completed tasks' selected profiles remain required at stop for that goals revision.
 4. **Durable quality reviews**: Separate read-only `code_review` (default `every_task`) and `art_pass`
    (default `on_ui_touch`, fail-closed read-only) passes are scheduled atomically with task completion
    in SQLite (`review_passes` + `review_findings`) and drained after any crash before planning another
-   task.
+   task. The default art reviewer is `advisor`. Use a different provider/model identity from the
+   producer. Source review cannot certify final visual or audio quality.
 5. **Multi-Gate Stop Protocol & convergence**: `GOALS_MET` succeeds only when all `must` goals are
    explicitly `met` with evidence, deterministic verification and `GOALS.md` `version: 2` JSON
    acceptance gates pass (with batched human approvals bound to `(nonProtectedTreeSha, evidenceHash,
    goalsSha256, designManifestSha256)` via `symphony approve G01 <criterion>` / `--global`), required
-   review passes cover the current tree with zero open blocking findings, and the read-only Advisor
+   holistic reviews cover the current tree from the goal set baseline with zero open blocking
+   findings, and the read-only Advisor
    Stop Audit returns `APPROVED`. Regression-aware semantic progress (`ProgressVector`), A→B→A tree
    oscillation, independent stop-attempt caps, and provider-independent execution ceilings
    (`limits.maxSessionsPerRun`, `limits.maxTokensPerRun` for unmetered providers such as Codex)
    prevent runaway loops.
+
+After upgrading, old review rows with unknown scope cannot cover a release. Approval evidence now
+includes gate policy, evaluator, metrics and artifact digests. Re-evaluate and sign again when an
+older receipt no longer matches.
+
+The inline diff limit is 60,000 characters for Advisor post-review and 50,000 for code and art
+passes. Above that limit, a reviewer with read-only repository access receives an excerpt and a
+complete file manifest marking partial and omitted changes for inspection. Evidence-only review
+stops if the complete diff will not fit. All reviews stop if Git cannot produce the diff.
 
 Roadmap mode (`execution.mode: roadmap`, the default) remains fully isolated by `mode_scope`.
 

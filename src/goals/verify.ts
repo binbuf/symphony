@@ -56,7 +56,7 @@ export function resolveGoalVerifyPlan(
   const profiles: VerifyStep[] = [];
   for (const name of opts.verifyProfiles ?? []) {
     const cmd = config.verify.profiles[name];
-    if (!cmd) continue;
+    if (typeof cmd !== 'string' || !cmd.trim()) throw new Error('Required verify profile unavailable: ' + name);
     addStep(profiles, `profile:${name}`, cmd, 'verify.profiles');
   }
 
@@ -69,14 +69,14 @@ export function resolveGoalVerifyPlan(
 
 /**
  * True when at least one human-authored blocking deterministic check is configured
- * (global/GOALS.md/inferred baseline verify, or a blocking non-diff/non-human gate
+ * (baseline or required profile, or a blocking non-diff/non-human gate
  * on global acceptance or a mandatory `[must]` goal).
  */
 export function hasDeterministicStopVerification(
   plan: GoalVerifyPlan,
   goalsDoc: ParsedGoalsDoc,
 ): boolean {
-  if (plan.baseline.length > 0) return true;
+  if (plan.all.length > 0) return true;
   const hasBlockingDetGate = (spec?: { criteria: Array<{ blocking?: boolean; gates: Array<{ kind: string }> }> }): boolean =>
     Boolean(spec?.criteria.some((c) => c.blocking !== false && c.gates.some((g) => g.kind !== 'diff' && g.kind !== 'human')));
   if (hasBlockingDetGate(goalsDoc.globalAcceptance)) return true;

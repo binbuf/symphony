@@ -119,7 +119,7 @@ goals:
     minBlockingSeverity: high    # critical | high | medium | low
   artPass:
     enabled: true
-    role: art                    # Must enforce read-only (fail closed)
+    role: advisor                # Independent read-only reviewer, distinct from the producer
     cadence: on_ui_touch         # on_ui_touch | every_task | periodic | before_stop | off
     everyNTasks: 2
     pathGlobs:

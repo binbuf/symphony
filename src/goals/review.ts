@@ -1,8 +1,8 @@
 import { z } from 'zod';
 import type { AdvisorSessionRunner } from '../advisor/index.js';
 import type { Config, FindingSeverity } from '../config.js';
-import { diffForReview } from '../ralph/executor.js';
-import { extractStructuredJson } from '../ralph/boundary.js';
+import { prepareReviewDiff } from '../review-diff.js';
+import { controlJson, runControl } from '../control-response.js';
 import type { GoalRow, ReviewFindingRow, ReviewPassKind, ReviewPassRow, SymphonyStore } from '../store/index.js';
 import { nowIso, squash } from '../util.js';
 import type { ParsedGoalsDoc } from './parser.js';
@@ -99,6 +99,7 @@ const findingInputSchema = z.strictObject({
 });
 
 const reviewOutputSchema = z.strictObject({
+  version: z.literal(1).optional(),
   verdict: z.enum(['clean', 'minor_only', 'needs_work']),
   summary: z.string().trim().min(1),
   resolvedFindingKeys: z.array(z.string().trim().min(1)).default([]),
@@ -106,7 +107,7 @@ const reviewOutputSchema = z.strictObject({
 });
 
 export function parseReviewPassOutput(rawText: string): { ok: true; value: ReviewPassOutput } | { ok: false; errors: string[] } {
-  const extracted = extractStructuredJson(rawText);
+  const extracted = controlJson(rawText);
   if (!extracted) return { ok: false, errors: ['review response did not contain a valid JSON object'] };
   const parsed = reviewOutputSchema.safeParse(extracted);
   if (!parsed.success) {
@@ -116,6 +117,27 @@ export function parseReviewPassOutput(rawText: string): { ok: true; value: Revie
     };
   }
   return { ok: true, value: parsed.data };
+}
+
+/** Evaluate the proposed transition against all open findings of this set and kind. */
+export function reviewConflict(out: ReviewPassOutput, open: ReviewFindingRow[], threshold: FindingSeverity): string | undefined {
+  const remaining = new Map(open.map(f => [f.finding_key, f.severity]));
+  const seen = new Set<string>();
+  for (const key of out.resolvedFindingKeys) {
+    if (!remaining.delete(key)) return 'unknown or duplicate resolution: ' + key;
+    seen.add(key);
+  }
+  for (const f of out.newFindings) {
+    if (seen.has(f.findingKey)) return 'duplicate or conflicting finding: ' + f.findingKey;
+    const prior = remaining.get(f.findingKey);
+    if (prior && isBlockingSeverity(prior, threshold) && !isBlockingSeverity(f.severity, threshold))
+      return 'cannot silently downgrade a blocker: ' + f.findingKey;
+    remaining.set(f.findingKey, f.severity);
+    seen.add(f.findingKey);
+  }
+  const expected = [...remaining.values()].some(s => isBlockingSeverity(s, threshold))
+    ? 'needs_work' : remaining.size ? 'minor_only' : 'clean';
+  if (out.verdict !== expected) return 'verdict contradicts outstanding findings, expected ' + expected;
 }
 
 /**
@@ -229,15 +251,17 @@ export function buildReviewPassPrompt(opts: {
 
   return [
     isArt
-      ? `You are conducting a strictly read-only holistic Art & UX Pass (pass #${opts.pass.id}, trigger=${opts.pass.trigger_reason}, tree=${opts.pass.reviewed_tree_sha.slice(0, 12)}).`
-      : `You are conducting a strictly read-only holistic Code Review Pass (pass #${opts.pass.id}, trigger=${opts.pass.trigger_reason}, tree=${opts.pass.reviewed_tree_sha.slice(0, 12)}).`,
+      ? `You are conducting a strictly read-only ${opts.pass.review_scope} Art & UX Pass (pass #${opts.pass.id}, trigger=${opts.pass.trigger_reason}, tree=${opts.pass.reviewed_tree_sha.slice(0, 12)}).`
+      : `You are conducting a strictly read-only ${opts.pass.review_scope} Code Review Pass (pass #${opts.pass.id}, trigger=${opts.pass.trigger_reason}, tree=${opts.pass.reviewed_tree_sha.slice(0, 12)}).`,
     isArt
-      ? 'Audit visual hierarchy, layout ergonomics, responsiveness, typography, contrast/accessibility, micro-copy, empty/loading/error states, interactive craft, and alignment with the design docs.'
+      ? 'Report only what you can inspect. Mark unseen rendered media unassessed. Audit visual hierarchy, layout ergonomics, responsiveness, typography, contrast/accessibility, micro-copy, empty/loading/error states, interactive craft, and alignment with the design docs.'
       : 'Audit cross-task architectural coherence, adherence to design docs & ADRs, abstraction boundaries, dead code/duplication, error-handling invariants, security/data integrity, and test depth.',
     `## GOALS.md\n${opts.goalsDoc.raw}`,
     `## Design Docs\n${opts.designContext}`,
-    `## Covered Diff (excluding protected planning docs)\n${opts.diff.slice(0, 50_000) || '(no diff / holistic repo review)'}`,
+    `Scope: ${opts.pass.review_scope} from ${opts.pass.base_sha} to ${opts.pass.reviewed_tree_sha}. Check integration boundaries and cross-task regressions.`,
+    `## Covered Diff (excluding protected planning docs)\n${opts.diff || '(empty diff)'}`,
     `## Currently Open ${opts.pass.pass_kind} Findings (report fixed ones in resolvedFindingKeys)\n${openText || '_None open._'}`,
+    'Use needs_work iff blocking findings remain, minor_only for only lesser findings, clean iff none remain. Resolve only listed open keys with current evidence in the summary.',
     `Blocking severity threshold: "${opts.minBlockingSeverity}" and above block GOALS_MET.`,
     opts.readOnlyEvidenceMode
       ? 'All repository/shell tools are disabled; rely only on the evidence above.'
@@ -273,27 +297,35 @@ export async function executeReviewPass(opts: {
   const role = isArt ? config.goals.artPass.role : config.goals.codeReview.role;
   const minBlocking = isArt ? config.goals.artPass.minBlockingSeverity : config.goals.codeReview.minBlockingSeverity;
   const openBefore = store.listReviewFindings({ taskSet: pass.task_set, passKind: pass.pass_kind, status: 'open' });
-  const diff = diffForReview(opts.root, pass.base_sha, opts.commitTreeSha, opts.protectedPaths);
+  const evidence = prepareReviewDiff(opts.root, pass.base_sha, opts.commitTreeSha, opts.protectedPaths, 50_000, opts.readOnlyEvidenceMode);
 
+  if (!evidence.ok) {
+    const { error } = evidence;
+    store.updateReviewPass(pass.id, { status: 'failed', summary: error });
+    return { ok: false, pass: store.getReviewPass(pass.id)!, blockingOpenCount: 0, costUsd: 0, error };
+  }
   store.updateReviewPass(pass.id, { status: 'running' });
 
   const prompt = buildReviewPassPrompt({
     pass,
     goalsDoc: opts.goalsDoc,
     designContext: opts.designContext,
-    diff,
+    diff: evidence.diff,
     openFindings: openBefore,
     minBlockingSeverity: minBlocking,
     readOnlyEvidenceMode: opts.readOnlyEvidenceMode,
   });
 
   let totalCost = 0;
-  const res = await opts.runSession({
+  const res = await runControl(opts.runSession, {
     kind: pass.pass_kind,
     role,
     prompt,
     taskId: pass.source_task_id ?? pass.pass_kind,
     timeoutMin: config.goals.timeoutMin,
+  }, text => {
+    const parsed = parseReviewPassOutput(text);
+    return parsed.ok ? reviewConflict(parsed.value, openBefore, minBlocking) : parsed.errors.join('; ');
   });
   totalCost += res.costUsd ?? 0;
 
@@ -309,30 +341,7 @@ export async function executeReviewPass(opts: {
     };
   }
 
-  let parsed = parseReviewPassOutput(res.text);
-  if (!parsed.ok) {
-    const retry = await opts.runSession({
-      kind: pass.pass_kind,
-      role,
-      prompt: `Your previous ${pass.pass_kind} JSON failed validation:\n${parsed.errors.map((e) => `- ${e}`).join('\n')}\nReturn ONLY a valid JSON object matching {verdict, summary, resolvedFindingKeys, newFindings}. Do not modify files.`,
-      taskId: pass.source_task_id ?? pass.pass_kind,
-      timeoutMin: config.goals.timeoutMin,
-    });
-    totalCost += retry.costUsd ?? 0;
-    if (!retry.ok) {
-      store.updateReviewPass(pass.id, { status: retry.haltCategory === 'budget' ? 'pending' : 'failed', summary: retry.error ?? 'review repair session unavailable' });
-      return {
-        ok: false,
-        pass: store.getReviewPass(pass.id)!,
-        blockingOpenCount: openBefore.filter((f) => isBlockingSeverity(f.severity, minBlocking)).length,
-        costUsd: totalCost,
-        error: retry.error ?? `${pass.pass_kind} repair session unavailable`,
-        ...(retry.haltCategory ? { haltCategory: retry.haltCategory } : {}),
-      };
-    }
-    parsed = parseReviewPassOutput(retry.text);
-  }
-
+  const parsed = parseReviewPassOutput(res.text);
   if (!parsed.ok) {
     store.updateReviewPass(pass.id, { status: 'failed', summary: `invalid review JSON: ${parsed.errors.join('; ')}` });
     return {
@@ -347,7 +356,14 @@ export async function executeReviewPass(opts: {
   const out = parsed.value;
   let blockingOpenCount = 0;
 
-  store.transaction(() => {
+  const error = store.transaction(() => {
+    const current = store.listReviewFindings({ taskSet: pass.task_set, passKind: pass.pass_kind, status: 'open' });
+    const conflict = reviewConflict(out, current, minBlocking);
+    if (conflict) {
+      blockingOpenCount = current.filter(f => isBlockingSeverity(f.severity, minBlocking)).length;
+      store.updateReviewPass(pass.id, { status: 'failed', summary: conflict });
+      return conflict;
+    }
     let resolvedCount = 0;
     for (const key of out.resolvedFindingKeys) {
       if (store.resolveReviewFinding(pass.task_set, pass.pass_kind, key, pass.source_task_id, 'resolved')) {
@@ -391,11 +407,10 @@ export async function executeReviewPass(opts: {
 
     const openNow = store.listReviewFindings({ taskSet: pass.task_set, passKind: pass.pass_kind, status: 'open' });
     blockingOpenCount = openNow.filter((f) => isBlockingSeverity(f.severity, minBlocking)).length;
-    const verdict = blockingOpenCount > 0 ? 'needs_work' : (openNow.length > 0 ? (out.verdict === 'clean' ? 'minor_only' : out.verdict) : out.verdict);
 
     store.updateReviewPass(pass.id, {
       status: 'completed',
-      verdict,
+      verdict: out.verdict,
       findings_new: newCount,
       findings_resolved: resolvedCount,
       blocking_open_count: blockingOpenCount,
@@ -405,7 +420,8 @@ export async function executeReviewPass(opts: {
   });
 
   return {
-    ok: true,
+    ok: !error,
+    ...(error ? { error } : {}),
     pass: store.getReviewPass(pass.id)!,
     blockingOpenCount,
     costUsd: totalCost,
@@ -414,9 +430,9 @@ export async function executeReviewPass(opts: {
 
 /** Count currently open blocking findings across both Code Review and Art Pass. */
 export function openBlockingFindings(store: SymphonyStore, taskSet: string, config: Config): ReviewFindingRow[] {
-  const crOpen = store.listReviewFindings({ taskSet, passKind: 'code_review', status: 'open' })
-    .filter((f) => isBlockingSeverity(f.severity, config.goals.codeReview.minBlockingSeverity));
-  const artOpen = store.listReviewFindings({ taskSet, passKind: 'art_pass', status: 'open' })
-    .filter((f) => isBlockingSeverity(f.severity, config.goals.artPass.minBlockingSeverity));
-  return [...crOpen, ...artOpen];
+  const severities = Object.keys(SEVERITY_RANK) as FindingSeverity[];
+  return (['code_review', 'art_pass'] as const).flatMap(kind => {
+    const threshold = kind === 'code_review' ? config.goals.codeReview.minBlockingSeverity : config.goals.artPass.minBlockingSeverity;
+    return store.openFindingsAtSeverities(taskSet, kind, severities.filter(s => isBlockingSeverity(s, threshold)));
+  });
 }

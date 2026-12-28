@@ -7,7 +7,7 @@ import React from 'react';
 import { render } from 'ink-testing-library';
 import { main as cliMain } from '../src/cli.js';
 import { approveCommand, briefCommand, goalsCommand, initCommand, statusCommand, steerCommand } from '../src/commands.js';
-import { loadConfig } from '../src/config.js';
+import { loadConfig, type CliOverrides } from '../src/config.js';
 import { reconcileOrphans, runDaemon } from '../src/daemon/index.js';
 import { runDoctor } from '../src/doctor.js';
 import { commitTreeRevision, createCheckpoint, snapshotProtectedDocs, worktreeRevision } from '../src/git.js';
@@ -36,6 +36,7 @@ function makeSilentLogger() {
     error: (m: string) => { lines.push(m); },
     plain: (m: string) => { lines.push(m); },
     debug: (_m: string) => {},
+    banner: (_title: string, _lines: string[]) => {},
   };
   return { log, lines };
 }
@@ -108,6 +109,7 @@ Optional polish task.
   execFileSync('git', ['-C', dir, 'add', '.gitignore', 'docs/']);
   execFileSync('git', ['-C', dir, 'commit', '-qm', 'add GOALS and design docs']);
 
+  writeFakeFixture(dir, 'code_review.code_review.jsonl', JSON.stringify({ verdict: 'clean', summary: 'Integrated changes reviewed' }));
   const advEnabled = opts.advisorEnabled ?? true;
   const reqStopAdv = opts.requireAdvisorStopApproval ?? advEnabled;
   const reqVerifyStop = opts.requireVerificationOnStop ?? true;
@@ -2298,7 +2300,10 @@ Must pass verify, code review, and human signoff.
     },
     lookahead: [],
   }));
-  writeStandardTaskFixtures(dir, 'D01', { writePath: 'src/fix.ts', writeContent: 'export const fixed = true;\n' });
+  writeStandardTaskFixtures(dir, 'D01', { writePath: 'src/fix.ts', writeContent: 'export const fixed = true;\n',
+    extraLines: [{ type: 'fake_write', path: '.symphony/fixtures/code_review.code_review.jsonl',
+      content: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: JSON.stringify({ verdict: 'clean', summary: 'Integration fixed' }) }) }],
+  });
   writeFakeFixture(dir, 'gap_3.gap_analysis.jsonl', JSON.stringify({
     decision: 'goals_met',
     rationale: 'Blocking finding fixed; ready for final review + human signoff.',
@@ -2501,5 +2506,281 @@ Needs human approval.
     assert.equal(store2.getTask('T01', 'default'), undefined, 'roadmap task T01 must never have been executed');
   } finally {
     store2.close();
+  }
+});
+
+function oneSlice(content: string, verdict = 'clean') {
+  const dir = tempDir('symphony-contract-');
+  writeGoalsRepo(dir);
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'next_task',
+    rationale: 'Implement core src/app.ts to satisfy G01',
+    goalStatuses: [
+      { id: 'G01', status: 'unmet', evidence: 'src/app.ts missing', remaining: 'create src/app.ts' },
+      { id: 'G02', status: 'deferred', evidence: 'optional', remaining: 'not needed' },
+    ],
+    gaps: [{ key: 'missing-app', goalIds: ['G01'], severity: 'high', summary: 'src/app.ts does not exist' }],
+    nextTask: {
+      title: 'Implement app module',
+      origin: 'goal_gap',
+      goalIds: ['G01'],
+      gapKey: 'missing-app',
+      recommendedRole: 'workhorse',
+      addressesFindings: [],
+      verifyProfiles: ['unit'],
+      suggestedChecks: ['verify greet export'],
+      selectionRationale: 'G01 is the only mandatory goal and blocks completion.',
+      alternativesDeferred: 'G02 is optional polish deferred until G01 passes.',
+      specMarkdown: '# D01\n## Goal\nImplement greet().\n\n## Scope\nAdd src/app.ts exporting greet().\n\n## Done when\nThe export works and tests pass.\n',
+    },
+    lookahead: [{ title: 'Review and finalize', goalIds: ['G01'] }],
+  }));
+  writeStandardTaskFixtures(dir, 'D01', { writePath: 'src/app.ts', writeContent: content });
+  const review = JSON.stringify({ verdict, summary: 'Checked greet', newFindings: [], resolvedFindingKeys: [] });
+  writeFakeFixture(dir, 'D01.code_review.jsonl', review);
+  writeFakeFixture(dir, 'code_review.code_review.jsonl', review);
+  writeFakeFixture(dir, 'gap_2.gap_analysis.jsonl', JSON.stringify({
+    decision: 'goals_met',
+    rationale: 'G01 is implemented, verified, and clean after code review.',
+    goalStatuses: [
+      { id: 'G01', status: 'met', evidence: 'src/app.ts implements greet, tests pass, review clean', remaining: '' },
+      { id: 'G02', status: 'deferred', evidence: 'optional', remaining: '' },
+    ],
+    gaps: [],
+    lookahead: [],
+  }));
+  writeFakeFixture(dir, 'goal_stop_audit.goal_stop_audit.jsonl', 'VERDICT: APPROVED');
+  const paths = resolvePaths(dir);
+  const { config } = loadConfig(paths);
+  const store = openStore(paths);
+  const runId = 'contract';
+  store.createRun({ id: runId, pid: process.pid, mode: 'goals', status: 'running' });
+  return { dir, config, store, run: (cli?: CliOverrides) => runGoalLoop({ paths, config, store, runId, cli, taskSet: 'default', log: makeSilentLogger().log }) };
+}
+
+test('contradictory needs_work cannot approve the tree', async () => {
+  const { run, store } = oneSlice('export const unrelated = 1;', 'needs_work');
+  try {
+    await run();
+    assert.equal(store.getRun('contract')?.goals_approved_tree_sha, null);
+    assert.equal(store.listReviewPasses()[0]?.status, 'failed');
+    assert.equal(store.listSessions().filter(s => s.kind === 'code_review').length, 2);
+  } finally { store.close(); }
+});
+
+test('a clean review cannot replace the required greet behavior check', async () => {
+  for (const pass of [false, true]) {
+    const { run, config, store } = oneSlice(pass ? 'export function greet(){return 42}' : 'export const unrelated = 1;');
+    try {
+      config.verify.profiles.unit = `node -e "if(require('./src/app.ts').greet() !== 42) process.exit(1)"`;
+      await run();
+      assert.equal(Boolean(store.getRun('contract')?.goals_approved_tree_sha), pass);
+    } finally { store.close(); }
+  }
+});
+
+function repairSlice(compatible = false) {
+  const ctx = oneSlice('export function greet(){return 1}');
+  ctx.config.verify.repair = true;
+  const check = (expected: string) => `node -e "if(!require('fs').readFileSync('src/app.ts','utf8').includes('${expected}')) process.exit(1)"`;
+  ctx.config.verify.command = check(compatible ? 'greet' : 'return 1');
+  ctx.config.verify.profiles.unit = check('return 2');
+  writeFixtureEvents(ctx.dir, 'D01.verify_repair.jsonl', [
+    { type: 'fake_write', path: 'src/app.ts', content: 'export function greet(){return 2}' },
+    'Fixed.\nSYMPHONY_RESULT\nstatus: done\nsummary: fixed\nEND_SYMPHONY_RESULT',
+  ]);
+  return ctx;
+}
+
+test('a repair must pass A and B on one tree within one budget', async () => {
+  for (const compatible of [false, true]) {
+    const { run, store } = repairSlice(compatible);
+    try {
+      await run();
+      assert.equal(store.getTask('D01')?.status === 'done', compatible);
+      assert.equal(store.getTask('D01')?.verification_state, compatible ? 'passed' : 'failed');
+      assert.equal(store.listSessions().filter(s => s.kind === 'verify_repair').length, 1);
+    } finally { store.close(); }
+  }
+});
+
+test('greenfield progress remains unverified when the plan is empty', async () => {
+  const { run, config, store, dir } = oneSlice('export const greet = 42;');
+  try {
+    const file = join(dir, '.symphony/fixtures/gap_1.gap_analysis.jsonl');
+    writeFileSync(file, readFileSync(file, 'utf8').replaceAll('[\\"unit\\"]', '[]'));
+    config.verify.command = '';
+    await run();
+    assert.equal(store.getTask('D01')?.verification_state, 'unverified');
+    assert.equal(store.getRun('contract')?.goals_approved_tree_sha, null);
+  } finally { store.close(); }
+});
+
+test('repair cannot launch after the parent session cap', async () => {
+  const { run, store, config } = repairSlice(true);
+  try {
+    config.ralph.maxSessionsPerTask = 1;
+    await run();
+    assert.equal(store.listSessions().some(s => s.kind === 'verify_repair'), false);
+    assert.equal(store.getRun('contract')?.goals_approved_tree_sha, null);
+  } finally { store.close(); }
+});
+
+test('even a failed repair stops on protected drift and preserves operator files', async () => {
+  const { run, store, dir } = repairSlice(true);
+  try {
+    writeFixtureEvents(dir, 'D01.verify_repair.jsonl', [
+      { type: 'fake_write', path: 'docs/GOALS.md', content: 'operator edit' },
+      { type: 'fake_exit', code: 1 },
+    ]);
+    await run();
+    assert.equal(readFileSync(join(dir, 'docs/GOALS.md'), 'utf8'), 'operator edit');
+    assert.equal(store.getTask('D01')?.status, 'blocked');
+    assert.ok(store.listEvents().some(e => e.type === 'protected_docs_modified'));
+  } finally { store.close(); }
+});
+
+test('Ralph Start cannot downgrade an escalated worker or its repair', async () => {
+  const { dir, run, store } = repairSlice(true);
+  try {
+    const file = join(dir, '.symphony/fixtures/gap_1.gap_analysis.jsonl');
+    writeFileSync(file, readFileSync(file, 'utf8').replaceAll('workhorse', 'escalation'));
+    await run();
+    assert.equal(store.getTask('D01')?.assigned_role, 'escalation');
+    for (const kind of ['execution', 'verify_repair']) assert.equal(store.listSessions().find(s => s.kind === kind)?.role, 'escalation');
+  } finally { store.close(); }
+});
+
+test('End creates a required child before parent review on done and continue', async () => {
+  for (const status of ['done', 'continue']) {
+    const { dir, store, run } = oneSlice('export function greet(){}');
+    try {
+      const end = join(dir, '.symphony/fixtures/D01.ralph_end.jsonl');
+      const normal = readFileSync(end, 'utf8');
+      writeFakeFixture(dir, 'D01.ralph_end.jsonl', JSON.stringify({
+        sliceComplete: status === 'continue', pivot: { subtasks: [{ id: 'D01.1', title: 'Test greet' }] },
+      }));
+      if (status === 'continue') {
+        const file = join(dir, '.symphony/fixtures/D01.execution.jsonl');
+        writeFileSync(file, readFileSync(file, 'utf8').replaceAll('status: done', 'status: continue'));
+      }
+      writeFixtureEvents(dir, 'D01.1.execution.jsonl', [
+        { type: 'fake_write', path: '.symphony/fixtures/D01.ralph_end.jsonl', content: normal },
+        'SYMPHONY_RESULT\nstatus: done\nsummary: verified child\nEND_SYMPHONY_RESULT',
+      ]);
+      await run();
+      assert.equal(store.getTask('D01.1')?.status, 'done');
+      assert.equal(store.getTask('D01')?.status, 'done');
+      assert.equal(store.listReviewPasses({ sourceTaskId: 'D01', passKind: 'code_review' }).length, 1);
+    } finally { store.close(); }
+  }
+});
+
+test('review handoff includes staged and untracked files, profile results and substantive summary', async () => {
+  const { dir, store, run } = oneSlice('export const greet = 1');
+  try {
+    writeStandardTaskFixtures(dir, 'D01', { writePath: 'src/app.ts', extraLines: [
+      { type: 'fake_write', path: 'staged.ts', content: 'export {}' },
+      { type: 'fake_run', command: 'git add staged.ts' },
+      { type: 'fake_write', path: 'untracked.ts', content: 'export {}' },
+    ] });
+    await run();
+    const prompt = (kind: string) => readFileSync(store.listSessions().find(s => s.kind === kind)!.prompt_path!, 'utf8');
+    assert.match(prompt('ralph_end'), /staged\.ts/);
+    assert.match(prompt('ralph_end'), /untracked\.ts/);
+    assert.match(prompt('advisor_post'), /global verify.*pass/);
+    assert.equal(store.getTask('D01')?.summary, 'implemented D01');
+    assert.equal(store.listReviewPasses().filter(p => p.review_scope === 'holistic' && p.pass_kind === 'code_review').length, 1);
+  } finally { store.close(); }
+});
+
+test('startup detects prior design revision once and preserves baseline', async () => {
+  const { dir, config, store } = oneSlice('export const unrelated = 1;');
+  const paths = resolvePaths(dir);
+  config.goals.baselineVerifyOnStart = false;
+  const { newRunControl } = await import('../src/ralph/executor.js');
+  try {
+    const startup = async (runId: string) => {
+      store.createRun({ id: runId, status: 'running', mode: 'goals', pid: process.pid });
+      const control = newRunControl();
+      control.pauseRequested = true;
+      await runGoalLoop({ paths, config, store, runId, taskSet: 'default', control, log: makeSilentLogger().log });
+    };
+    await startup('initial');
+    const base = store.getGoalSetState('default')!.base_sha;
+    store.updateGoalStatus('G01', 'default', { status: 'met', evidenceSummary: 'previous' });
+    writeFileSync(join(paths.designDir, 'arch.md'), '# Revised design');
+    await startup('changed');
+    await startup('unchanged');
+    assert.deepEqual(store.listEvents().filter(e => e.type === 'goals_changed').map(e => e.run_id), ['changed']);
+    assert.equal(store.getGoal('G01')?.status, 'unmet');
+    assert.equal(store.getGoalSetState('default')?.base_sha, base);
+  } finally { store.close(); }
+});
+
+test('recovery cannot close a parent over a child before or after the Git commit', async () => {
+  for (const committed of [true, false]) {
+    const { store, config, dir } = oneSlice('export function greet(){}');
+    try {
+      const head = gitOut(dir, ['rev-parse', 'HEAD^{tree}']);
+      store.upsertTask({ id: 'D01', modeScope: 'goals', title: 'parent', status: 'finalizing',
+        finalizingTreeSha: committed ? head : 'other', finalizingNonProtectedTreeSha: head });
+      store.upsertTask({ id: 'D01.1', modeScope: 'goals', title: 'child', parentId: 'D01', status: 'pending' });
+      const { newRunControl } = await import('../src/ralph/executor.js');
+      const control = newRunControl();
+      control.pauseRequested = true;
+      await runGoalLoop({ paths: resolvePaths(dir), config, store, runId: 'contract', taskSet: 'default', control, log: makeSilentLogger().log });
+      assert.equal(store.getTask('D01')?.status, 'running');
+      assert.equal(store.listReviewPasses().length, 0);
+      assert.equal(store.getTask('D01.1')?.status, 'pending');
+    } finally { store.close(); }
+  }
+});
+
+test('stop rechecks completed task profiles even if the baseline stays green', async () => {
+  const { dir, store, config, run } = oneSlice('export function greet(){}');
+  try {
+    const paths = resolvePaths(dir);
+    const goals = loadGoalsDoc(paths.goals);
+    store.upsertTask({ id: 'D01', title: 'previous', modeScope: 'goals', status: 'done',
+      verifyProfiles: ['unit'], planningGoalsSha256: goals.sha256 });
+    config.verify.profiles.unit = NODE_FAIL;
+    writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+      decision: 'goals_met', rationale: 'approved', gaps: [], lookahead: [],
+      goalStatuses: [{ id: 'G01', status: 'met', evidence: 'claimed' }, { id: 'G02', status: 'deferred' }],
+    }));
+    config.goals.maxConsecutiveStopAttempts = 1;
+    await run();
+    assert.equal(store.getRun('contract')?.goals_approved_tree_sha, null);
+    assert.ok(store.listNotes().some(n => n.title.includes('profile:unit')));
+    assert.equal(store.listSessions().some(s => s.kind === 'goal_stop_audit'), false);
+  } finally { store.close(); }
+});
+
+test('repeated gap escalation reaches a child session while an explicit operator role wins', async () => {
+  for (const role of [undefined, 'art'] as const) {
+    const { dir, run, store, config } = oneSlice('export const greet = 0;');
+    config.goals.maxSameGapRepeats = 1;
+    try {
+      const fixture = (name: string) => readFileSync(join(dir, '.symphony/fixtures', name + '.jsonl'), 'utf8');
+      writeFileSync(join(dir, '.symphony/fixtures/gap_3.gap_analysis.jsonl'), fixture('gap_2.gap_analysis'));
+      writeFileSync(join(dir, '.symphony/fixtures/gap_2.gap_analysis.jsonl'), fixture('gap_1.gap_analysis').replaceAll('D01', 'D02'));
+      writeStandardTaskFixtures(dir, 'D02');
+      writeFakeFixture(dir, 'D02.ralph_start.jsonl', JSON.stringify({
+        recommendedRole: 'workhorse', brief: 'fix greet', sliceComplete: false,
+        subtasks: [{ id: 'D02.1', title: 'fix greet', role: 'workhorse' }],
+      }));
+      writeFixtureEvents(dir, 'D02.1.execution.jsonl', [
+        { type: 'fake_write', path: 'src/app.ts', content: 'export function greet(){return 42}' },
+        'SYMPHONY_RESULT\nstatus: done\nsummary: fixed greet\nEND_SYMPHONY_RESULT',
+      ]);
+      writeFakeFixture(dir, 'D02.code_review.jsonl', JSON.stringify({ verdict: 'clean', summary: 'checked' }));
+      const result = await run(role ? { role } : undefined);
+      assert.equal(store.getTask('D02')?.assigned_role, 'escalation', result.reason);
+      assert.equal(store.getTask('D02.1')?.assigned_role, 'escalation', result.reason);
+      const session = store.listSessions({ taskId: 'D02.1' }).find(s => s.kind === 'execution');
+      assert.equal(session?.role, role ?? 'escalation', result.reason);
+      assert.match(readFileSync(session!.prompt_path!, 'utf8'), new RegExp('as role "' + (role ?? 'escalation') + '"'));
+    } finally { store.close(); }
   }
 });

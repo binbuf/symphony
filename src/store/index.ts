@@ -108,6 +108,8 @@ export interface TaskRow {
   goal_ids_json: string;
   goalIds: string[];
   spec_markdown: string | null;
+  verification_state: 'passed' | 'failed' | 'unverified';
+  verified_tree_sha: string | null;
   selection_context: string | null;
   verify_profiles_json: string;
   verifyProfiles: string[];
@@ -309,7 +311,10 @@ export interface GapAssessmentRow {
 export type ReviewPassKind = 'code_review' | 'art_pass';
 export type ReviewPassStatus = 'pending' | 'running' | 'completed' | 'failed' | 'interrupted' | 'skipped' | 'superseded';
 
+export type ReviewScope = 'task_diff' | 'holistic';
+
 export interface ReviewPassRow {
+  review_scope: ReviewScope | null;
   id: number;
   run_id: string;
   task_set: string;
@@ -497,6 +502,8 @@ function hydrateTask(row: Row): TaskRow {
     goal_ids_json,
     goalIds: stringArray(goal_ids_json),
     spec_markdown: optStr(row.spec_markdown),
+    verification_state: row.verification_state === 'passed' || row.verification_state === 'failed' ? row.verification_state : 'unverified',
+    verified_tree_sha: optStr(row.verified_tree_sha),
     selection_context: optStr(row.selection_context),
     verify_profiles_json,
     verifyProfiles: stringArray(verify_profiles_json),
@@ -569,6 +576,7 @@ function hydrateReviewPass(row: Row): ReviewPassRow {
     pass_kind: (row.pass_kind === 'art_pass' ? 'art_pass' : 'code_review'),
     trigger_reason: String(row.trigger_reason ?? ''),
     source_task_id: row.source_task_id === null || row.source_task_id === undefined ? null : String(row.source_task_id),
+    review_scope: row.review_scope === 'holistic' || row.review_scope === 'task_diff' ? row.review_scope : null,
     base_sha: row.base_sha === null || row.base_sha === undefined ? null : String(row.base_sha),
     reviewed_tree_sha: String(row.reviewed_tree_sha ?? ''),
     goals_sha256: String(row.goals_sha256 ?? ''),
@@ -1034,9 +1042,26 @@ export class SymphonyStore {
     return `D${String(maxNum + 1).padStart(2, '0')}`;
   }
 
+  pendingSubtasks(parent: string, taskSet: string): TaskRow[] {
+    return (this.db.prepare(`SELECT * FROM tasks WHERE task_set = ? AND parent_id = ?
+      AND status NOT IN ('done','accepted','superseded') ORDER BY sort_order, id`).all(taskSet, parent) as Row[]).map(hydrateTask);
+  }
+
   updateTask(id: string, taskSet: string, patch: Record<string, unknown>): void {
+    // Protect all promotion paths, including recovery and the final review enqueue transaction.
+    if (['reviewing', 'finalizing', 'done', 'accepted'].includes(String(patch.status))) {
+      return this.transaction(() => {
+        const child = this.pendingSubtasks(id, taskSet)[0];
+        if (child) throw new UsageError(`Cannot promote ${id}: pending subtask ${child.id}`);
+        this.patchTask(id, taskSet, patch);
+      });
+    }
+    this.patchTask(id, taskSet, patch);
+  }
+
+  private patchTask(id: string, taskSet: string, patch: Record<string, unknown>): void {
     const allowed = new Set([
-      'mode_scope', 'origin', 'goal_ids_json', 'spec_markdown', 'selection_context', 'verify_profiles_json', 'cycle_num', 'gap_key',
+      'mode_scope', 'origin', 'goal_ids_json', 'spec_markdown', 'selection_context', 'verification_state', 'verified_tree_sha', 'verify_profiles_json', 'cycle_num', 'gap_key',
       'planning_goals_sha256', 'planning_design_sha256', 'pre_protected_snapshot_json',
       'finalizing_tree_sha', 'finalizing_non_protected_tree_sha', 'final_commit_tree_sha', 'final_non_protected_tree_sha',
       'parent_id', 'phase', 'title', 'sort_order', 'status', 'assigned_role', 'human_override_json',
@@ -1445,6 +1470,11 @@ export class SymphonyStore {
     return this.getGoalSetState(taskSet)!;
   }
 
+  invalidateGoalAssessments(taskSet: string): void {
+    this.db.prepare(`UPDATE goals SET status = 'unmet', evidence_summary = NULL, remaining_summary = NULL,
+      last_assessed_cycle = NULL, updated_at = ? WHERE task_set = ? AND status <> 'superseded'`).run(nowIso(), taskSet);
+  }
+
   deleteGoalSetState(taskSet = 'default'): void {
     this.db.prepare('DELETE FROM goal_set_state WHERE task_set = ?').run(taskSet);
   }
@@ -1631,6 +1661,8 @@ export class SymphonyStore {
   }
 
   createReviewPass(input: {
+    reviewScope?: ReviewScope;
+    reviewPolicy?: string;
     runId: string;
     taskSet?: string;
     cycleNum: number;
@@ -1650,9 +1682,11 @@ export class SymphonyStore {
   }): ReviewPassRow {
     const now = nowIso();
     const res = this.db.prepare(`INSERT INTO review_passes
-      (run_id, task_set, cycle_num, pass_kind, trigger_reason, source_task_id, base_sha, reviewed_tree_sha,
+      (review_policy, review_scope, run_id, task_set, cycle_num, pass_kind, trigger_reason, source_task_id, base_sha, reviewed_tree_sha,
        goals_sha256, design_manifest_sha256, covered_files_json, session_id, status, verdict, summary, created_at, completed_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      input.reviewPolicy ?? null,
+      input.reviewScope ?? 'task_diff',
       input.runId,
       input.taskSet ?? 'default',
       input.cycleNum,
@@ -1695,6 +1729,11 @@ export class SymphonyStore {
     this.db.prepare(`UPDATE review_passes SET ${sets} WHERE id = ?`).run(...entries.map(([, v]) => v as SqlValue), id);
   }
 
+  recentReviewPasses(taskSet: string, limit: number): ReviewPassRow[] {
+    return (this.db.prepare('SELECT * FROM review_passes WHERE task_set = ? ORDER BY id DESC LIMIT ?')
+      .all(taskSet, limit) as Row[]).map(hydrateReviewPass).reverse();
+  }
+
   listReviewPasses(opts: { taskSet?: string; passKind?: ReviewPassKind; status?: ReviewPassStatus; sourceTaskId?: string; reviewedTreeSha?: string; limit?: number } = {}): ReviewPassRow[] {
     const where: string[] = [];
     const args: SqlValue[] = [];
@@ -1703,12 +1742,15 @@ export class SymphonyStore {
     if (opts.status) { where.push('status = ?'); args.push(opts.status); }
     if (opts.sourceTaskId) { where.push('source_task_id = ?'); args.push(opts.sourceTaskId); }
     if (opts.reviewedTreeSha) { where.push('reviewed_tree_sha = ?'); args.push(opts.reviewedTreeSha); }
-    args.push(opts.limit ?? 100);
+    args.push(opts.limit ?? -1);
     return (this.db.prepare(`SELECT * FROM review_passes ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id ASC LIMIT ?`)
       .all(...args) as Row[]).map(hydrateReviewPass);
   }
 
   findCompletedReviewPass(opts: {
+    reviewScope: ReviewScope;
+    reviewPolicy?: string;
+    baseSha: string;
     taskSet: string;
     passKind: ReviewPassKind;
     reviewedTreeSha: string;
@@ -1716,20 +1758,19 @@ export class SymphonyStore {
     designManifestSha256: string;
     allowSkipped?: boolean;
   }): ReviewPassRow | undefined {
-    const statusClause = opts.allowSkipped
-      ? "(status = 'completed' OR (status = 'skipped' AND verdict = 'skipped_not_applicable'))"
-      : "status = 'completed'";
+    // Inspect the latest matching attempt first. An earlier clean result cannot mask a later rejection.
     const row = this.db.prepare(`SELECT * FROM review_passes
       WHERE task_set = ? AND pass_kind = ? AND reviewed_tree_sha = ? AND goals_sha256 = ? AND design_manifest_sha256 = ?
-        AND ${statusClause}
+        AND review_scope = ? AND base_sha = ? AND review_policy IS ?
       ORDER BY id DESC LIMIT 1`).get(
-      opts.taskSet,
-      opts.passKind,
-      opts.reviewedTreeSha,
-      opts.goalsSha256,
-      opts.designManifestSha256,
+      opts.taskSet, opts.passKind, opts.reviewedTreeSha, opts.goalsSha256, opts.designManifestSha256,
+      opts.reviewScope, opts.baseSha, opts.reviewPolicy ?? null,
     ) as Row | undefined;
-    return row ? hydrateReviewPass(row) : undefined;
+    if (!row) return undefined;
+    const pass = hydrateReviewPass(row);
+    if (opts.allowSkipped && pass.status === 'skipped' && pass.verdict === 'skipped_not_applicable') return pass;
+    return pass.status === 'completed' && pass.blocking_open_count === 0 &&
+      (pass.verdict === 'clean' || pass.verdict === 'minor_only') ? pass : undefined;
   }
 
   upsertReviewFinding(input: {
@@ -1819,13 +1860,21 @@ export class SymphonyStore {
     return Number(res.changes ?? 0) > 0;
   }
 
+  openFindingsAtSeverities(taskSet: string, kind: ReviewPassKind, severities: string[]): ReviewFindingRow[] {
+    if (!severities.length) return [];
+    const placeholders = severities.map(() => '?').join(',');
+    return (this.db.prepare(`SELECT * FROM review_findings
+      WHERE task_set = ? AND pass_kind = ? AND status = 'open' AND severity IN (${placeholders})
+      ORDER BY id`).all(taskSet, kind, ...severities) as Row[]).map(hydrateReviewFinding);
+  }
+
   listReviewFindings(opts: { taskSet?: string; passKind?: ReviewPassKind; status?: 'open' | 'resolved' | 'wont_fix' | 'superseded'; limit?: number } = {}): ReviewFindingRow[] {
     const where: string[] = [];
     const args: SqlValue[] = [];
     if (opts.taskSet) { where.push('task_set = ?'); args.push(opts.taskSet); }
     if (opts.passKind) { where.push('pass_kind = ?'); args.push(opts.passKind); }
     if (opts.status) { where.push('status = ?'); args.push(opts.status); }
-    args.push(opts.limit ?? 200);
+    args.push(opts.limit ?? -1);
     return (this.db.prepare(`SELECT * FROM review_findings ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id ASC LIMIT ?`)
       .all(...args) as Row[]).map(hydrateReviewFinding);
   }

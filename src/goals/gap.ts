@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import type { AdvisorSessionRunner } from '../advisor/index.js';
 import type { Config, FindingSeverity } from '../config.js';
-import { extractStructuredJson } from '../ralph/boundary.js';
+import { controlJson, runControl } from '../control-response.js';
 import type { GoalRow, ReviewFindingRow, ReviewPassRow, TaskRow } from '../store/index.js';
 import { squash } from '../util.js';
 import type { ParsedGoalsDoc } from './parser.js';
@@ -90,6 +90,7 @@ const lookaheadSchema = z.strictObject({
 });
 
 const gapResponseSchema = z.strictObject({
+  version: z.literal(1).optional(),
   decision: z.enum(['next_task', 'goals_met', 'blocked']),
   rationale: z.string().trim().min(1),
   goalStatuses: z.array(goalStatusSchema),
@@ -185,7 +186,7 @@ export function parseAndValidateGapResponse(
   rawText: string,
   ctx: GapValidationContext,
 ): { ok: true; value: GapAnalysisResponse } | { ok: false; errors: string[] } {
-  const extracted = extractStructuredJson(rawText);
+  const extracted = controlJson(rawText);
   if (!extracted) {
     return { ok: false, errors: ['response did not contain a valid JSON object'] };
   }
@@ -392,7 +393,7 @@ export function buildGapAnalysisPrompt(opts: GapPromptOptions): string {
   ).join('\n');
 
   const historyLines = opts.completedTasks.slice(-15).map((t) =>
-    `- ${t.id} [${t.status}] (${t.origin}; goals: ${t.goalIds.join(',') || '-'}; gap: ${t.gap_key ?? '-'}; commit: ${t.final_commit_sha ?? '-'}) — ${t.title}${t.summary ? `: ${squash(t.summary, 160)}` : ''}`,
+    `- ${t.id} [${t.status}] (verification: ${t.verification_state}; ${t.origin}; goals: ${t.goalIds.join(',') || '-'}; gap: ${t.gap_key ?? '-'}; commit: ${t.final_commit_sha ?? '-'}) — ${t.title}${t.summary ? `: ${squash(t.summary, 160)}` : ''}`,
   ).join('\n');
 
   const findingLines = opts.openFindings.map((f) =>
@@ -452,62 +453,15 @@ export async function runLiveGapAnalysis(opts: {
 }): Promise<RunGapAnalysisResult> {
   const { config, runSession, prompt, validationCtx } = opts;
   const taskId = opts.taskId ?? 'gap_analysis';
-  let totalCost = 0;
-
-  const first = await runSession({
-    kind: 'gap_analysis',
-    role: config.goals.plannerRole,
-    prompt,
-    taskId,
-    timeoutMin: config.goals.timeoutMin,
+  const result = await runControl(runSession, {
+    kind: 'gap_analysis', role: config.goals.plannerRole, prompt, taskId, timeoutMin: config.goals.timeoutMin,
+  }, text => {
+    const parsed = parseAndValidateGapResponse(text, validationCtx);
+    return parsed.ok ? undefined : parsed.errors.join('; ');
   });
-  totalCost += first.costUsd ?? 0;
-  if (!first.ok) {
-    return {
-      ok: false,
-      rawText: first.text,
-      costUsd: totalCost,
-      error: first.error ?? 'gap_analysis session unavailable',
-      ...(first.haltCategory ? { haltCategory: first.haltCategory } : {}),
-    };
-  }
-
-  const v1 = parseAndValidateGapResponse(first.text, validationCtx);
-  if (v1.ok) return { ok: true, response: v1.value, rawText: first.text, costUsd: totalCost };
-
-  // 1x read-only schema/invariant repair retry citing the exact validation failures.
-  const repairPrompt = [
-    'Your previous Live Gap Analysis JSON failed strict validation. Fix ONLY the errors listed below and return a valid JSON object matching the exact schema. Do not modify any files.',
-    `Validation errors:\n${v1.errors.map((e) => `- ${e}`).join('\n')}`,
-    `Required active goal IDs (exact 1:1 bijection): ${validationCtx.activeGoals.map((g) => `${g.id} [${g.priority}]`).join(', ')}`,
-    `Allowed verifyProfiles: ${validationCtx.allowedVerifyProfiles.join(', ') || '(none — use [])'}`,
-    `Previous response:\n${first.text.slice(0, 12_000)}`,
-  ].join('\n\n');
-
-  const second = await runSession({
-    kind: 'gap_analysis',
-    role: config.goals.plannerRole,
-    prompt: repairPrompt,
-    taskId,
-    timeoutMin: config.goals.timeoutMin,
-  });
-  totalCost += second.costUsd ?? 0;
-  if (!second.ok) {
-    return {
-      ok: false,
-      rawText: second.text,
-      costUsd: totalCost,
-      error: second.error ?? 'gap_analysis repair session unavailable',
-      ...(second.haltCategory ? { haltCategory: second.haltCategory } : {}),
-    };
-  }
-
-  const v2 = parseAndValidateGapResponse(second.text, validationCtx);
-  if (v2.ok) return { ok: true, response: v2.value, rawText: second.text, costUsd: totalCost };
-  return {
-    ok: false,
-    rawText: second.text,
-    costUsd: totalCost,
-    error: `gap_analysis JSON remained invalid after 1 repair retry: ${v2.errors.join('; ')}`,
-  };
+  const meta = { rawText: result.text, costUsd: result.costUsd ?? 0 };
+  if (!result.ok) return { ...meta, ok: false, error: result.error ?? 'gap_analysis unavailable', haltCategory: result.haltCategory };
+  const parsed = parseAndValidateGapResponse(result.text, validationCtx);
+  if (!parsed.ok) return { ...meta, ok: false, error: parsed.errors.join('; ') };
+  return { ...meta, ok: true, response: parsed.value };
 }

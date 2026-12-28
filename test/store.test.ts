@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { DEFAULTS } from '../src/config.js';
+import { openBlockingFindings } from '../src/goals/review.js';
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -32,6 +34,30 @@ test('SQLite FTS5 search reflects INSERT, UPDATE and DELETE immediately for note
   } finally {
     store.close();
   }
+});
+
+test('review history is recent, queue FIFO and late blockers never hidden', () => {
+  const db = openMemoryStore();
+  try {
+    db.createRun({ id: 'r', pid: process.pid, status: 'running' });
+    const base = { runId: 'r', reviewedTreeSha: 't', goalsSha256: 'g', designManifestSha256: 'd', triggerReason: 'every_task' };
+    for (let cycleNum = 1; cycleNum <= 20; cycleNum++) {
+      db.createReviewPass({ ...base, cycleNum, passKind: 'code_review' });
+    }
+    for (const passKind of ['code_review', 'art_pass'] as const) {
+      for (let i = 0; i <= 200; i++) db.upsertReviewFinding({
+        ...base, cycleNum: 1, passKind, reviewPassId: 1, findingKey: String(i),
+        severity: i === 200 ? 'critical' : 'low', category: 'general', title: 'issue', detail: 'detail', recommendation: 'fix',
+      });
+    }
+    assert.equal(openBlockingFindings(db, 'default', DEFAULTS).length, 2);
+    assert.equal(openBlockingFindings(db, 'other', DEFAULTS).length, 0);
+    const config = structuredClone(DEFAULTS);
+    config.goals.artPass.minBlockingSeverity = 'low';
+    assert.equal(openBlockingFindings(db, 'default', config).length, 202);
+    assert.deepEqual(db.recentReviewPasses('default', 8).map(p => p.id), [13,14,15,16,17,18,19,20]);
+    assert.deepEqual(db.listReviewPasses({ status: 'pending', limit: 2 }).map(p => p.id), [1,2]);
+  } finally { db.close(); }
 });
 
 test('pre-existing rows created before FTS5 migration become searchable via rebuild', () => {
@@ -138,4 +164,44 @@ test('listEvents returns the newest N events ascending by default, while afterId
   } finally {
     store.close();
   }
+});
+
+test('only a holistic review on the goal baseline covers release after migration', () => {
+  const path = join(tempDir('reviews-'), 'db.sqlite');
+  const legacy = new DatabaseSync(path);
+  for (const m of MIGRATIONS.filter(m => m.version <= 5)) {
+    legacy.exec(m.sql);
+    legacy.prepare('INSERT INTO schema_migrations VALUES (?, ?, ?)').run(m.version, m.name, 'now');
+  }
+  legacy.close();
+  const db = openStore(path);
+  try {
+    db.createRun({ id: 'r', status: 'running', pid: process.pid });
+    const key = { taskSet: 'default', passKind: 'code_review' as const, reviewedTreeSha: 't', goalsSha256: 'g', designManifestSha256: 'd', baseSha: 'base', reviewScope: 'holistic' as const };
+    const pass = { ...key, runId: 'r', cycleNum: 1, triggerReason: 'before_stop', status: 'completed' as const, verdict: 'clean' };
+    db.createReviewPass({ ...pass, reviewScope: 'task_diff' });
+    db.createReviewPass({ ...pass, baseSha: 'older' });
+    assert.equal(db.findCompletedReviewPass(key), undefined);
+    const full = db.createReviewPass(pass);
+    assert.equal(db.findCompletedReviewPass(key)?.id, full.id);
+    assert.equal(db.findCompletedReviewPass({ ...key, reviewPolicy: 'changed' }), undefined);
+    assert.equal(db.findCompletedReviewPass({ ...key, reviewedTreeSha: 'new' }), undefined);
+    db.createReviewPass({ ...pass, status: 'failed', verdict: null });
+    assert.equal(db.findCompletedReviewPass(key), undefined, 'a newer failed review must invalidate an older clean one');
+  } finally { db.close(); }
+});
+
+test('pending children guard review, finalization and crash recovery', () => {
+  const store = openMemoryStore();
+  try {
+    store.upsertTask({ id: 'D01', title: 'parent', status: 'verifying' });
+    store.upsertTask({ id: 'D01.1', parentId: 'D01', title: 'child', status: 'pending' });
+    for (const status of ['reviewing', 'finalizing', 'done', 'accepted']) {
+      assert.throws(() => store.updateTask('D01', 'default', { status }), /pending subtask/);
+      assert.equal(store.getTask('D01')?.status, 'verifying');
+    }
+    store.updateTask('D01.1', 'default', { status: 'done' });
+    store.updateTask('D01', 'default', { status: 'reviewing' });
+    assert.equal(store.getTask('D01')?.status, 'reviewing');
+  } finally { store.close(); }
 });

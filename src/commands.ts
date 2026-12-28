@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import { acceptanceExcludes, appendApproval, criterionEvidenceHash, parseAcceptanceSpec, readApprovals, readGateResults } from './acceptance.js';
+import { acceptanceExcludes, appendApproval, completeApprovalEvidence, criterionEvidenceHash, parseAcceptanceSpec, readApprovals, readGateResults } from './acceptance.js';
 import { DEFAULTS, type CliOverrides, type Config } from './config.js';
 import { ADR_TEMPLATE, DESIGN_README, GOALS_TEMPLATE, ROADMAP_TEMPLATE, TASK_TEMPLATE, docsContract } from './contract.js';
 import { commitPrefix, commitsForTask, ensureGitignore, git, worktreeRevision } from './git.js';
@@ -262,11 +262,12 @@ export function statusCommand(paths: Paths, config: Config, log: Logger, json: b
       log.plain(`latest gap assessment #${data.latestAssessment.assessment_num}: ${data.latestAssessment.decision} — ${squash(data.latestAssessment.rationale, 120)}`);
     }
     if (data.rows.length) {
-      log.plain('id    status      origin        goals         role        att  title');
+      log.plain('id    status      verification  origin        goals         role        att  title');
       for (const r of data.rows) {
         log.plain([
           r.id.padEnd(5),
           r.status.padEnd(10),
+          r.verification_state.padEnd(12),
           (r.origin ?? 'goal_gap').padEnd(12),
           (r.goalIds.join(',') || '-').padEnd(12),
           (r.assigned_role ?? 'workhorse').padEnd(10),
@@ -555,14 +556,16 @@ export function approveCommand(
         && r.revision.tree === revision.tree
         && (r.goalsSha256 ?? '') === parsed.sha256
         && (r.designManifestSha256 ?? '') === designManifest.sha256);
-      if (hasNonHuman && !atRevision.length) {
-        throw new UsageError(`approve ${goalId}: no non-human gate evidence for "${criterion.id}" at non-protected tree ${revision.tree.slice(0, 12)} and current GOALS/design hashes; run the stop evaluation first, then approve`);
+      if (hasNonHuman && !completeApprovalEvidence(criterion, atRevision, paths)) {
+        throw new UsageError(`approve ${goalId}: no complete passing non-human gate evidence for "${criterion.id}" at non-protected tree ${revision.tree.slice(0, 12)} and current GOALS/design hashes; run the stop evaluation first, then approve`);
       }
       const evidenceHash = criterionEvidenceHash(criterion, results, revision.tree, {
         goalsSha256: parsed.sha256,
         designManifestSha256: designManifest.sha256,
       });
       const approver = opts.approver?.trim() || process.env.USERNAME || process.env.USER || 'human';
+      const requiredApprover = criterion.gates.find(g => g.kind === 'human')?.approver;
+      if (requiredApprover && requiredApprover !== approver) throw new UsageError('approval requires ' + requiredApprover);
       appendApproval(paths, {
         taskId: goalId,
         criterionId: criterion.id,
@@ -617,11 +620,13 @@ export function approveCommand(
     const results = readGateResults(paths, id, { store, taskSet });
     const hasNonHuman = criterion.gates.some((g) => g.kind !== 'human');
     const atRevision = results.filter((r) => r.criterionId === criterion.id && r.gate !== 'human' && r.revision.tree === revision.tree);
-    if (hasNonHuman && !atRevision.length) {
-      throw new UsageError(`approve ${id}: no non-human gate evidence for "${criterion.id}" at revision ${revision.tree.slice(0, 12)}; run the task until its gates have been evaluated, then approve`);
+    if (hasNonHuman && !completeApprovalEvidence(criterion, atRevision, paths)) {
+      throw new UsageError(`approve ${id}: no complete passing non-human gate evidence for "${criterion.id}" at revision ${revision.tree.slice(0, 12)}; run the task until its gates have been evaluated, then approve`);
     }
     const evidenceHash = criterionEvidenceHash(criterion, results, revision.tree);
     const approver = opts.approver?.trim() || process.env.USERNAME || process.env.USER || 'human';
+    const requiredApprover = criterion.gates.find(g => g.kind === 'human')?.approver;
+    if (requiredApprover && requiredApprover !== approver) throw new UsageError('approval requires ' + requiredApprover);
     appendApproval(paths, {
       taskId: id,
       criterionId: criterion.id,

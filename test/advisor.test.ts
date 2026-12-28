@@ -7,6 +7,7 @@ import { opencodeProvider } from '../src/providers/opencode.js';
 import { assertAuxiliaryReadOnly, parseAuthorOutput, parseAdvisorOutput, runAdviseConvergence, runAdvisorPreReview, isConverged } from '../src/advisor/index.js';
 import { DEFAULTS } from '../src/config.js';
 import { UsageError } from '../src/util.js';
+import { controlJson, legacyLine, runControl, verdictOf } from '../src/control-response.js';
 
 const baseOpts = {
   bin: 'x', prompt: 'hello', promptFile: 'p.txt', taskId: 'T01', attempt: 1, kind: 'execution' as const,
@@ -183,7 +184,9 @@ test('advise same-draft convergence requires mutual SATISFIED on the exact draft
 });
 
 test('advisor pre-review exhaustion reports exhausted and unavailable sessions fail visibly', async () => {
-  const runner = async () => ({ ok: true, text: 'Needs work\nVERDICT: NEEDS_CHANGES\nAUTHOR_STATUS: SATISFIED' });
+  const runner = async ({ kind }: { kind: string }) => ({
+    ok: true, text: kind === 'author_review' ? 'Draft\nAUTHOR_STATUS: SATISFIED' : 'Needs work\nVERDICT: NEEDS_CHANGES',
+  });
   const res = await runAdvisorPreReview({
     config: { ...DEFAULTS, advisor: { ...DEFAULTS.advisor, maxPreRounds: 2 } },
     runSession: runner,
@@ -311,4 +314,61 @@ test('advisor pre-review requires mutual SATISFIED + APPROVED on same draft hash
   assert.equal(confirmed.approved, true);
   assert.equal(confirmed.rounds, 2);
   assert.equal(confirmed.plan, 'Draft v1 complete plan', 'plan must remain intact when confirmed via CONFIRM_DRAFT_SHA');
+});
+
+test('control validation retains the original evidence and permits one correction only', async () => {
+  for (const corrected of [true, false]) {
+    const prompts: string[] = [];
+    const result = await runControl(async req => {
+      prompts.push(req.prompt);
+      return { ok: true, text: corrected && prompts.length === 2 ? '{"verdict":"BLOCKED"}' : 'truncated' };
+    }, { kind: 'goal_stop_audit', role: 'advisor', prompt: 'original evidence' },
+    text => verdictOf(text, ['APPROVED', 'BLOCKED']) ? undefined : 'invalid');
+    assert.equal(prompts.length, 2);
+    assert.match(prompts[1], /original evidence[\s\S]*truncated/);
+    assert.equal(result.ok, corrected);
+  }
+});
+
+test('control JSON accepts only a single bare or whole-message fenced object', () => {
+  const json = '{"verdict":"APPROVED"}';
+  const fence = '```json\n' + json + '\n```';
+  for (const text of [json, fence, '  ```\r\n' + json + '\r\n```  ']) {
+    assert.equal(verdictOf(text, ['APPROVED'])?.verdict, 'APPROVED');
+  }
+  for (const text of ['42', 'null', '[]', '"yes"', 'intro\n' + fence, fence + '\noutro', fence + '\n' + fence,
+    '```json\n{"verdict":"BLOCKED","ver\\u0064ict":"APPROVED"}\n```']) {
+    assert.equal(controlJson(text), undefined);
+  }
+  for (const prefix of ['> VERDICT: BLOCKED', '  VERDICT: BLOCKED', '"VERDICT: BLOCKED"', '```\n{broken\n```']) {
+    assert.equal(legacyLine(prefix + '\nVERDICT: APPROVED', 'VERDICT'), undefined);
+  }
+});
+
+test('advise convergence preserves HTTP status and next action prose in drafts and critiques', async () => {
+  const draft = '# Response\nHTTP status: 200\nNext action: keep monitoring';
+  const critique = 'Check HTTP status: 200 and next action: monitor';
+  const result = await runAdviseConvergence({
+    config: DEFAULTS, advise: { inputText: 'original', inputLabel: 'doc', maxRounds: 2 },
+    runSession: async req => {
+      if (req.role === 'advisor') return { ok: true, text: critique + '\n   ADVISOR_STATUS: SATISFIED' };
+      assert.ok(req.prompt.includes(critique));
+      return { ok: true, text: draft + '\n  AUTHOR_STATUS: SATISFIED' };
+    },
+  });
+  assert.equal(result.converged, true);
+  assert.equal(result.draft, draft);
+  assert.equal(result.feedback, critique);
+});
+
+test('control correction bounds both previous output and echoed validation errors', async () => {
+  const prompts: string[] = [];
+  await runControl(async req => {
+    prompts.push(req.prompt);
+    return { ok: true, text: 'x'.repeat(100_000) + 'END_OF_PREVIOUS' };
+  }, { kind: 'advisor_pre', role: 'advisor', prompt: 'contract' }, () => 'invalid ' + 'a'.repeat(100_000));
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /contract[\s\S]*"truncated":true/);
+  assert.doesNotMatch(prompts[1], /END_OF_PREVIOUS/);
+  assert.ok(prompts[1].length < 16_000);
 });

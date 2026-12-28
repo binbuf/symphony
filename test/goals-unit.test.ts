@@ -41,6 +41,8 @@ import { validatePivotProposal } from '../src/ralph/pivot.js';
 import { LATEST_SCHEMA_VERSION, openMemoryStore, openStore, type GoalRow } from '../src/store/index.js';
 import { MIGRATIONS } from '../src/store/schema.js';
 import { gitRepo, tempDir } from './helpers.js';
+import { executeReviewPass } from '../src/goals/review.js';
+import { UsageError } from '../src/util.js';
 
 const NODE_PASS = `${JSON.stringify(process.execPath)} -e "process.exit(0)"`;
 
@@ -155,6 +157,7 @@ test('execution.mode defaults to roadmap and mode: auto fails closed on ambiguit
 test('fail-closed read-only enforcement for goal-mode roles including art and stop approval', () => {
   const baseFake = {
     ...DEFAULTS,
+    goals: { ...DEFAULTS.goals, artPass: { ...DEFAULTS.goals.artPass, role: 'art' as const } },
     models: {
       workhorse: { provider: 'fake' as const, model: 'test' },
       art: { provider: 'cursor' as const, model: 'auto' }, // cursor has readOnlyEnforcement: 'none'
@@ -512,7 +515,7 @@ test('SQLite migrates cleanly from v3 to v4 and enforces mode_scope isolation & 
 });
 
 // ── 5. Additive Verification Authority ────────────────────────────────────────
-test('resolveGoalVerifyPlan is strictly additive and ignores/never executes non-allowlisted profiles', () => {
+test('resolveGoalVerifyPlan is strictly additive and rejects unavailable profiles', () => {
   const cfg = {
     ...DEFAULTS,
     verify: {
@@ -526,9 +529,10 @@ test('resolveGoalVerifyPlan is strictly additive and ignores/never executes non-
     },
   };
   const parsed = parseGoalsDoc(validGoalsMd());
-  const plan = resolveGoalVerifyPlan(cfg, tempDir('symphony-vplan-'), { goalsDoc: parsed, verifyProfiles: ['unit', 'lint', 'unknown_evil'] });
+  assert.throws(() => resolveGoalVerifyPlan(cfg, '.', { verifyProfiles: ['unknown_evil'] }), /unknown_evil/);
+  const plan = resolveGoalVerifyPlan(cfg, tempDir('symphony-vplan-'), { goalsDoc: parsed, verifyProfiles: ['unit', 'lint'] });
   assert.equal(plan.baseline.length, 2); // global + GOALS.md front matter
-  assert.equal(plan.profiles.length, 2); // only allowlisted unit + lint (unknown_evil ignored)
+  assert.equal(plan.profiles.length, 2); // only allowlisted unit + lint
   assert.equal(plan.all.length, 4);
   assert.equal(plan.all[0].source, 'config');
   assert.equal(plan.all[1].source, 'goals front matter');
@@ -723,6 +727,7 @@ test('enqueuePostTaskReviewsInTx schedules code_review + art_pass durably and ha
     // Completing code_review with zero findings satisfies findCompletedReviewPass!
     store.updateReviewPass(codeRev.id, { status: 'completed', verdict: 'clean', findings_new: 0, blocking_open_count: 0 });
     assert.ok(store.findCompletedReviewPass({
+      reviewScope: 'task_diff', baseSha: 'base123',
       taskSet: 'default',
       passKind: 'code_review',
       reviewedTreeSha: 'tree123',
@@ -730,6 +735,7 @@ test('enqueuePostTaskReviewsInTx schedules code_review + art_pass durably and ha
       designManifestSha256: 'design123',
     }));
     assert.ok(store.findCompletedReviewPass({
+      reviewScope: 'task_diff', baseSha: 'base123',
       taskSet: 'default',
       passKind: 'art_pass',
       reviewedTreeSha: 'tree123',
@@ -1182,7 +1188,7 @@ test('P1 #3 & Rec #1 regression: parseAndValidateGapResponse rejects 1-char spec
 
 test('Rec #2 regression: evaluateProgress detects regressions separately and prevents lateral swaps or state flip-flops from resetting stagnation', () => {
   const parsed = parseGoalsDoc(validGoalsMd());
-  const rows = (statuses: Record<string, string>) => toGoalRows(parsed).map((g) => ({ ...g, status: statuses[g.id] ?? g.status }));
+  const rows = (statuses: Record<string, GoalRow['status']>) => toGoalRows(parsed).map((g) => ({ ...g, status: statuses[g.id] ?? g.status }));
 
   const v1 = computeProgressVector(rows({ G01: 'unmet', G02: 'met', G03: 'unmet' }), [], 1);
   // G01 improves (unmet -> partial) while mandatory G02 regresses (met -> partial): MUST NOT conceal regression!
@@ -1206,4 +1212,163 @@ test('Rec #2 regression: evaluateProgress detects regressions separately and pre
   assert.equal(evalGood.improved, true);
   assert.equal(evalGood.targetImproved, true);
   assert.deepEqual(evalGood.regressedGoals, []);
+});
+
+test('review resolutions must reference unique open keys in the reviewed scope', async () => {
+  const { reviewConflict } = await import('../src/goals/review.js');
+  const open = [{ finding_key: 'bug', severity: 'critical' }] as any;
+  const clean = { verdict: 'clean' as const, summary: 'checked', resolvedFindingKeys: ['bug'], newFindings: [] };
+  assert.equal(reviewConflict(clean, open, 'high'), undefined);
+  assert.match(reviewConflict(clean, [], 'high')!, /unknown/);
+  assert.match(reviewConflict({ ...clean, resolvedFindingKeys: ['bug','bug'] }, open, 'high')!, /duplicate/);
+  assert.match(reviewConflict({ ...clean, resolvedFindingKeys: [] }, open, 'high')!, /contradicts/);
+});
+
+test('approval changes with image bytes, evaluator version and protected design assets', () => {
+  const criterion = { id: 'a', text: 'image', blocking: true, gates: [{ kind: 'visual-regression' }, { kind: 'human' }] } as AcceptanceCriterion;
+  const hash = (sha256: string, path = 'a.png', version = 'v1') => criterionEvidenceHash(criterion, [{
+    criterionId: 'a', gate: 'visual-regression', status: 'pass', revision: { tree: 't' },
+    evaluator: { kind: 'harness', version, configRevision: 'c' }, createdAt: 'now',
+    evidence: [{ kind: 'image', sha256, path }],
+  }], 't');
+  assert.notEqual(hash('a'), hash('b'));
+  assert.equal(hash('a'), hash('a', 'alternate.png'));
+  assert.notEqual(hash('a'), hash('a', 'a.png', 'v2'));
+  const paths = resolvePaths(tempDir('binary-design-'));
+  mkdirSync(paths.designDir, { recursive: true });
+  const file = join(paths.designDir, 'target.png');
+  writeFileSync(file, Buffer.from([255]));
+  const first = buildDesignManifest(paths, DEFAULTS);
+  writeFileSync(file, Buffer.from([254]));
+  assert.notEqual(buildDesignManifest(paths, DEFAULTS).sha256, first.sha256);
+});
+
+test('art review checks the actual producer even after a role alias or CLI override', async () => {
+  const { makeRunner } = await import('../src/ralph/executor.js');
+  const store = openMemoryStore();
+  try {
+    store.createRun({ id: 'art', pid: process.pid, status: 'running', mode: 'goals' });
+    store.upsertTask({ id: 'D01', title: 'art', modeScope: 'goals', status: 'done' });
+    store.createSession({ id: 'artist', runId: 'art', taskId: 'D01', kind: 'execution', provider: 'fake', model: 'shared' });
+    const config = structuredClone(DEFAULTS);
+    config.models.art = { provider: 'fake', model: 'shared' };
+    config.models.advisor = { role: 'art' };
+    const ctx = { config, store, taskSet: 'default', modeScope: 'goals', env: {} };
+    for (const taskId of ['D01', 'art_pass']) {
+      const cli = taskId === 'art_pass' ? { model: 'shared' } : {};
+      if (taskId === 'art_pass') config.models.advisor = { provider: 'fake', model: 'different' };
+      const run = makeRunner({ ...ctx, cli } as Parameters<typeof makeRunner>[0]);
+      const res = await run({ taskId, kind: 'art_pass', role: 'advisor', prompt: 'judge' });
+      assert.equal(res.ok, false);
+      assert.match(res.error!, /independent/);
+    }
+    assert.equal(store.listSessions().length, 1);
+  } finally { store.close(); }
+});
+
+test('missing design reference is a usage error', () => {
+  const config = structuredClone(DEFAULTS);
+  config.goals.designDocs = ['missing.png'];
+  assert.throws(() => buildDesignManifest(resolvePaths(tempDir('design-missing-')), config),
+    (e: unknown) => e instanceof UsageError && e.exitCode === 4 && e.message.includes('missing.png'));
+});
+
+function reviewFixture() {
+  const root = tempDir('review-check-');
+  gitRepo(root);
+  const store = openMemoryStore();
+  store.createRun({ id: 'r', pid: process.pid, status: 'running' });
+  const baseSha = gitOut(root, ['rev-parse', 'HEAD']);
+  const base = { runId: 'r', cycleNum: 1, passKind: 'code_review' as const, goalsSha256: 'g',
+    designManifestSha256: 'd', baseSha, reviewedTreeSha: baseSha, triggerReason: 'before_stop', reviewScope: 'holistic' as const };
+  const opts = { root, store, config: DEFAULTS, goalsDoc: parseGoalsDoc(validGoalsMd()),
+    designContext: '', protectedPaths: ['private.md'], commitTreeSha: baseSha, readOnlyEvidenceMode: true };
+  return { opts, store, root, base };
+}
+
+test('review conflict gets one correction and a fresh transactional consistency check', async () => {
+  const { store, opts, base } = reviewFixture();
+  try {
+    const issue = { ...base, severity: 'low' as const, category: 'test', title: 'minor', detail: 'detail', recommendation: 'fix' };
+    for (const scenario of ['recovered', 'persistent', 'changed']) {
+      const pass = store.createReviewPass(base);
+      store.upsertReviewFinding({ ...issue, reviewPassId: pass.id, findingKey: 'minor' });
+      const prompts: string[] = [];
+      const result = await executeReviewPass({ ...opts, pass, runSession: async req => {
+        prompts.push(req.prompt);
+        if (scenario === 'changed' && prompts.length === 2) {
+          store.upsertReviewFinding({ ...issue, reviewPassId: pass.id, findingKey: 'new', severity: 'critical' });
+        }
+        return { ok: true, costUsd: 1, text: JSON.stringify({
+          verdict: prompts.length === 2 && scenario !== 'persistent' ? 'minor_only' : 'clean', summary: 'checked',
+        }) };
+      } });
+      assert.equal(prompts.length, 2);
+      assert.match(prompts[1], /expected minor_only/);
+      assert.equal(result.costUsd, 2);
+      assert.equal(result.ok, scenario === 'recovered');
+      assert.equal(result.pass.status, scenario === 'recovered' ? 'completed' : 'failed');
+      if (scenario === 'changed') assert.match(result.error!, /expected needs_work/);
+    }
+  } finally { store.close(); }
+});
+
+test('oversized review diffs require repository access, a full manifest and explicit omitted paths', async () => {
+  const { opts, base, root, store } = reviewFixture();
+  try {
+    writeFileSync(join(root, 'a.txt'), 'included\n');
+    writeFileSync(join(root, 'b.txt'), 'x'.repeat(1_100_000));
+    writeFileSync(join(root, 'private.md'), 'excluded');
+    writeFileSync(join(root, 'z late.ts'), 'late regression');
+    gitOut(root, ['add', '.']);
+    const tree = gitOut(root, ['write-tree']);
+    const prompts: string[] = [];
+    for (const commitTreeSha of [tree, 'missing-ref']) {
+      for (const readOnlyEvidenceMode of [true, false]) {
+        const pass = store.createReviewPass({ ...base, reviewedTreeSha: commitTreeSha });
+        const result = await executeReviewPass({ ...opts, pass, commitTreeSha, readOnlyEvidenceMode,
+          runSession: async req => {
+            prompts.push(req.prompt);
+            return { ok: true, text: '{"verdict":"clean","summary":"checked all files"}' };
+          } });
+        assert.equal(result.ok, commitTreeSha === tree && !readOnlyEvidenceMode);
+        if (!result.ok) {
+          assert.equal(result.pass.status, 'failed');
+          assert.match(result.error!, commitTreeSha === tree ? /50,000/ : /unavailable/);
+        }
+      }
+    }
+    assert.equal(prompts.length, 1);
+    const [prompt] = prompts;
+    assert.match(prompt, /manifest[\s\S]*a\.txt[\s\S]*partial.*b\.txt[\s\S]*omitted.*z late\.ts/i);
+    assert.match(prompt, /inspect.*omitted/i);
+    assert.match(prompt, /\+included/);
+    assert.doesNotMatch(prompt, /private\.md|late regression/);
+    assert.ok(prompt.length < 60_000);
+  } finally { store.close(); }
+});
+
+test('task review uses the resolved reviewer access and preserves rename paths in the excerpt manifest', async () => {
+  const { evidenceMode } = await import('../src/ralph/executor.js');
+  const { prepareReviewDiff } = await import('../src/review-diff.js');
+  const config = structuredClone(DEFAULTS);
+  config.models.advisor = { provider: 'codex', model: 'test' };
+  const overrides = { cli: { provider: 'fake' as const }, env: {} };
+  assert.equal(evidenceMode(config, 'advisor', overrides), true);
+  assert.equal(evidenceMode(config, 'advisor', { env: { SYMPHONY_PROVIDER: 'fake' } }), true);
+  assert.equal(evidenceMode(config, 'advisor', { env: {} }), false);
+  const root = tempDir('review-rename-');
+  gitRepo(root);
+  gitOut(root, ['config', 'diff.renames', 'true']);
+  gitOut(root, ['mv', 'README.md', 'new name.md']);
+  writeFileSync(join(root, 'a.txt'), 'x'.repeat(65_000));
+  gitOut(root, ['add', '.']);
+  const tree = gitOut(root, ['write-tree']);
+  const review = (evidenceOnly: boolean) => prepareReviewDiff(root, 'HEAD', tree, [], 60_000, evidenceOnly);
+  assert.equal(review(true).ok, false);
+  const tools = review(false);
+  assert.ok(tools.ok);
+  assert.match(tools.diff, /README\.md.*new name\.md/);
+  assert.match(tools.diff, /Showing 60000/);
+  assert.deepEqual(prepareReviewDiff(root, tree, tree, [], 60_000, true), { ok: true, diff: '' });
 });

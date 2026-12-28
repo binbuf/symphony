@@ -1,6 +1,7 @@
 import type { ModelRoleName } from '../config.js';
-import { isRecord, str } from '../util.js';
-import type { PivotProposal, PivotSubtask } from './pivot.js';
+import { z } from 'zod';
+import { controlJson, version } from '../control-response.js';
+import { isChildId, type PivotProposal, type PivotSubtask } from './pivot.js';
 
 export interface BoundaryNote {
   category: string;
@@ -24,162 +25,46 @@ export interface BoundaryResponse {
   raw: string;
 }
 
-const ROLES = new Set(['workhorse', 'art', 'escalation', 'author', 'advisor', 'utility']);
+const id = z.string().trim().min(1);
+const ids = z.array(id);
+const executionRole = z.enum(['workhorse', 'art', 'escalation']);
+const child = z.strictObject({
+  title: id, id: z.string().regex(/^[TD]\d+(?:[a-z]\d*)?(?:\.[1-9]\d*)+$/).optional(), parent_id: id.optional(), parentId: id.optional(),
+  depends_on: ids.optional(), dependsOn: ids.optional(), role: executionRole.optional(),
+}).refine(x => !(x.parentId && x.parent_id) && !(x.dependsOn && x.depends_on), 'Specify each child field once');
+const change = z.strictObject({
+  task_id: id.optional(), taskId: id.optional(), depends_on: ids.optional(), dependsOn: ids.optional(),
+}).refine(x => !!x.taskId !== !!x.task_id && !!x.dependsOn !== !!x.depends_on);
+const pivot = z.strictObject({
+  subtasks: z.array(child).optional(), reorder: ids.optional(), affected_tasks: ids.optional(), affectedTasks: ids.optional(),
+  dependencies: z.union([z.array(change), z.record(id, ids)]).optional(), summary: id.optional(), rationale: id.optional(),
+}).refine(x => !(x.affectedTasks && x.affected_tasks), 'Specify affected tasks once')
+  .refine(x => !!(x.subtasks?.length || x.reorder?.length || Object.keys(x.dependencies ?? {}).length));
+const note = z.strictObject({
+  category: id.default('learning'), title: id, content: id, scope_paths: ids.optional(), scopePaths: ids.optional(),
+  tags: ids.optional(), importance: z.number().int().optional(),
+});
+const boundary = z.strictObject({
+  version, sliceComplete: z.boolean(), recommendedRole: executionRole.optional(),
+  brief: id.optional(), slice: id.optional(), summary: id.optional(), handoff: id.optional(),
+  notes: z.array(note).default([]), subtasks: z.array(child).default([]), pivot: pivot.optional(),
+});
 
-/** Extract the first JSON object from a model response (plain, fenced, or embedded). */
-export function extractStructuredJson(text: string): unknown {
-  if (!text) return undefined;
-  const fenced = [...text.matchAll(/```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```/gi)].map((m) => m[1]);
-  for (const block of fenced) {
-    try { return JSON.parse(block.trim()); } catch { /* try next */ }
+export function parseBoundaryResponse(text: string, opts: { parentTaskId?: string; phase?: 'start' | 'end' } = {}): BoundaryResponse {
+  const parsed = boundary.parse(controlJson(text));
+  if (opts.phase === 'start' && (parsed.pivot || (!parsed.sliceComplete && !parsed.brief && !parsed.slice && !parsed.subtasks.length)))
+    throw new Error('Start requires a brief or subtasks and cannot pivot');
+  if (opts.phase === 'end' && (parsed.subtasks.length || parsed.recommendedRole))
+    throw new Error('End must propose children through pivot.subtasks');
+  for (const child of [...parsed.subtasks, ...parsed.pivot?.subtasks ?? []]) {
+    const parent = child.parent_id ?? child.parentId ?? opts.parentTaskId;
+    if (opts.phase === 'start' && opts.parentTaskId && parent !== opts.parentTaskId)
+      throw new Error('Start may only append children to ' + opts.parentTaskId);
+    if (child.id && parent && !isChildId(child.id, parent)) throw new Error('Invalid child id for ' + parent);
   }
-  const trimmed = text.trim();
-  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-    try { return JSON.parse(trimmed); } catch { /* fall through */ }
-  }
-  const start = text.indexOf('{');
-  const end = text.lastIndexOf('}');
-  if (start >= 0 && end > start) {
-    try { return JSON.parse(text.slice(start, end + 1)); } catch { /* ignore */ }
-  }
-  return undefined;
-}
-
-function normalizeNotes(raw: unknown): BoundaryNote[] {
-  if (!Array.isArray(raw)) return [];
-  const out: BoundaryNote[] = [];
-  for (const item of raw) {
-    if (typeof item === 'string' && item.trim()) {
-      out.push({ category: 'learning', title: item.trim().slice(0, 80), content: item.trim() });
-      continue;
-    }
-    if (!isRecord(item)) continue;
-    const content = str(item.content) ?? str(item.note) ?? str(item.text);
-    const title = str(item.title) ?? (content ? content.slice(0, 80) : undefined);
-    if (!content || !title) continue;
-    out.push({
-      category: str(item.category) ?? 'learning',
-      title,
-      content,
-      ...(Array.isArray(item.scope_paths) || Array.isArray(item.scopePaths)
-        ? { scopePaths: ((item.scope_paths ?? item.scopePaths) as unknown[]).filter((x): x is string => typeof x === 'string') }
-        : {}),
-      ...(Array.isArray(item.tags) ? { tags: (item.tags as unknown[]).filter((x): x is string => typeof x === 'string') } : {}),
-      ...(typeof item.importance === 'number' ? { importance: item.importance } : {}),
-    });
-  }
-  return out;
-}
-
-function normalizeSubtasks(raw: unknown, parentId?: string): PivotSubtask[] {
-  if (!Array.isArray(raw)) return [];
-  const out: PivotSubtask[] = [];
-  for (const item of raw) {
-    if (typeof item === 'string' && item.trim()) {
-      out.push({ title: item.trim(), ...(parentId ? { parent_id: parentId } : {}) });
-      continue;
-    }
-    if (!isRecord(item)) continue;
-    const title = str(item.title) ?? str(item.name) ?? str(item.task);
-    if (!title) continue;
-    const id = str(item.id);
-    const parentIdRaw = str(item.parent_id) ?? str(item.parentId) ?? parentId;
-    const depsRaw = item.depends_on ?? item.dependsOn ?? item.depends;
-    const depends_on = Array.isArray(depsRaw) ? depsRaw.filter((x): x is string => typeof x === 'string') : undefined;
-    const role = str(item.role) ?? str(item.assigned_role) ?? str(item.assignedRole);
-    out.push({
-      ...(id ? { id } : {}),
-      title,
-      ...(parentIdRaw ? { parent_id: parentIdRaw } : {}),
-      ...(depends_on?.length ? { depends_on } : {}),
-      ...(role ? { role } : {}),
-    });
-  }
-  return out;
-}
-
-function normalizePivot(raw: unknown): PivotProposal | undefined {
-  if (isRecord(raw)) {
-    if (Object.keys(raw).length === 0) return undefined;
-    return raw as unknown as PivotProposal;
-  }
-  if (typeof raw === 'string' && raw.trim()) {
-    try {
-      const parsed = JSON.parse(raw);
-      if (isRecord(parsed)) return parsed as unknown as PivotProposal;
-    } catch { return undefined; }
-  }
-  return undefined;
-}
-
-function labeled(text: string, labels: string[]): string | undefined {
-  for (const label of labels) {
-    const re = new RegExp(`^\\s*${label}\\s*:\\s*(.*)$`, 'im');
-    const m = re.exec(text);
-    if (m) return m[1].trim();
-  }
-  return undefined;
-}
-
-/** Parse the Start/Finish Boundary Manager response (structured JSON or labeled text). */
-export function parseBoundaryResponse(text: string, opts: { parentTaskId?: string } = {}): BoundaryResponse {
-  const raw = text ?? '';
-  const parsed = extractStructuredJson(raw);
-  if (isRecord(parsed)) {
-    const roleRaw = str(parsed.recommendedRole) ?? str(parsed.recommended_role) ?? str(parsed.role) ?? str(parsed.assigned_role);
-    const recommendedRole = roleRaw && ROLES.has(roleRaw) ? roleRaw as ModelRoleName : undefined;
-    const brief = str(parsed.brief) ?? str(parsed.focusedBrief) ?? str(parsed.focused_brief) ?? str(parsed.slice) ?? str(parsed.instructions);
-    const handoffRaw = parsed.handoff;
-    const handoff = typeof handoffRaw === 'string'
-      ? handoffRaw
-      : isRecord(handoffRaw)
-        ? (str(handoffRaw.content) ?? str(handoffRaw.summary) ?? str(handoffRaw.text))
-        : undefined;
-    const sliceComplete = parsed.sliceComplete === true || parsed.slice_complete === true || parsed.done === true || parsed.complete === true || parsed.status === 'done' || parsed.status === 'complete';
-    const notes = normalizeNotes(parsed.notes ?? parsed.knowledge_notes ?? parsed.knowledgeNotes);
-    if (handoff) notes.push({ category: 'handoff', title: `Handoff for ${opts.parentTaskId ?? 'task'}`, content: handoff, importance: 3 });
-    return {
-      recommendedRole,
-      ...(brief ? { brief } : {}),
-      ...(str(parsed.slice) ? { slice: str(parsed.slice) } : {}),
-      subtasks: normalizeSubtasks(parsed.subtasks ?? parsed.subTasks, opts.parentTaskId),
-      notes,
-      ...(handoff ? { handoff } : {}),
-      ...(normalizePivot(parsed.pivot ?? parsed.proposal) ? { pivot: normalizePivot(parsed.pivot ?? parsed.proposal) } : {}),
-      sliceComplete,
-      ...(str(parsed.summary) ? { summary: str(parsed.summary) } : {}),
-      raw,
-    };
-  }
-
-  const roleRaw = labeled(raw, ['RECOMMENDED_ROLE', 'RECOMMENDED ROLE', 'ROLE']);
-  const recommendedRole = roleRaw && ROLES.has(roleRaw) ? roleRaw as ModelRoleName : undefined;
-  const brief = labeled(raw, ['BRIEF', 'FOCUSED_BRIEF', 'SLICE', 'INSTRUCTIONS']);
-  const sliceCompleteRaw = labeled(raw, ['SLICE_COMPLETE', 'SLICE COMPLETE', 'DONE', 'COMPLETE']);
-  const sliceComplete = sliceCompleteRaw ? /^(true|yes|1|done|complete)$/i.test(sliceCompleteRaw) : false;
-  const handoff = labeled(raw, ['HANDOFF', 'HAND-OFF']);
-  const summary = labeled(raw, ['SUMMARY']);
-  const notes: BoundaryNote[] = [];
-  const notesLabel = labeled(raw, ['NOTES', 'KNOWLEDGE_NOTES']);
-  if (notesLabel) {
-    const maybeJson = extractStructuredJson(notesLabel);
-    notes.push(...normalizeNotes(Array.isArray(maybeJson) ? maybeJson : [notesLabel]));
-  }
-  const pivotRaw = labeled(raw, ['PIVOT', 'PIVOT_PROPOSAL']);
-  const pivot = normalizePivot(pivotRaw);
-  if (handoff) notes.push({ category: 'handoff', title: `Handoff for ${opts.parentTaskId ?? 'task'}`, content: handoff, importance: 3 });
-  return {
-    recommendedRole,
-    ...(brief ? { brief } : {}),
-    ...(sliceCompleteRaw ? { slice: brief } : {}),
-    subtasks: normalizeSubtasks(extractStructuredJson(labeled(raw, ['SUBTASKS']) ?? '') ?? [], opts.parentTaskId),
-    notes,
-    ...(handoff ? { handoff } : {}),
-    ...(pivot ? { pivot } : {}),
-    sliceComplete,
-    ...(summary ? { summary } : {}),
-    raw,
-  };
+  const notes: BoundaryNote[] = parsed.notes.map(n => ({ ...n, scopePaths: n.scopePaths ?? n.scope_paths }));
+  if (parsed.handoff) notes.push({ category: 'handoff', title: 'Handoff for ' + (opts.parentTaskId ?? 'task'), content: parsed.handoff, importance: 3 });
+  return { ...parsed, notes, raw: text };
 }
 
 export function buildStartBoundaryPrompt(opts: {
@@ -211,8 +96,8 @@ export function buildStartBoundaryPrompt(opts: {
     opts.readOnlyEvidenceMode
       ? 'All repository/shell tools are disabled for this session; rely only on the evidence above.'
       : 'Do not modify files. Inspect the repository read-only if useful.',
-    'Return a bounded slice for ONE fresh execution session. If the task is too large, split it into tracked subtasks (T05.1, T05.2, …).',
-    'Respond with a JSON object (preferred) with keys: recommendedRole, brief, subtasks [{id,title,depends_on}], sliceComplete.',
+    'Preserve assigned escalation and operator overrides. Return a bounded slice for ONE fresh execution session. If the task is too large, split it into tracked subtasks. Omit child IDs for automatic numbering or use the current task ID followed by a dot and positive integer.',
+    'Respond with only one strict JSON object with keys: recommendedRole, brief, subtasks [{id,title,depends_on}], sliceComplete.',
   ].filter(Boolean).join('\n\n');
 }
 
@@ -244,8 +129,8 @@ export function buildFinishBoundaryPrompt(opts: {
     opts.readOnlyEvidenceMode
       ? 'All repository/shell tools are disabled for this session; rely only on the evidence above.'
       : 'Do not modify files.',
-    'Extract durable knowledge notes and a handoff. Optionally propose a DAG-safe pivot for pending tasks only.',
-    'Respond with a JSON object (preferred): { notes: [{category,title,content,scope_paths,tags,importance}], handoff, sliceComplete, pivot?: {reorder?, subtasks?, dependencies?, affected_tasks?, summary, rationale} }.',
+    'Extract durable knowledge notes and a handoff. You may append children to the current task. Otherwise propose changes only to pending tasks and keep dependencies acyclic.',
+    'Respond with only one strict JSON object: { notes: [{category,title,content,scope_paths,tags,importance}], handoff, sliceComplete, pivot?: {reorder?, subtasks?, dependencies?, affected_tasks?, summary, rationale} }.',
   ].filter(Boolean).join('\n\n');
 }
 
@@ -297,7 +182,7 @@ export function buildRepairPrompt(opts: {
     `Verify command failed: ${opts.verifyCommand}`,
     `Output:\n${opts.verifyOutput.slice(-6000)}`,
     `Changed files:\n${opts.changedFiles.map((f) => `- ${f}`).join('\n') || '- (none)'}`,
-    'Fix only what is needed to make the verify command pass. Run it in the foreground.',
+    'Identify the cause and fix the product. Preserve assertions, fixtures and baselines. Check for regressions in earlier passing checks. The controller will re-run verification.',
     'End with exactly one plain-text block: SYMPHONY_RESULT / status: done|continue|blocked|failed / summary: ... / END_SYMPHONY_RESULT',
   ].join('\n\n');
 }
@@ -309,7 +194,6 @@ export function buildTimeoutCheckPrompt(evidence: string): string {
     '- kill_and_rerun: the session is stuck or thrashing; checkpoint and kill it, then rerun fresh.',
     '- block: a human is needed; stop the session and park the task.',
     'Evidence:\n' + evidence,
-    'Do not modify files. End with exactly one line: VERDICT: healthy | kill_and_rerun | block',
-    'Then optionally: DIAGNOSIS: <one line>.',
+    'Do not modify files. Return only JSON {"verdict":"healthy|kill_and_rerun|block|inconclusive","diagnosis":"..."}',
   ].join('\n\n');
 }

@@ -339,7 +339,7 @@ export const DEFAULTS: Config = {
     },
     artPass: {
       enabled: true,
-      role: 'art',
+      role: 'advisor',
       cadence: 'on_ui_touch',
       everyNTasks: 2,
       pathGlobs: [
@@ -930,6 +930,7 @@ export function resolveSession(config: Config, opts: ResolveSessionOptions = {})
 
   const pc = config.providers[providerName] ?? DEFAULT_PROVIDERS[providerName];
   const timeoutMin = opts.timeoutMin
+    ?? (opts.kind === 'verify_repair' ? config.verify.repairTimeoutMin : undefined)
     ?? (meta.timeoutMin && Number(meta.timeoutMin) > 0 ? Number(meta.timeoutMin) : undefined)
     ?? (opts.kind === 'advisor_pre' || opts.kind === 'advisor_post' || opts.kind === 'author_review' || opts.kind === 'advise_cli'
       ? config.advisor.timeoutMin

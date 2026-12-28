@@ -95,7 +95,7 @@ test('timeoutCheck parses malformed output as inconclusive, fences verdicts, and
     buildEvidence: () => 'evidence',
     onVerdict: (c) => { verdicts.push(c.verdict); },
     onInconclusive: (c) => { inconclusive.push(c.verdict); },
-    setTimeoutFn: (() => 0 as unknown as ReturnType<typeof setTimeout>) as typeof setTimeout,
+    setTimeoutFn: (() => 0 as unknown as ReturnType<typeof setTimeout>) as unknown as typeof setTimeout,
     clearTimeoutFn: (() => {}) as typeof clearTimeout,
   });
   monitor.start('s1');
@@ -172,6 +172,7 @@ test('checkpointMode ref candidate diff is non-empty and approval is invalidated
     const candidate = candidateTreeForReview(paths, config, 'T01', store.getTask('T01'));
     assert.equal(candidate?.ref, cp!.ref);
     const diff = diffForReview(dir, base, candidate!.tree);
+    assert.ok(diff !== undefined);
     assert.match(diff, /feature\.txt/);
     store.updateTask('T01', 'default', { approved_tree_sha: candidate!.tree });
     assert.equal(verifyApprovedTree(store, paths, config, 'T01', 'default').ok, true);
@@ -205,4 +206,60 @@ test('both stop verdicts require a checkpoint and confirmed process-tree shutdow
       assert.equal(result.action, 'blocked');
     }
   }
+});
+
+test('boundary parse errors and ambiguous verdicts never become decisions', async () => {
+  const { parseBoundaryResponse } = await import('../src/ralph/boundary.js');
+  const { parseReviewVerdict, parseAuthorOutput } = await import('../src/advisor/index.js');
+  const { parseStopAuditVerdict } = await import('../src/goals/stop.js');
+  for (const bad of ['{}', '{"sliceComplete":', '{"sliceComplete":"false"}', '{"sliceComplete":true,"extra":1}']) {
+    assert.throws(() => parseBoundaryResponse(bad));
+  }
+  for (const child of [
+    { id: '../escape' }, { id: 'T02.1', parent_id: 'T01' },
+    { parent_id: 'T01', parentId: 'T02' }, { dependsOn: [], depends_on: ['T02'] },
+  ]) {
+    assert.throws(() => parseBoundaryResponse(JSON.stringify({
+      subtasks: [{ title: 'child', ...child }], sliceComplete: false,
+    }), { phase: 'start', parentTaskId: 'T01' }));
+  }
+  for (const bad of ['{"verdict":"BLOCKED","verdict":"APPROVED"}', 'VERDICT: BLOCKED\nVERDICT: APPROVED', '{"bad":\nVERDICT: APPROVED', '> VERDICT: BLOCKED\nVERDICT: APPROVED']) {
+    assert.equal(parseReviewVerdict(bad).verdict, undefined);
+    assert.equal(parseStopAuditVerdict(bad).verdict, undefined);
+  }
+  assert.equal(parseAuthorOutput('x\nAUTHOR_STATUS: REVISE\nAUTHOR_STATUS: SATISFIED').status, 'REVISE');
+  assert.equal(parseTimeoutVerdict('{"bad":\nVERDICT: kill_and_rerun').verdict, 'inconclusive');
+  assert.equal(parseStopAuditVerdict('{"verdict":"APPROVED","feedback":"checked"}').verdict, 'APPROVED');
+});
+
+test('model-selected execution roles cannot grant advisor authority or bypass escalation', async () => {
+  const { parseBoundaryResponse } = await import('../src/ralph/boundary.js');
+  for (const role of ['author', 'advisor', 'utility']) {
+    assert.throws(() => parseBoundaryResponse(JSON.stringify({ recommendedRole: role, sliceComplete: false })));
+    assert.throws(() => parseBoundaryResponse(JSON.stringify({ subtasks: [{ role, title: 'child' }], sliceComplete: false })));
+  }
+  const store = openMemoryStore();
+  try {
+    store.upsertTask({ id: 'T01', title: 'parent', assignedRole: 'escalation', status: 'pending' });
+    assert.equal(applyPivotProposal(store, 'default', { subtasks: [{ title: 'child', role: 'workhorse' }] }, { parentTaskId: 'T01' }).ok, true);
+    assert.equal(store.getTask('T01.1')?.assigned_role, 'escalation');
+  } finally { store.close(); }
+});
+
+test('active-parent exception is append-only, bounded and cannot introduce dependency cycles', () => {
+  const db = openMemoryStore();
+  try {
+    db.upsertTask({ id: 'T01', title: 'parent', status: 'verifying' });
+    db.upsertTask({ id: 'T02', title: 'closed', status: 'done' });
+    const opts = { parentTaskId: 'T01', allowNonPendingParent: true, maxSubtasksPerTask: 1, maxSubtaskDepth: 1 };
+    const append = (id: string, parent_id: string, deps: string[] = []) =>
+      applyPivotProposal(db, 'default', { subtasks: [{ id, parent_id, title: 'test', depends_on: deps }] }, opts);
+    assert.equal(append('D99', 'T01').ok, false);
+    assert.equal(append('T02.1', 'T02').ok, false);
+    assert.equal(append('T01.1.1', 'T01').ok, false);
+    assert.equal(append('T01.1', 'T01', ['T01']).ok, false);
+    assert.equal(append('T01.1', 'T01').ok, true);
+    assert.equal(append('T01.2', 'T01').ok, false);
+    assert.equal(db.pendingSubtasks('T01', 'default').length, 1);
+  } finally { db.close(); }
 });

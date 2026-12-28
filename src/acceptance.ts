@@ -543,6 +543,25 @@ export function appendApproval(paths: Paths, approval: ApprovalRecord, opts: { s
   return approvalsPath(paths, approval.taskId);
 }
 
+function approvalFiles(result: GateResult): GateEvidence[] {
+  // Metric gates also emit an inline artifact. The result's value and samples bind it separately.
+  return result.evidence.filter(e => e.kind === 'image' ||
+    (e.kind === 'artifact' && (result.gate !== 'metric' || e.path !== undefined || e.sha256 !== undefined)));
+}
+
+export function completeApprovalEvidence(criterion: AcceptanceCriterion, current: readonly GateResult[], paths: Paths): boolean {
+  // Callers have already selected one candidate and requirement revision.
+  return criterion.gates.every(gate => {
+    if (gate.kind === 'human') return true;
+    const result = [...current].reverse().find(r => r.criterionId === criterion.id && r.gate === gate.kind);
+    if (result?.status !== 'pass') return false;
+    if (gate.kind === 'metric' && (!Number.isFinite(result.value) || !result.samples?.length || !result.samples.every(Number.isFinite))) return false;
+    const files = approvalFiles(result);
+    if (gate.kind.startsWith('visual-') && files.filter(e => e.kind === 'image').length < 2) return false;
+    return files.every(e => !!e.sha256 && !!e.path && fileEvidence(paths, join(paths.root, e.path), e.kind)?.sha256 === e.sha256);
+  });
+}
+
 /**
  * Hash the non-human gate evidence supporting one criterion at one revision. Human approvals bind to
  * this value, so a different gate outcome (or a different worktree or requirement hash in goals mode)
@@ -565,12 +584,17 @@ export function criterionEvidenceHash(
     latestByGate.set(r.gate, r);
   }
   const evidence = [...latestByGate.values()]
-    .map((r) => ({ gate: r.gate, status: r.status, command: r.command ?? '' }))
+    .map(r => ({
+      gate: r.gate, status: r.status, command: r.command ?? '', evaluator: r.evaluator,
+      value: r.value, samples: r.samples,
+      artifacts: approvalFiles(r)
+        .map(e => ({ kind: e.kind, sha256: e.sha256 })),
+    }))
     .sort((a, b) => `${a.gate}\0${a.command}`.localeCompare(`${b.gate}\0${b.command}`));
   return createHash('sha256')
     .update(JSON.stringify({
-      criterionId: criterion.id,
-      text: criterion.text,
+      version: 2,
+      criterion,
       revision: revisionTree,
       ...(reqHashes?.goalsSha256 !== undefined ? { goalsSha256: reqHashes.goalsSha256 } : {}),
       ...(reqHashes?.designManifestSha256 !== undefined ? { designManifestSha256: reqHashes.designManifestSha256 } : {}),
@@ -907,7 +931,8 @@ async function runVisualGate(o: EvaluateAcceptanceOptions, gate: AcceptanceGateS
       details: `visual capture did not produce an image${capture.code === null ? ' (command could not run)' : ` (exit ${capture.code})`}: ${gate.capture}`,
     };
   }
-  if (!existsSync(baseline)) {
+  const baselineEvidence = fileEvidence(o.paths, baseline, 'image');
+  if (!baselineEvidence) {
     return {
       status: 'inconclusive',
       evidence: [actualEvidence],
@@ -929,7 +954,7 @@ async function runVisualGate(o: EvaluateAcceptanceOptions, gate: AcceptanceGateS
   );
   const artifact = writeArtifact(o.paths, o.task.id, `visual-compare-${label}`, compare.output || '(no output)');
   const diffEvidence = fileEvidence(o.paths, diff, 'image');
-  const evidence = [actualEvidence, ...(diffEvidence ? [diffEvidence] : []), ...(artifact ? [artifact] : [])];
+  const evidence = [actualEvidence, baselineEvidence, ...(diffEvidence ? [diffEvidence] : []), ...(artifact ? [artifact] : [])];
   if (compare.code === null) {
     return {
       status: 'inconclusive',
@@ -965,7 +990,7 @@ function runHumanGate(o: EvaluateAcceptanceOptions, criterion: AcceptanceCriteri
     && (o.designManifestSha256 === undefined || a.designManifestSha256 === o.designManifestSha256)
     && (!gate.approver || a.approver === gate.approver));
   const approval = matching[matching.length - 1];
-  if (approval) {
+  if (approval && completeApprovalEvidence(criterion, results, o.paths)) {
     return {
       status: 'pass',
       evidence: [{
