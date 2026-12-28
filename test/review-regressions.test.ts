@@ -402,13 +402,18 @@ test('ref retry captures new human commits, staged changes and unstaged edits as
   assert.equal(existsSync(join(dir, 'partial.txt')), false);
 });
 
-test('a changed HEAD prevents automatic restoration and advancing to another task', async () => {
+test('a worker session commit is preserved by the failed checkpoint while isolation restores the pre-task baseline', async () => {
   const dir = project('symphony-changed-history-', { git: '{ checkpointMode: ref }' });
+  const baseline = gitAt(dir, 'rev-parse', 'HEAD');
   execution(dir, 'blocked', { type: 'fake_write', path: 'new.md', content: 'worker commit' },
     { type: 'fake_run', command: 'git add new.md && git commit -qm changed' });
-  assert.equal(await main(['run', '--foreground', '--root', dir]), 3);
-  assert.equal(readFileSync(join(dir, 'new.md'), 'utf8'), 'worker commit');
+  assert.equal(await main(['run', '--foreground', '--root', dir]), 2);
+  assert.equal(gitAt(dir, 'rev-parse', 'HEAD'), baseline, 'HEAD is rewound to the pre-task baseline');
+  assert.equal(existsSync(join(dir, 'new.md')), false, 'worker commit is removed from the active worktree');
   assert.equal(gitAt(dir, 'diff', '--name-only', 'HEAD'), '');
+  const failed = gitAt(dir, 'for-each-ref', '--format=%(refname)', 'refs/symphony/checkpoints/T01/failed-*');
+  assert.ok(failed, 'failed-work checkpoint ref exists');
+  assert.equal(gitAt(dir, 'show', `${failed}:new.md`), 'worker commit');
 });
 
 test('commit mode isolates blocked work before continuing to the next task', async () => {

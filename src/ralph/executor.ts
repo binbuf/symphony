@@ -537,6 +537,7 @@ export function isolateFailedWork(ctx: SharedRunCtx, task: Task): string | undef
   const restored = restoreCheckpoint(ctx.paths.root, row.pre_task_ref, failed, row.branch, {
     ...(effectiveProtected.length ? { skipPaths: effectiveProtected, allowProtectedDrift: false, preProtectedSnapshot: preProtected } : {}),
     runId: ctx.runId,
+    allowHeadAdvance: true,
   });
   ctx.store.addNote({
     taskSet: ctx.taskSet,

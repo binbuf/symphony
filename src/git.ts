@@ -567,6 +567,13 @@ export interface RestoreCheckpointOptions {
   allowProtectedDrift?: boolean;
   preProtectedSnapshot?: ProtectedSnapshot;
   runId?: string;
+  /**
+   * Default false: abort restoration when HEAD moved past the pre-task checkpoint. True only for
+   * failed-work isolation: if a worker session committed its work on the expected branch, the
+   * advanced commits must be reachable from the `saved` checkpoint (taken at the current HEAD), so
+   * rewinding the branch back to the pre-task baseline preserves that work under the saved ref.
+   */
+  allowHeadAdvance?: boolean;
 }
 
 /** Build a tree equal to `baseTree` on non-skipped paths and equal to live disk files on `skipPaths`. */
@@ -623,10 +630,30 @@ export function restoreCheckpoint(
   if (targetRefTree.code !== 0 || !targetRefTree.stdout) return false;
   const history = git(root, ['rev-list', '--parents', '-1', target.stdout]);
   const parent = history.stdout.split(' ')[1];
-  if (history.code !== 0 || parent !== headSha(root)) return false;
+  if (history.code !== 0) return false;
   const indexRef = ref.replace('refs/symphony/checkpoints/', 'refs/symphony/indexes/');
   const index = git(root, ['rev-parse', '--verify', `${indexRef}^{tree}`]);
   if (saved && (index.code !== 0 || !index.stdout || git(root, ['rev-parse', '--verify', saved.ref]).stdout !== saved.sha)) return false;
+  const currentHead = headSha(root);
+  let headAdvanced = false;
+  if (parent !== currentHead) {
+    if (!opts.allowHeadAdvance || !saved || !parent || !currentHead) return false;
+    // The saved checkpoint must have been created at the current HEAD so the advanced commit(s)
+    // remain reachable through it after the branch is rewound.
+    const savedHistory = git(root, ['rev-list', '--parents', '-1', saved.sha]);
+    const savedParent = savedHistory.stdout.split(' ')[1];
+    if (savedHistory.code !== 0 || savedParent !== currentHead) return false;
+    if (git(root, ['symbolic-ref', '-q', 'HEAD']).code !== 0) return false;
+    if (git(root, ['merge-base', '--is-ancestor', parent, currentHead]).code !== 0) return false;
+    headAdvanced = true;
+  }
+  const rewindHead = (): boolean => {
+    if (!headAdvanced) return true;
+    const branchRef = git(root, ['symbolic-ref', '-q', 'HEAD']);
+    if (branchRef.code !== 0 || !branchRef.stdout) return false;
+    if (git(root, ['update-ref', '-m', 'symphony: restore pre-task checkpoint', branchRef.stdout, parent, currentHead!]).code !== 0) return false;
+    return headSha(root) === parent;
+  };
 
   // Limit restoration to the delta from the saved snapshot. Never blanket-clean
   // untracked files or hard-reset the checkout, even when restoring fails.
@@ -644,7 +671,7 @@ export function restoreCheckpoint(
         if (currentCommit !== saved.tree && currentFull.stdout !== saved.tree) return false;
       }
       if (expectedBranch !== undefined && currentBranch(root) !== expectedBranch) return false;
-      if (headSha(root) !== parent) return false;
+      if (headSha(root) !== currentHead) return false;
       const overlaidTarget = overlayWorktreeSkipPaths(root, targetRefTree.stdout, skipPaths, dir);
       if (!overlaidTarget) return false;
       if (gitWithEnv(root, ['read-tree', '-m', '-u', currentFull.stdout, overlaidTarget], env).code !== 0) return false;
@@ -652,6 +679,7 @@ export function restoreCheckpoint(
         const swapped = atomicReplaceIndexPreserving(root, index.stdout, skipPaths, { runId: opts.runId });
         if (!swapped.ok) return false;
       }
+      if (!rewindHead()) return false;
       return worktreeRevision(root)?.tree === overlaidTarget;
     }
 
@@ -659,9 +687,10 @@ export function restoreCheckpoint(
     const current = gitWithEnv(root, ['write-tree'], env);
     if (current.code !== 0 || !current.stdout || (saved && current.stdout !== saved.tree)) return false;
     if (expectedBranch !== undefined && currentBranch(root) !== expectedBranch) return false;
-    if (headSha(root) !== parent) return false;
+    if (headSha(root) !== currentHead) return false;
     if (gitWithEnv(root, ['read-tree', '-m', '-u', current.stdout, target.stdout], env).code !== 0) return false;
     if (index.code === 0 && git(root, ['read-tree', index.stdout]).code !== 0) return false;
+    if (!rewindHead()) return false;
     return worktreeRevision(root)?.tree === targetRefTree.stdout;
   } finally {
     rmSync(dir, { recursive: true, force: true });

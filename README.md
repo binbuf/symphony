@@ -144,8 +144,11 @@ invalidates approval if any file or ref drifts before final commit.
 With `execution.onBlocked: continue`, Symphony saves unsuccessful work under
 `refs/symphony/checkpoints/` and restores the checkout before starting a different task.
 The SQLite handoff note records the recovery ref. A retry takes a fresh snapshot of the
-current worktree and index. If the branch or HEAD changed during the attempt, or Git
-cannot preserve the work, Symphony halts instead of restoring an unsafe snapshot.
+current worktree and index. Execution prompts forbid agent-created commits, but if a worker
+committed its work on the expected branch, failed-work isolation captures that commit in the
+failed-work checkpoint and rewinds the branch to the pre-task baseline so nothing is lost.
+If the branch changed, HEAD moved in a way the failed-work checkpoint does not capture, or
+Git cannot preserve the work, Symphony halts instead of restoring an unsafe snapshot.
 
 Every auxiliary session (`ralph_start`, `ralph_end`, `author_review`, `advisor_pre`, `advisor_post`,
 `timeout_check`, `watch`, `symphony advise`) is enforced **read-only, fail-closed**:

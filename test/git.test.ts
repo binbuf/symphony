@@ -206,6 +206,63 @@ test('reset --revert refuses a template that cannot identify the task commits', 
   assert.throws(() => resetCommand(paths, 'T01', { revert: true, log: silent, commitTemplate: 'docs: {title}' }), /does not contain \{id\}/);
 });
 
+test('restoreCheckpoint allowHeadAdvance rewinds a worker commit preserved by the saved checkpoint', () => {
+  const dir = repo();
+  writeFileSync(join(dir, 'tracked.txt'), 'one');
+  execFileSync('git', ['-C', dir, 'add', '-A']);
+  execFileSync('git', ['-C', dir, 'commit', '-q', '-m', 'init']);
+  const base = headSha(dir);
+  const pre = createCheckpoint(dir, 'T01', 'pre', { captureIndex: true });
+  assert.ok(pre);
+  writeFileSync(join(dir, 'tracked.txt'), 'worker');
+  writeFileSync(join(dir, 'worker.txt'), 'worker file');
+  execFileSync('git', ['-C', dir, 'add', '-A']);
+  execFileSync('git', ['-C', dir, 'commit', '-q', '-m', 'worker commit']);
+  const workerHead = headSha(dir);
+  assert.notEqual(workerHead, base);
+  const saved = createCheckpoint(dir, 'T01', 'failed');
+  assert.ok(saved);
+  assert.equal(restoreCheckpoint(dir, pre.ref, saved, currentBranch(dir)), false, 'default still refuses an advanced HEAD');
+  assert.equal(restoreCheckpoint(dir, pre.ref, saved, currentBranch(dir), { allowHeadAdvance: true }), true);
+  assert.equal(headSha(dir), base, 'branch is rewound to the pre-task baseline');
+  assert.equal(readFileSync(join(dir, 'tracked.txt'), 'utf8'), 'one');
+  assert.equal(existsSync(join(dir, 'worker.txt')), false);
+  assert.deepEqual(dirtyFiles(dir), [], 'restored index and worktree are clean');
+  assert.equal(execFileSync('git', ['-C', dir, 'show', `${saved.ref}:worker.txt`], { encoding: 'utf8' }).trim(), 'worker file');
+});
+
+test('restoreCheckpoint allowHeadAdvance refuses when the saved checkpoint predates the advanced HEAD', () => {
+  const dir = repo();
+  writeFileSync(join(dir, 'tracked.txt'), 'one');
+  execFileSync('git', ['-C', dir, 'add', '-A']);
+  execFileSync('git', ['-C', dir, 'commit', '-q', '-m', 'init']);
+  const pre = createCheckpoint(dir, 'T01', 'pre', { captureIndex: true });
+  assert.ok(pre);
+  writeFileSync(join(dir, 'worker.txt'), 'worker file');
+  const saved = createCheckpoint(dir, 'T01', 'failed');
+  assert.ok(saved);
+  execFileSync('git', ['-C', dir, 'add', '-A']);
+  execFileSync('git', ['-C', dir, 'commit', '-q', '-m', 'worker commit']);
+  assert.equal(restoreCheckpoint(dir, pre.ref, saved, currentBranch(dir), { allowHeadAdvance: true }), false);
+});
+
+test('restoreCheckpoint allowHeadAdvance refuses when HEAD is not a descendant of the pre-task baseline', () => {
+  const dir = repo();
+  writeFileSync(join(dir, 'tracked.txt'), 'one');
+  execFileSync('git', ['-C', dir, 'add', '-A']);
+  execFileSync('git', ['-C', dir, 'commit', '-q', '-m', 'init']);
+  const pre = createCheckpoint(dir, 'T01', 'pre', { captureIndex: true });
+  assert.ok(pre);
+  writeFileSync(join(dir, 'tracked.txt'), 'worker');
+  execFileSync('git', ['-C', dir, 'add', '-A']);
+  const orphanTree = execFileSync('git', ['-C', dir, 'write-tree'], { encoding: 'utf8' }).trim();
+  const orphan = execFileSync('git', ['-C', dir, 'commit-tree', orphanTree, '-m', 'unrelated'], { encoding: 'utf8' }).trim();
+  execFileSync('git', ['-C', dir, 'update-ref', `refs/heads/${currentBranch(dir)}`, orphan]);
+  const saved = createCheckpoint(dir, 'T01', 'failed');
+  assert.ok(saved);
+  assert.equal(restoreCheckpoint(dir, pre.ref, saved, currentBranch(dir), { allowHeadAdvance: true }), false);
+});
+
 test('checkpoints on an unborn branch preserve the initial worktree without moving HEAD', () => {
   const dir = repo();
   writeFileSync(join(dir, 'draft.txt'), 'before');

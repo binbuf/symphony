@@ -273,7 +273,7 @@ export function buildExecutionPrompt(opts: {
     `Structured context pack:\n${opts.contextPack}`,
     opts.brief ? `Focused slice brief from the Ralph Start Boundary Manager:\n${opts.brief}` : '',
     opts.steering ? `Pending operator steering:\n${opts.steering}` : '',
-    'Implement only this bounded slice. Run relevant tests in the foreground. Do not push, switch branches, or rewrite unrelated history.',
+    'Implement only this bounded slice. Run relevant tests in the foreground. Do not create git commits, push, switch branches, or rewrite unrelated history; the harness owns commits and checkpoints.',
     'Before finishing, record what changed, check results, and remaining work in your final message.',
     'End with exactly one plain-text block (no code fence):',
     'SYMPHONY_RESULT',
