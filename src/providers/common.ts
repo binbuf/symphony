@@ -197,6 +197,7 @@ export function assertReadOnlyExtraArgs(provider: string, extraArgs: string[] | 
         '--dangerously-skip-permissions',
         '--mode',
         '--sandbox',
+        '--settings',
       ]);
       break;
     case 'opencode':

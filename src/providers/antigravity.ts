@@ -69,8 +69,13 @@ export class AntigravityParser implements LineParser {
     if (isResult) {
       this.collectUsage(ev);
       const text = toText(ev.result ?? ev.response ?? ev.text ?? ev.content ?? (msg ? msg.content : undefined) ?? this.lastText);
-      const ok = ev.is_error !== true && ev.ok !== false && ev.success !== false && status !== 'error' && status !== 'failed' && status !== 'failure' && status !== 'cancelled';
+      const deniedActions = Array.isArray(ev.denied_actions) ? ev.denied_actions : [];
+      const denied = deniedActions.length > 0;
+      const ok = ev.is_error !== true && ev.ok !== false && ev.success !== false
+        && status !== 'error' && status !== 'failed' && status !== 'failure' && status !== 'cancelled' && status !== 'canceled' && status !== 'interrupted' && status !== 'invalid'
+        && !(denied && !text.trim());
       if (!ok && text) this.h.errorTexts.push(text);
+      if (denied) this.h.errorTexts.push(`agy denied ${deniedActions.length} tool action(s) in headless mode`);
       const usage = this.h.usage;
       const durationSec = num(ev.duration_seconds) ?? num(ev.durationSeconds);
       out.push({
@@ -150,8 +155,12 @@ export const antigravityProvider: Provider = {
     args.push(...o.extraArgs);
     if (o.readOnly) {
       // Verified agy flags: --mode plan + boolean --sandbox + embedded server (--no-server).
+      // Headless agy soft-denies every tool needing approval, including read-only shell commands
+      // the reviewer uses to inspect the repo. Grant tools for this session only; plan mode keeps
+      // the agent read-only while the terminal sandbox contains command execution.
       // Enforced last so configured extraArgs cannot weaken the read-only profile.
       args.push('--mode', 'plan', '--sandbox', '--no-server');
+      args.push(`--settings=${JSON.stringify({ permissions: { allow: ['command(*)', 'read_file(*)'] } })}`);
     }
     const prompt = promptOverflowsArgv(o) ? promptFileHint(o.promptFile) : o.prompt;
     args.push(`-p=${prompt}`);

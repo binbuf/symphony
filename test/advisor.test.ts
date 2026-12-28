@@ -42,6 +42,10 @@ test('configured extraArgs cannot weaken auxiliary read-only enforcement (fail c
     (e: unknown) => e instanceof UsageError && e.exitCode === 4,
   );
   assert.throws(
+    () => antigravityProvider.buildCommand({ ...baseOpts, readOnly: true, extraArgs: ['--settings={"permissions":{"allow":["command(*)"]}}'] }),
+    (e: unknown) => e instanceof UsageError && e.exitCode === 4,
+  );
+  assert.throws(
     () => opencodeProvider.buildCommand({ ...baseOpts, readOnly: true, extraArgs: ['--auto'] }),
     (e: unknown) => e instanceof UsageError && e.exitCode === 4,
   );
@@ -89,6 +93,10 @@ test('read-only provider commands enforce flags/config and never bypass sandbox'
   assert.deepEqual(agy.args.slice(0, 2), ['--output-format', 'json']);
   assert.equal(agy.args[agy.args.length - 1], '-p=hello', 'agy 1.6.4 needs the prompt attached to -p=');
   assert.ok(!agy.args.includes('-p'), 'a bare -p would consume the following flag as its prompt');
+  const settingsArg = agy.args.find((a) => a.startsWith('--settings='));
+  assert.ok(settingsArg, 'read-only agy sessions grant headless tool permissions per session');
+  const agySettings = JSON.parse(settingsArg!.slice('--settings='.length)) as { permissions?: { allow?: string[] } };
+  assert.deepEqual(agySettings.permissions?.allow, ['command(*)', 'read_file(*)']);
   const agyPlain = antigravityProvider.buildCommand({ ...baseOpts, readOnly: false, model: 'gemini-4-neon', variant: 'high' });
   assert.ok(agyPlain.args.includes('--effort'));
   assert.ok(agyPlain.args.includes('--dangerously-skip-permissions'));
@@ -131,6 +139,17 @@ test('Antigravity 1.6.4 single-document JSON result parses response, conversatio
   assert.equal(result.turns, 1);
   assert.equal(result.durationMs, 9762);
   assert.deepEqual(result.usage, { inputTokens: 15804, cachedInputTokens: 0, outputTokens: 556, reasoningTokens: 554, totalTokens: 16360 });
+
+  // A headless run whose only tool call was soft-denied is not a successful result.
+  const deniedParser = new AntigravityParser();
+  const denied = deniedParser.parse(JSON.stringify({
+    conversation_id: 'conv-2', status: 'SUCCESS', response: '', duration_seconds: 1, num_turns: 1,
+    usage: { input_tokens: 10, output_tokens: 5 }, denied_actions: [{ action: 'command', display_name: 'Bash' }],
+  }));
+  const deniedResult = denied.find((e) => e.kind === 'result');
+  assert.ok(deniedResult && deniedResult.kind === 'result');
+  assert.equal(deniedResult.ok, false);
+  assert.ok(deniedParser.hints().errorTexts.some((t) => /denied/.test(t)));
 });
 
 test('advise same-draft convergence requires mutual SATISFIED on the exact draft hash', async () => {
