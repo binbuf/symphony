@@ -1,8 +1,8 @@
 # Author–Advisor deliberation and disagreement resolution
 
-**Revision 1 · Proposed for independent review · Baseline `ac906c7`**
+**Revision 1 · Implemented in `9b970f6` · Baseline `ac906c7`**
 
-This document proposes an offline milestone after [Stage 5](offline-review-dec-28.md). Implementation awaits advisor review. The aim is to correct a mistaken critique before paying for unnecessary work while preserving genuine findings, verification requirements and human decisions.
+This plan describes the offline milestone after [Stage 5](offline-review-dec-28.md). The [final review](advisor-deliberation-revision-dec-28.md) records the implementation, revisions and advisor approval. The aim is to correct mistaken critiques before paying for unnecessary work while preserving genuine findings, verification requirements and human decisions.
 
 ## 1. Scope and invariants
 
@@ -176,4 +176,4 @@ Require all expected transitions, zero unsupported withdrawals, zero bypasses of
 
 On Windows x64 with Node 24 and the [offline verification environment](offline-review-dec-28.md), run `npm run build`, `npm run typecheck`, `npm test`, existing `npm run evaluate --silent -- replay` and the proposed `npm run evaluate --silent -- deliberation`. Report environment, baseline, red tests, final counts, skips and remaining limitations. Keep provider trials and claims about actual savings or reduced human oversight pending independent sign-off.
 
-**Review requested** — Approve or revise the protocol, recovery rules, six-slice sequence and offline acceptance criteria before implementation.
+**Review complete.** The advisor approved all six slices. Live trials still require separate authorization.
