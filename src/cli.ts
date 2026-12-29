@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { adviseCommand } from './advisor/advise.js';
 import { progressView,progressMarkdown } from './progress.js';
-import { acceptCommand, approveCommand, attentionCommand, briefCommand, clearHaltCommand, goalsCommand, initCommand, lintCommand, logsCommand, memoryCommand, resetCommand, statusCommand, steerCommand } from './commands.js';
+import { acknowledgeFinding, acceptCommand, approveCommand, attentionCommand, briefCommand, clearHaltCommand, goalsCommand, initCommand, lintCommand, logsCommand, memoryCommand, resetCommand, statusCommand, steerCommand } from './commands.js';
 import { DEFAULTS, findTaskSet, loadConfig, type CliOverrides, type Config } from './config.js';
 import { formatChecks, runDoctor } from './doctor.js';
 import { runCommand, runDaemon, stopCommand } from './daemon/index.js';
@@ -38,6 +38,7 @@ Usage
   symphony attach [--set NAME]         open the Ink TUI (q/Ctrl-C detach; S opens Stop menu)
   symphony stop [--wrap-up] [--force]  graceful pause at next boundary, wrap up now, or force stop
   symphony status [--json|--markdown] [--mode M]  run/task/goal status and role-level cost attribution
+  symphony findings ack <key> --by NAME  acknowledge a subjective choice only
   symphony goals [--json] [--findings] live Goal Scorecard, Gap Analysis history, reviews & findings
   symphony logs [T05|D01]              list sessions or print a task's session log
   symphony doctor [--mode M]           preflight: Node>=24 FTS5, git, providers, catalog, read-only, verify
@@ -82,7 +83,7 @@ export const VERSION: string = (() => {
 const COMMANDS = new Set([
   'contract',
   'run', 'start', 'attach', 'stop', 'status', 'goals', 'logs', 'doctor', 'lint', 'init', 'accept', 'approve','reject',
-  'attention', 'steer', 'reset', 'clear-halt', 'brief', 'memory', 'advise', 'migrate', 'help', '__daemon',
+  'attention', 'steer', 'findings', 'reset', 'clear-halt', 'brief', 'memory', 'advise', 'migrate', 'help', '__daemon',
 ]);
 
 function effectiveOverrides(config: Config, setName: string | undefined, configPath: string, goalsPath?: string): PathOverrides {
@@ -296,7 +297,7 @@ export async function main(argv: string[]): Promise<number> {
       return 0;
     });
   }
-  if (!pilot && (['run', 'start', '__daemon', 'accept', 'approve', 'reset', 'steer', 'advise', 'clear-halt'].includes(cmd)
+  if (!pilot && (['run', 'start', '__daemon', 'accept', 'approve', 'findings', 'reset', 'steer', 'advise', 'clear-halt'].includes(cmd)
       || (cmd === 'memory' && ['add', 'export'].includes(positionals[1])))) {
     assertStandardExecution(paths, config, v.set);
   }
@@ -304,6 +305,12 @@ export async function main(argv: string[]): Promise<number> {
   cfgWarnings.forEach((w) => log.warn(w));
   if (!cfgExists && cmd !== 'doctor' && cmd !== 'advise') log.info(`no YAML config found (${paths.config}); using defaults`);
 
+  if(cmd==='findings'){
+    if(positionals[1]!=='ack'||positionals.length!==3)throw new UsageError('Use symphony findings ack <key> --by <name>',4);
+    const code=acknowledgeFinding(paths,positionals[2],v.by??'',v.set);
+    log.plain('Owner choice acknowledged.');
+    return code;
+  }
   if (cmd === 'advise') {
     const input = v.advise ? positionals[0] : positionals[1];
     const maxRounds = numeric(v['max-rounds'], '--max-rounds', { positive: true });

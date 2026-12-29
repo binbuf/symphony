@@ -1,3 +1,4 @@
+import {promptNotes} from '../ralph/context.js';
 import type { AdvisorSessionRunner } from '../advisor/index.js';
 import { OperatorStop } from '../quit.js';
 import type { Config } from '../config.js';
@@ -27,6 +28,7 @@ export function isCriticalWatchEvent(type: string, message = ''): boolean {
 }
 
 export interface WatchMonitorOptions {
+  manualOnly?: () => boolean;
   intervalMin: number;
   eventCooldownMin: number;
   onDigest: (reason: 'interval' | 'critical' | 'manual', trigger?: { type: string; message: string }) => Promise<void> | void;
@@ -94,7 +96,7 @@ export class WatchMonitor {
 
   /** Feed an event; critical events trigger an immediate digest when the cooldown has elapsed. */
   async onEvent(type: string, message = ''): Promise<boolean> {
-    if (this.stopped) return false;
+    if (this.stopped || this.opts.manualOnly?.()) return false;
     if (!isCriticalWatchEvent(type, message)) return false;
     const now = this.now();
     const cooldownMs = Math.max(0, this.opts.eventCooldownMin * 60_000);
@@ -113,7 +115,7 @@ export class WatchMonitor {
   }
 
   private fire(reason: 'interval' | 'critical' | 'manual', trigger?: { type: string; message: string }): Promise<void> {
-    if (this.running) return Promise.resolve();
+    if (this.running || (reason!=='manual' && this.opts.manualOnly?.())) return Promise.resolve();
     this.running = true;
     const work = (async () => {
       try {
@@ -149,7 +151,7 @@ export function buildWatchContext(input: WatchContextInput): string {
     if (run.halt_category || run.halt_reason) lines.push(`Halt: ${run.halt_category ?? ''} ${run.halt_reason ?? ''}`.trim());
   }
   const modeScope = run?.mode === 'goals' ? 'goals' : 'roadmap';
-  const tasks = store.listTasks(taskSet, { modeScope });
+  const tasks = store.displayTasks(taskSet,modeScope).filter(t=>t.status!=='superseded');
   const completed = tasks.filter((t) => ['done', 'accepted'].includes(t.status));
   const active = tasks.filter((t) => ['running', 'advising', 'verifying', 'reviewing', 'finalizing'].includes(t.status));
   const blocked = tasks.filter((t) => t.status === 'blocked' || t.status === 'failed');
@@ -167,7 +169,7 @@ export function buildWatchContext(input: WatchContextInput): string {
     if (latestGap) {
       lines.push(`Latest Gap Analysis #${latestGap.assessment_num}: ${latestGap.decision} — ${squash(latestGap.rationale, 200)}`);
     }
-    const openFindings = store.listReviewFindings({ taskSet, status: 'open' });
+    const openFindings = store.listReviewFindings({ taskSet, status: 'open', excludePreferences:true });
     if (openFindings.length) {
       lines.push(`Open review findings (${openFindings.length}):`);
       for (const f of openFindings.slice(0, 8)) {
@@ -187,7 +189,7 @@ export function buildWatchContext(input: WatchContextInput): string {
   for (const d of decisions.slice(0, 12)) lines.push(`  [${d.kind}] ${d.task_id ? `${d.task_id}: ` : ''}${d.summary}${d.rationale ? ` — ${squash(d.rationale, 160)}` : ''}`);
   if (pivots.length) lines.push(`Unexpected/major pivots: ${pivots.length}`);
 
-  const notes = store.listNotes({ taskSet, limit: 30 }).filter((n) => n.importance >= 3 || n.category === 'timeout_diagnosis' || n.category === 'blocker' || n.category === 'gotcha');
+  const notes = promptNotes(store.listNotes({ taskSet, modeScope, limit: 60 })).filter((n) => n.importance >= 3 || n.category === 'timeout_diagnosis' || n.category === 'blocker' || n.category === 'gotcha');
   lines.push('', `Critical notes (${notes.length}):`);
   for (const n of notes.slice(0, 12)) lines.push(`  [${n.category}] ${n.task_id ? `${n.task_id}: ` : ''}${n.title} — ${squash(n.content, 200)}`);
 

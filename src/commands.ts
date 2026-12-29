@@ -1,3 +1,4 @@
+import {pendingReview} from './goals/handoff.js';
 import {approveCalibration} from './goals/calibration.js';
 import {standardCaptures} from './captures.js';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -198,7 +199,8 @@ export function statusCommand(paths: Paths, config: Config, log: Logger, json: b
     const latest=store.db.prepare('SELECT id FROM runs WHERE task_set=? ORDER BY started_at DESC,rowid DESC LIMIT 1').get(taskSet);
     const run=latest?store.getRun(String(latest.id)):undefined;
     const displayMode = detectDisplayMode(paths, config, opts.cli, activeSet, run?.mode);
-    const rows = store.listTasks(taskSet, { modeScope: displayMode });
+    const review=run?.status==='paused'?pendingReview(paths,taskSet,run.id):undefined;
+    const rows = store.displayTasks(taskSet,displayMode);
     const byId = new Map(rows.map((r) => [r.id, r]));
     const sessions = store.listSessions({ taskSet });
     const roleCosts = new Map<string, number>();
@@ -217,7 +219,7 @@ export function statusCommand(paths: Paths, config: Config, log: Logger, json: b
     const goalState = displayMode === 'goals' ? store.getGoalSetState(taskSet) : undefined;
     return {
       run,
-      displayMode,progress:progressView(store,taskSet,displayMode,{paths,config}),
+      displayMode,review,progress:progressView(store,taskSet,displayMode,{paths,config}),
       rows,
       byId,
       roleCosts: Object.fromEntries(roleCosts),
@@ -232,6 +234,7 @@ export function statusCommand(paths: Paths, config: Config, log: Logger, json: b
     };
   });
 
+  if(data.review && !json)log.plain('Pending review · '+data.review.title+' · '+data.review.file);
   if(opts.markdown){log.plain(progressMarkdown(data.progress));return 0;}
   if(!json)log.plain(progressSummary(data.progress));
   const unmeteredNote = data.unmeteredSessions > 0
@@ -245,6 +248,7 @@ export function statusCommand(paths: Paths, config: Config, log: Logger, json: b
         mode: 'goals',
         set: activeSet ?? null,
         run: data.run ?? null,progress:data.progress,
+        pendingReview:data.review??null,
         goalState: data.goalState ?? null,
         goals: data.goals,
         latestAssessment: data.latestAssessment ?? null,
@@ -327,6 +331,33 @@ export function statusCommand(paths: Paths, config: Config, log: Logger, json: b
   return 0;
 }
 
+/** Acknowledgment records an owner decision. It cannot close a defect or approve a gate. */
+export function acknowledgeFinding(paths:Paths,key:string,by:string,taskSet='default'){
+  if(!key || !by.trim())throw new UsageError('Use symphony findings ack <key> --by <name>',4);
+  return withStore(paths,store=>store.transaction(()=>{
+    const post=/^post:(\d+)$/.exec(key);
+    let reference:string;
+    if(post){
+      const note=store.getNote(Number(post[1]));
+      if(!note || note.task_set!==taskSet || note.state!=='active' || note.category!=='owner_review')
+        throw new UsageError('Unknown or acknowledged post-review preference',4);
+      store.db.prepare("UPDATE knowledge_notes SET state='resolved' WHERE id=?").run(note.id);
+      reference=note.title+' at '+note.candidate;
+    }else{
+      const rows=store.listReviewFindings({taskSet,status:'open'}).filter(f=>
+        f.finding_key===key || f.pass_kind+':'+f.finding_key===key);
+      if(rows.length!==1 || rows[0].classification!=='subjective_judgment')
+        throw new UsageError('Expected one open subjective choice. Qualify an ambiguous key with art_pass: or code_review:.',4);
+      const f=rows[0];
+      store.db.prepare("UPDATE review_findings SET status='acknowledged',updated_at=? WHERE id=? AND status='open' AND classification='subjective_judgment'")
+        .run(nowIso(),f.id);
+      reference=f.pass_kind+' #'+f.review_pass_id+' at '+f.reviewed_tree_sha;
+    }
+    store.addDecision({taskSet,kind:'owner_ack',summary:by.trim()+' acknowledged '+key,rationale:reference});
+    return 0;
+  }));
+}
+
 export function goalsCommand(
   paths: Paths,
   config: Config,
@@ -342,7 +373,8 @@ export function goalsCommand(
     const findings = opts.findings
       ? store.listReviewFindings({ taskSet, limit: 200 })
       : store.listReviewFindings({ taskSet, status: 'open', limit: 200 });
-    return { state, goals, assessments, reviewPasses, findings, progress:progressView(store,taskSet,'goals',{paths,config}) };
+    const preferences=store.listNotes({taskSet,category:'owner_review',modeScope:'goals',limit:10000});
+    return { state, goals, assessments, reviewPasses, findings, preferences, progress:progressView(store,taskSet,'goals',{paths,config}) };
   });
 
   if(opts.markdown){log.plain(progressMarkdown(data.progress));return 0;}
@@ -373,7 +405,7 @@ export function goalsCommand(
       latestAssessment: data.assessments[0] ?? null,
       assessments: data.assessments,
       reviewPasses: data.reviewPasses,
-      findings: data.findings,
+      findings: data.findings, preferences:data.preferences,
     }, null, 2));
     return 0;
   }
@@ -435,12 +467,13 @@ export function goalsCommand(
   }
 
   log.plain(`\nReview Findings (${opts.findings ? 'all' : 'open'}: ${data.findings.length}):`);
-  if (!data.findings.length) {
+  for(const n of data.preferences)log.plain('  [owner review] post:'+n.id+' · '+n.title+' — '+n.content);
+  if (!data.findings.length && !data.preferences.length) {
     log.plain('  (none)');
   } else {
     for (const f of data.findings) {
       if(f.classification==='subjective_judgment'){
-        log.plain(`  [owner review] ${f.finding_key} · tree ${f.reviewed_tree_sha.slice(0,12)} · review #${f.review_pass_id}: ${f.title} — ${f.detail} · ${f.recommendation}`);
+        log.plain(`  [${f.status==='open'?'owner review':f.status}] ${f.pass_kind}:${f.finding_key} · tree ${f.reviewed_tree_sha.slice(0,12)} · review #${f.review_pass_id}: ${f.title} — ${f.detail} · ${f.recommendation}`);
         continue;
       }
       log.plain(`  [${f.severity}/${f.status}] ${f.pass_kind} ${f.finding_key}: ${f.title}`);

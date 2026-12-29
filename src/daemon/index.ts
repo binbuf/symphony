@@ -364,6 +364,7 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
       watch = new WatchMonitor({
         intervalMin: config.watch.intervalMin,
         eventCooldownMin: config.watch.eventCooldownMin,
+        manualOnly: () => existsSync(join(paths.symphony,'WATCH_MANUAL')),
         onDigest: async (reason, trigger) => {
           if (!control.pauseRequested && !signal.aborted)
             await runWatchDigest({ store, config, runId, taskSet, reason, trigger, runSession: watchRunner, log });

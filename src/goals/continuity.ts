@@ -141,7 +141,7 @@ export function discardSelection(store:SymphonyStore,h:TaskHandoff,reason:string
 export function inputRevision(store:SymphonyStore,set:string){
   return digest(canonical({
     steering:store.pendingSteering(set),
-    findings:store.listReviewFindings({taskSet:set,status:'open'}),
+    findings:store.listReviewFindings({taskSet:set,status:'open',excludePreferences:true}),
     gate:store.db.prepare('SELECT MAX(id) id FROM gate_results WHERE task_set=?').get(set),
     tasks:store.listTasks(set,{modeScope:'goals'}).map(t=>[t.id,t.status,t.final_commit_sha]),
   }));

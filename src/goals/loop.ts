@@ -1,4 +1,5 @@
-import {calibrated,requestCalibration} from './calibration.js';
+import {updateReviewCard} from './handoff.js';
+import {calibrated,calibrationProof,requestCalibration} from './calibration.js';
 import {existsSync} from 'node:fs';
 import {inspectCaptures,standardCaptures} from '../captures.js';
 import {itemDelta,readVerifiedItems,reviewedDelivery} from './progress.js';
@@ -315,6 +316,13 @@ function toDynamicTaskObject(row: TaskRow): Task {
  *   (including mandatory final Gap Assessment after task #maxCycles).
  */
 export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult> {
+  updateReviewCard(opts);
+  const result=await executeGoalLoop(opts);
+  if(result.review)updateReviewCard(opts,result);
+  return result;
+}
+
+async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
   const flags = opts.flags ?? {};
   const pilot = opts.paths.pilot;
   if(opts.config.goals.artPass.requiredModalities?.length && (!(pilot?.authorized && opts.config.execution.profile==='trusted_local' ||
@@ -406,7 +414,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
               audit.result.revalidate?.();
               if(!audit.current?.())throw new StaleDecision('Stop evidence changed before resume');
             });
-          return {exitCode:0,status:'paused',processed:0,reason:snapshot.handoff};
+          return {exitCode:0,status:'paused',processed:0,review:{gate:'Final approval',tree:audit.tree,hash:snapshot.captureHash,checks:'Advisor stop audit approved. Human sign-off remains open.'},reason:snapshot.handoff};
         }
         ctx.store.transaction(() => {
           audit.result.revalidate?.();
@@ -457,8 +465,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     const dryGoals = buildDryRunGoalRows(ctx, goalsDoc);
     const allGoalTasksNow = ctx.store.listTasks(ctx.taskSet, { modeScope: 'goals' }).filter((t) => !t.parent_id);
     // Owner preferences never enter the planner's remediation queue.
-    const openFindings = ctx.store.listReviewFindings({ taskSet: ctx.taskSet, status: 'open' })
-      .filter(f=>f.classification!=='subjective_judgment');
+    const openFindings = ctx.store.listReviewFindings({taskSet:ctx.taskSet,status:'open',excludePreferences:true});
     const recentReviews = ctx.store.recentReviewPasses(ctx.taskSet, 8);
     const globalSteerRows = ctx.store.pendingSteering(ctx.taskSet, GLOBAL_STEERING_KEY);
     const goalSteerRows = dryGoals.map((g) => ({
@@ -658,7 +665,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         level: ran.blockingOpenCount > 0 ? 'warning' : 'info',
         message: `${pass.pass_kind} #${pass.id} ${ran.pass.verdict} (new=${ran.pass.findings_new}, resolved=${ran.pass.findings_resolved}, blocking=${ran.blockingOpenCount})`,
       });
-      if(ran.ownerReview)return {exitCode:0,status:'paused',processed:budgetState.processed,reason:ran.ownerReview};
+      if(ran.ownerReview)return {exitCode:0,status:'paused',processed:budgetState.processed,review:{gate:'Art dispute',pass:pass.id},reason:ran.ownerReview};
       liveProgress.get(ctx.paths)?.review(pass.source_task_id??'Goals',pass.pass_kind,ran.pass.verdict??'unknown',ran.blockingOpenCount);
       if (pass.pass_kind === 'code_review') {
         await slackNotify(ctx, 'codeReview', `Code review ${ran.pass.verdict}: ${pass.source_task_id ?? 'repo'}`, [ran.pass.summary ?? ''], pass.source_task_id ?? undefined);
@@ -982,13 +989,21 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
       const ids=readVerifiedItems(check.output);
       if(calibration && ids.includes(calibration.item)){
         const c={...ctx,tree:planTree,goals:goalsDoc.sha256,design:manifest.sha256};
-        calibrationReady=calibrated(c);
-        if(!calibrationReady && !openBlockingFindings(ctx.store,ctx.taskSet,ctx.config).length){
-          const proof=requestCalibration(c);
-          const reason='Calibration required for '+calibration.item+' at '+planTree+' (proof '+proof+'). '+
-            'Inspect the reference and run symphony approve --global calibration --by "<name>"'+formatGoalCliFlags(ctx);
+        let reference;
+        try {reference=calibrationProof(c);}
+        catch(error){
+          if(!(error instanceof UsageError))throw error;
+          const reason='Calibration evidence unavailable for '+calibration.item+'. '+error.message;
           addEvent(ctx,{type:'pending_human',message:reason});
-          return {status:'paused',exitCode:0,processed:budgetState.processed,reason};
+          return {status:'paused',exitCode:0,processed:budgetState.processed,reason,review:{gate:'Calibration'}};
+        }
+        calibrationReady=calibrated(c,reference);
+        if(!calibrationReady && !openBlockingFindings(ctx.store,ctx.taskSet,ctx.config).length){
+          const proof=requestCalibration(c,reference);
+          const reason='Calibration required for '+calibration.item+' at '+reference.revision+' (proof '+proof+'). '+
+            'Inspect the reference and run symphony approve --global calibration --by '+JSON.stringify(calibration.approver??'<name>')+formatGoalCliFlags(ctx);
+          addEvent(ctx,{type:'pending_human',message:reason});
+          return {status:'paused',exitCode:0,processed:budgetState.processed,reason,review:{gate:'Calibration',tree:reference.revision,hash:reference.captureHash,checks:'Progress probe verified '+calibration.item+'. No open blocking findings.'}};
         }
       }
       itemChanges=itemDelta(previousProgress?.verifiedItems ?? ids,ids);
@@ -1020,8 +1035,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
       || (maxTasks > 0 && tasksExecuted >= maxTasks);
 
     const allGoalTasksNow = ctx.store.listTasks(ctx.taskSet, { modeScope: 'goals' }).filter((t) => !t.parent_id);
-    const openFindings = ctx.store.listReviewFindings({ taskSet: ctx.taskSet, status: 'open' })
-      .filter(f=>f.classification!=='subjective_judgment');
+    const openFindings = ctx.store.listReviewFindings({taskSet:ctx.taskSet,status:'open',excludePreferences:true});
     const recentReviews = ctx.store.recentReviewPasses(ctx.taskSet, 8);
     const globalSteerRows = ctx.store.pendingSteering(ctx.taskSet, GLOBAL_STEERING_KEY);
     const goalSteerRows = activeGoals.map((g) => ({
@@ -1266,7 +1280,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     // ── Branch 2: GOALS_MET -> Multi-Gate Stop Protocol ──────────────────────
     if (decision.decision === 'goals_met') {
       if(!calibrationReady)return {exitCode:0,status:'paused',processed:budgetState.processed,
-        reason:'Missing verified calibration item '+calibration?.item};
+        review:{gate:'Calibration'},reason:'Missing verified calibration item '+calibration?.item};
       if(progress.itemChanges?.lost.length)return {exitCode:0,status:'paused',processed:budgetState.processed,
         reason:'Restore lost verified items before sign-off: '+progress.itemChanges.lost.slice(0,8).join(', ')};
       if((ctx.config.goals.maxStopAttemptsPerRun>0 && totalStopAttempts>=ctx.config.goals.maxStopAttemptsPerRun)
@@ -1304,7 +1318,9 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
       // The standard pending transition has already committed atomically.
       // A halted dispute must retain the recovery snapshot written before the audit.
       if(!pilot && stopRes.outcome==='blocked' && stopRes.pendingApprovals?.length)
-        return {exitCode:0,status:'paused',processed:budgetState.processed,reason:stopRes.reason};
+        return {exitCode:0,status:'paused',processed:budgetState.processed,reason:stopRes.reason,
+          review:{gate:'Final approval',tree:currentTree??undefined,hash:stopRes.captureHash,
+            checks:'Verification '+stopRes.verifyStatus+' · '+stopRes.passingGatesCount+' checks passed · Advisor '+stopRes.stopAuditVerdict}};
       ctx.store.updateGapAssessment(assessmentRowId, {
         verify_status: stopRes.ownerReview || stopRes.pendingApprovals?.length ? "pending_human" : stopRes.verifyStatus,
         ...(stopRes.outcome==='halted'?{}:{progress_vector_json:JSON.stringify(progress)}),
@@ -1320,7 +1336,8 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         return haltResult(ctx, stopRes.halt!, 3, budgetState.processed);
       }
       if (stopRes.outcome === 'blocked') {
-        if(stopRes.ownerReview)return {exitCode:0,status:'paused',processed:budgetState.processed,reason:stopRes.reason};
+        if(stopRes.ownerReview)return {exitCode:0,status:'paused',processed:budgetState.processed,
+          review:{gate:'Art dispute',pass:stopRes.ownerPassId},reason:stopRes.reason};
         if(stopRes.pendingApprovals?.length && (stopRes.stopAuditVerdict==='APPROVED' || stopRes.stopAuditVerdict==='SKIPPED_BY_CONFIG'))
           return {exitCode:0,status:'paused',processed:budgetState.processed,reason:stopRes.reason};
         addEvent(ctx, { type: 'blocked', level: 'error', message: stopRes.reason });
@@ -1360,7 +1377,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     // ── Branch 3: NEXT_TASK ──────────────────────────────────────────────────
     if(snapshot.refuse){
       if(snapshot.refuse.startsWith('maxReviewFixCycles'))return {exitCode:0,status:'paused',
-        processed:budgetState.processed,reason:'Human review required. '+snapshot.refuse};
+        processed:budgetState.processed,review:{gate:'Review repairs',tree:planTree},reason:'Human review required. '+snapshot.refuse};
       addEvent(ctx,{type:'blocked',level:'error',message:snapshot.refuse});
       return {exitCode:2,status:'error',processed:budgetState.processed,reason:snapshot.refuse};
     }

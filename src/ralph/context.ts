@@ -1,6 +1,27 @@
 import type { Config } from '../config.js';
-import type { SymphonyStore } from '../store/index.js';
+import type { KnowledgeNote, SymphonyStore } from '../store/index.js';
 import { squash } from '../util.js';
+
+// Keep history in SQLite. Collapse duplicate reminders and superseded task
+// snapshots only in agent-facing context. Never discard a distinct blocker.
+export function promptNotes(notes:KnowledgeNote[]){
+  const content=new Set<string>(), snapshots=new Map<string,string|number>();
+  return [...notes].sort((a,b)=>b.id-a.id).filter(n=>{
+    if(n.category==='owner_review'||n.state!=='active'||n.superseded_by!==null)return false;
+    const snapshot=n.kind==='fact' && n.task_id && ['progress','verification','handoff'].includes(n.category);
+    const group=JSON.stringify([n.task_id,n.category,n.mode_scope]);
+    const key=JSON.stringify([n.category,n.kind,n.kind==='fact'?null:n.task_id,n.content.trim(),n.scopePaths]);
+    if(snapshot){
+      // A worker may emit several distinct observations in a single report.
+      const report=n.worker_session??n.id;
+      if(snapshots.has(group) && snapshots.get(group)!==report)return false;
+      snapshots.set(group,report);
+    }
+    if(content.has(key))return false;
+    content.add(key);
+    return true;
+  });
+}
 
 export interface ContextPackOptions {
   store: SymphonyStore;
@@ -57,7 +78,8 @@ export function buildContextPack(opts: ContextPackOptions): string {
   ].join('\n'));
 
   // 2. Immediate handoff + timeout_diagnosis / verify failures
-  const allNotes = store.listNotes({ taskSet,modeScope, limit: 200 });
+  const queryHits=query?store.searchNotes(query,{taskSet,modeScope,limit:12}):[];
+  const allNotes = promptNotes([...store.listNotes({taskSet,modeScope,limit:200}),...queryHits]);
   const handoff = latest('handoff',1,opts.taskId)[0] ?? latest('handoff')[0];
   const prior = latest('adjudication', 2);
   const pinned = new Set([...mandatory, ...prior].map(n => n.id));
@@ -77,7 +99,7 @@ export function buildContextPack(opts: ContextPackOptions): string {
     if (n.category === 'handoff') score += 1;
     if (score > 0) ranked.set(n.id, { note: n, score });
   }
-  const fts = query ? store.searchNotes(query, { taskSet,modeScope, limit: 12 }) : [];
+  const fts=queryHits.filter(n=>allNotes.some(a=>a.id===n.id));
   for (const n of fts) {
     const existing = ranked.get(n.id);
     const boost = existing ? existing.score : 3;
@@ -92,18 +114,20 @@ export function buildContextPack(opts: ContextPackOptions): string {
   if(prior.length)sections.push('## 4. Prior reviews (advisory only, recheck current evidence)\n'+
     prior.map(n=>squash(n.title+' '+n.content,320)).join('\n'));
 
-  // 5. Repository map (when context.repoMap is enabled)
-  if (opts.repoMap) sections.push(`## 5. Repository map\n${opts.repoMap}`);
-
-  // 6. On-demand CLI access
-  sections.push('## 6. Memory CLI\nUse `symphony memory search "<query>"`, `symphony memory notes`, and `symphony memory decisions` for deeper context.');
-
-  let text = sections.join('\n\n');
-  if (text.length > budget) {
-    const marker = `\n\n[… optional context omitted or truncated to context.memoryBudgetChars (${budget}) …]`;
-    text = budget <= marker.length ? text.slice(0, budget) : `${text.slice(0, budget - marker.length)}${marker}`;
-  }
-  return text;
+  // Reserve navigation space before trimming lower priority material.
+  const cli='## 6. Memory CLI\nUse `symphony memory search "<query>"`, `symphony memory notes`, and `symphony memory decisions` for deeper context.';
+  const map=opts.repoMap?'## 5. Repository map\n'+opts.repoMap:'';
+  const body=sections.join('\n\n');
+  const full=[body,map,cli].filter(Boolean).join('\n\n');
+  if(full.length<=budget)return full;
+  const marker='\n[… optional context omitted or truncated to context.memoryBudgetChars ('+budget+') …]';
+  const pinnedChars=reserved.length?sections[0].length:0;
+  const room=budget-pinnedChars-cli.length-marker.length-6;
+  if(room<100)return body.slice(0,budget);
+  const mapSize=Math.min(map.length,Math.floor(room/2),Math.floor(budget/4));
+  const tail=[map.slice(0,mapSize),cli].filter(Boolean).join('\n\n');
+  const prefix=body.slice(0,budget-marker.length-tail.length-2);
+  return prefix+marker+'\n\n'+tail;
 }
 
 /** Build a compact diff stat/evidence bundle for an evidence-only auxiliary session. */

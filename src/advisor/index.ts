@@ -1,4 +1,4 @@
-import {adjudicate,requestClaims,type Challenge} from './adjudication.js';
+import {adjudicate,type Challenge} from './adjudication.js';
 import {deliberate} from './protocol.js';
 import { z } from 'zod';
 import { controlJson, legacyLine, runControl, verdictOf, version } from '../control-response.js';
@@ -35,6 +35,8 @@ export function parseAdvisorOutput(text: string): { status: AdvisorStatus; feedb
 
 export function parseReviewVerdict(text: string): { verdict: ReviewVerdict | undefined; feedback: string } {
   const decision = verdictOf(text, ['APPROVED', 'NEEDS_CHANGES', 'PIVOT_NEEDED', 'BLOCKED']);
+  if(decision && decision.verdict!=='APPROVED' && decision.findings?.length &&
+      !decision.findings.some(f=>f.blocking))return {verdict:undefined,feedback:'A rejection requires a blocking defect. Keep preferences non-blocking.'};
   return { verdict: decision?.verdict, feedback: decision?.feedback || text.trim() };
 }
 
@@ -177,6 +179,7 @@ export async function runAdvisorPreReview(opts: {
 }
 
 export interface PostReviewResult {
+  preferences?:{findingId:string;reason:string}[];
   decision?: string;
   revalidate?: () => void;
   ok: boolean;
@@ -210,8 +213,8 @@ export async function runAdvisorPostReview(opts: {
     `Diff (taskBaseSha..candidateTree):\n${opts.diff || '(empty diff)'}`,
     `Deterministic gate evidence:\n${opts.gateEvidence || '(none)'}`,
     'Check the task contract against this candidate and current observations. Try a counterexample, check for weakened tests and explain missing evidence. Use NEEDS_CHANGES for a repair. For PIVOT_NEEDED identify the disproven assumption, reusable work, changed prerequisites, expected benefit and rollback point. Do not modify files.',
-    requestClaims,
-    'Return only JSON {"verdict":"APPROVED|NEEDS_CHANGES|PIVOT_NEEDED|BLOCKED","feedback":"..."}',
+    'Limit this pass to the approved task contract and concrete regressions. Leave broad quality and style critique to independent review. Classify failed requirements as mandatory_defect and material regressions as material_defect. Use stable IDs and blocking:true for required repairs. Aesthetics or style with no violated criterion are subjective_judgment, blocking:false. If only preferences remain and checks pass, APPROVE and reserve those choices for the owner. Never downgrade a missing required check or claim to have seen unavailable media.',
+    'Return only JSON {"verdict":"APPROVED|NEEDS_CHANGES|PIVOT_NEEDED|BLOCKED","feedback":"...","findings":[{"findingId":"...","classification":"mandatory_defect|material_defect|subjective_judgment","blocking":true,"reason":"..."}]}. Keep repair feedback limited to blockers.',
   ].join('\n\n');
   const request = {
     kind: 'advisor_post' as const,
@@ -222,10 +225,11 @@ export async function runAdvisorPostReview(opts: {
   };
   const initial = () =>
     runControl(opts.runSession, request, (text) =>
-      parseReviewVerdict(text).verdict ? undefined : 'Invalid advisor_post response',
+      parseReviewVerdict(text).verdict ? undefined : 'Invalid post verdict. Preferences never block. Reject only for required repairs or missing evidence.',
     );
   const res: AdvisorSessionResult & { decision?: string; revalidate?: () => void } = opts.challenge
-    ? await adjudicate(opts.challenge, opts.runSession, request, initial)
+    ? await adjudicate({...opts.challenge,validate:(text,withdrawn)=>parseReviewVerdict(text).verdict
+        ? opts.challenge!.validate(text,withdrawn) : 'Invalid post verdict or preference-only rejection'}, opts.runSession, request, initial)
     : await initial();
   if (!res.ok) {
     return {
@@ -244,6 +248,8 @@ export async function runAdvisorPostReview(opts: {
     decision: res.decision,
     revalidate: res.revalidate,
     verdict: parsed.verdict,
+    preferences: verdictOf(res.text,['APPROVED','NEEDS_CHANGES','PIVOT_NEEDED','BLOCKED'])?.findings
+      ?.filter(f=>f.classification==='subjective_judgment'),
     feedback: parsed.feedback,
     raw: res.text,
     costUsd: res.costUsd,

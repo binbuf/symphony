@@ -123,6 +123,7 @@ export interface RalphHalt {
 }
 
 export interface RalphRunResult {
+  review?:import('../goals/handoff.js').OwnerReview;
   exitCode: number;
   status: 'done' | 'paused' | 'halted' | 'stopped' | 'error';
   halt?: RalphHalt;
@@ -161,6 +162,7 @@ export interface RunTaskOptions {
 }
 
 export interface TaskOutcome {
+  review?:import('../goals/handoff.js').OwnerReview;
   kind: 'done' | 'blocked' | 'failed' | 'paused' | 'halted' | 'pivot';
   halt?: RalphHalt;
   summary?: string;
@@ -635,7 +637,7 @@ export async function finalizeTaskOutcome(
   }
   if (outcome.kind === 'paused') {
     return { exitCode: 0, status: ctx.control.forceStopRequested ? 'stopped' : 'paused', processed: state.processed,
-      ...(outcome.summary ? { reason: outcome.summary } : {}) };
+      ...(outcome.summary ? { reason: outcome.summary } : {}),...(outcome.review?{review:outcome.review}:{}) };
   }
   state.processed += 1;
   if(outcome.kind==='pivot'){
@@ -1596,7 +1598,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
       if (ctx.config.advisor.onPreExhausted === 'block') {
         ctx.store.updateTask(task.id, ctx.taskSet, { status: 'blocked', summary: `Advisor pre-review exhausted after ${pre.rounds} round(s): ${squash(pre.advisorFeedback, 300)}` });
         addEvent(ctx, { taskId: task.id, type: 'blocked', level: 'error', message: `task ${task.id} blocked: advisor pre-review exhausted (onPreExhausted=block)` });
-        if(ctx.modeScope==='goals')return {kind:'paused',summary:'Human review needed for '+task.id+' proposal. Inspect findings, steer and resume with --retry.'};
+        if(ctx.modeScope==='goals')return {kind:'paused',review:{gate:'Proposal',task:task.id,detail:pre.advisorFeedback},summary:'Human review needed for '+task.id+' proposal. Inspect findings, steer and resume with --retry.'};
         return { kind: 'blocked', summary: 'advisor pre-review exhausted' };
       }
       ctx.store.addDecision({
@@ -1788,7 +1790,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
         }
         if (!pre.approved && ctx.config.advisor.onPreExhausted === 'block') {
           ctx.store.updateTask(item.id, ctx.taskSet, { status: 'blocked', summary: 'Advisor subtask pre-review exhausted' });
-          if(ctx.modeScope==='goals')return {kind:'paused',summary:'Human review needed for '+item.id+' proposal. Inspect and steer before resuming.'};
+          if(ctx.modeScope==='goals')return {kind:'paused',review:{gate:'Proposal',task:item.id,detail:pre.advisorFeedback},summary:'Human review needed for '+item.id+' proposal. Inspect and steer before resuming.'};
           return { kind: 'blocked', summary: 'advisor subtask pre-review exhausted' };
         }
         if (pre.approved) {
@@ -2332,6 +2334,11 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
         ctx.store.transaction(() => {
           post.revalidate?.();
           consume(ctx.store, post.decision);
+          for(const preference of post.preferences??[]){
+            ctx.store.addNote({taskSet:ctx.taskSet,taskId:task.id,modeScope:ctx.modeScope,runId:ctx.runId,
+              category:'owner_review',title:preference.findingId,content:preference.reason,importance:1,
+              candidate:candidate.tree,evidenceRef:'advisor_post/'+task.id+'/'+preference.findingId});
+          }
           ctx.store.updateTask(task.id, ctx.taskSet, { approved_tree_sha: candidate.tree });
           ctx.store.addDecision({
             taskSet: ctx.taskSet,
@@ -2446,7 +2453,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
             level: 'error',
             message: `task ${task.id} blocked after post-review rejections (${rejections})`,
           });
-          return ctx.modeScope==='goals'?{kind:'paused',summary:'Human review needed for '+task.id+' after '+rejections+' rejections. Inspect evidence before --retry.'}
+          return ctx.modeScope==='goals'?{kind:'paused',review:{gate:'Post-review',task:task.id,tree:candidate.tree,detail:post.feedback,checks:lastVerifySummary},summary:'Human review needed for '+task.id+' after '+rejections+' rejections. Inspect evidence before --retry.'}
             : { kind: 'blocked', summary: post.feedback };
         });
         unfinishedPost = undefined;

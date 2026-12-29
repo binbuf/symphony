@@ -153,7 +153,7 @@ export function App(props: AppProps): React.ReactElement {
     if (!r) return;
     const id = r.id;
     const modeScope = r.mode === 'goals' ? 'goals' : 'roadmap';
-    const nextTasks = s.listTasks(r.task_set, { modeScope });
+    const nextTasks = s.displayTasks(r.task_set,modeScope);
     if (id !== displayedId.current) {
       displayedId.current = id;
       lastEventId.current = 0;

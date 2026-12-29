@@ -439,7 +439,7 @@ export interface ReviewFindingRow {
   files_json: string;
   files: string[];
   recommendation: string;
-  status: 'open' | 'resolved' | 'withdrawn' | 'wont_fix' | 'superseded';
+  status: 'open' | 'resolved' | 'withdrawn' | 'wont_fix' | 'superseded' | 'acknowledged';
   resolved_by_task_id: string | null;
   created_at: string;
   updated_at: string;
@@ -1161,6 +1161,24 @@ export class SymphonyStore {
     return (this.db.prepare('SELECT * FROM tasks WHERE task_set = ? ORDER BY sort_order, id').all(taskSet) as Row[]).map(hydrateTask);
   }
 
+  /** For operator displays, a superseded plan retires its unfinished descendants.
+   * Keep original records available for audit and recovery. */
+  displayTasks(taskSet:string,modeScope:ModeScope){
+    const tasks=this.listTasks(taskSet,{modeScope});
+    const byId=new Map(tasks.map(t=>[t.id,t]));
+    return tasks.map(t=>{
+      if(!t.parent_id || ['done','accepted','superseded'].includes(t.status))return t;
+      const seen=new Set<string>();
+      let parent=byId.get(t.parent_id);
+      while(parent && !seen.has(parent.id)){
+        if(parent.status==='superseded')return {...t,status:'superseded' as const};
+        seen.add(parent.id);
+        parent=parent.parent_id?byId.get(parent.parent_id):undefined;
+      }
+      return t;
+    });
+  }
+
   /** Monotonic next dynamic task id (D01, D02, ...) scoped to `(task_set, mode_scope = 'goals')`. */
   nextDynamicTaskId(taskSet = 'default'): string {
     const rows = this.listTasks(taskSet, { modeScope: 'goals' });
@@ -1383,6 +1401,15 @@ export class SymphonyStore {
       now, mode, input.kind ?? (input.category==='blocker'?'blocker':'fact'), input.state ?? 'active',
       input.evidenceRef ?? null,input.workerSession ?? null,input.candidate ?? null,runId ?? null,
     );
+    // A fresh worker snapshot replaces earlier snapshots from another session,
+    // preserving sibling observations from this session and all blocker notes.
+    if(task && input.workerSession && ['progress','verification','handoff'].includes(input.category) &&
+        (input.kind??'fact')==='fact' && (input.state??'active')==='active'){
+      this.db.prepare(`UPDATE knowledge_notes SET superseded_by=? WHERE task_set=? AND task_id=?
+        AND mode_scope=? AND category=? AND kind='fact' AND state='active' AND superseded_by IS NULL
+        AND worker_session IS NOT NULL AND worker_session<>? AND id<?`)
+        .run(res.lastInsertRowid,taskSet,task,mode,input.category,input.workerSession,res.lastInsertRowid);
+    }
     return this.getNote(Number(res.lastInsertRowid))!;
   }
 
@@ -2098,13 +2125,14 @@ export class SymphonyStore {
       ORDER BY id`).all(taskSet, kind, ...severities) as Row[]).map(hydrateReviewFinding);
   }
 
-  listReviewFindings(opts: { taskSet?: string; passKind?: ReviewPassKind; status?: 'open' | 'resolved' | 'withdrawn' | 'wont_fix' | 'superseded'; limit?: number } = {}): ReviewFindingRow[] {
+  listReviewFindings(opts: { taskSet?: string; passKind?: ReviewPassKind; excludePreferences?:boolean; status?: ReviewFindingRow['status']; limit?: number } = {}): ReviewFindingRow[] {
     const where: string[] = [];
     const args: SqlValue[] = [];
     if (opts.taskSet) { where.push('task_set = ?'); args.push(opts.taskSet); }
     if (opts.passKind) { where.push('pass_kind = ?'); args.push(opts.passKind); }
     if (opts.status) { where.push('status = ?'); args.push(opts.status); }
     args.push(opts.limit ?? -1);
+    if(opts.excludePreferences)where.push("classification != 'subjective_judgment'");
     return (this.db.prepare(`SELECT * FROM review_findings ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY id ASC LIMIT ?`)
       .all(...args) as Row[]).map(hydrateReviewFinding);
   }

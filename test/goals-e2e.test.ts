@@ -435,6 +435,7 @@ test('recovered provisional audit never grants a pending human approval',async t
   const result=await run('resume');
   assert.equal(result.status,'paused',result.reason);
   assert.match(result.reason??'',/G01\/signoff/);
+  assert.match(readFileSync(join(paths.symphony,'PENDING_REVIEW.md'),'utf8'),/G01\/signoff/);
   assert.equal(store.getRun('resume')?.goals_approved_tree_sha,null);
   assert.equal(store.listGapAssessments()[0].verify_status,'pending_human');
   assert.equal(store.listSessions({runId:'resume'}).length,0);
@@ -496,6 +497,21 @@ test('malformed initial task package creates a blocker, while bound recovery fai
   assert.equal(store.getReviewPass(bound.id)?.status,'pending');
 });
 
+test('missing calibration evidence pauses with a repair instruction and no approval command',async t=>{
+  const dir=tempDir('symphony-calibration-missing-');
+  writeGoalsRepo(dir,{extraConfig:'  progressProbe: node .symphony/check.cjs\n  calibration: {item: reference, manifest: missing.json}'});
+  writeFileSync(join(dir,'.symphony','check.cjs'),"console.log(JSON.stringify({verified:['reference']}))");
+  const paths=resolvePaths(dir),{config}=loadConfig(paths),store=openStore(paths);
+  t.after(()=>store.close());
+  store.createRun({id:'missing',pid:process.pid,mode:'goals',status:'running'});
+  const result=await runGoalLoop({paths,config,store,runId:'missing',taskSet:'default',log:makeSilentLogger().log});
+  assert.equal(result.status,'paused');
+  const text=readFileSync(join(paths.symphony,'PENDING_REVIEW.md'),'utf8');
+  assert.match(text,/Restore calibration evidence at missing.json/);
+  assert.doesNotMatch(text,/symphony approve/);
+  assert.equal(store.listGapAssessments().length,0);
+});
+
 test('calibration pauses before planning and resumes after explicit approval across runs',async t=>{
   const dir=tempDir('symphony-calibration-');
   writeGoalsRepo(dir,{
@@ -519,10 +535,16 @@ test('calibration pauses before planning and resumes after explicit approval acr
   const first=await run('calibrate');
   assert.equal(first.status,'paused',first.reason);
   assert.match(first.reason??'',/approve --global calibration/);
+  const card=join(paths.symphony,'PENDING_REVIEW.md');
+  assert.match(readFileSync(card,'utf8'),/approve --global calibration --by "owner"/);
+  const status:string[]=[];
+  assert.equal(statusCommand(paths,config,{...log,plain:s=>status.push(s)},false),0);
+  assert.match(status.join(' '),/PENDING_REVIEW.md/);
   assert.equal(store.listGapAssessments().length,0);
   assert.equal(approveCommand(paths,'__goals_global__','calibration',{global:true,approver:'owner',config,log}),0);
   const resumed=await run('calibrated');
   assert.equal(resumed.status,'done',resumed.reason);
+  assert.equal(existsSync(card),false);
 });
 
 // ── 2. preReviewMode: auto (full when planner !== author) & commitExactTree clean handling ──

@@ -66,9 +66,9 @@ function checkLocalEvidence(base:string,items:{file:string;sha256:string}[]){
 
 // Expected defects in project-produced evidence are actionable. Never soften
 // validation of a bound receipt or turn unexpected controller errors into work.
-export function inspectCaptures(root:string,config:Config,tree:string) {
+export function inspectCaptures(root:string,config:Config,tree:string | undefined) {
   try {
-    return {ok:true as const, captures:standardCaptures(root,config,tree)};
+    return {ok:true as const, captures:readPackage(root,config,tree)};
   } catch (err) {
     let detail:string;
     if(err instanceof z.ZodError)detail='Invalid manifest field '+(err.issues[0]?.path.join('.') || 'root');
@@ -82,12 +82,16 @@ export function inspectCaptures(root:string,config:Config,tree:string) {
 }
 
 export function standardCaptures(root:string,config:Config,tree:string){
+  return readPackage(root,config,tree);
+}
+
+function readPackage(root:string,config:Config,tree:string|undefined){
   const {captureManifest,requiredModalities=[]}=config.goals.artPass;
   if(!captureManifest)return;
   if(config.execution.profile!=='standard')throw new UsageError('Capture manifests require standard mode',4);
   const file=local(root,captureManifest,4*1024*1024);
   const data=schema.parse(JSON.parse(file.bytes.toString('utf8')));
-  if(data.revision!==tree)throw new UsageError('Stale capture manifest. Expected tree '+tree,4);
+  if(tree!==undefined && data.revision!==tree)throw new UsageError('Stale capture manifest. Expected tree '+tree,4);
   let remaining=24*1024*1024;
   const files:DeliveredAttachment[]=data.artifacts.map(({file:name,...a})=>{
     if((a.modality==='video'||a.modality==='audio')&&!a.durationMs)throw new UsageError('Required capture duration missing',4);
@@ -101,5 +105,5 @@ export function standardCaptures(root:string,config:Config,tree:string){
   if(requiredModalities.some(m=>!delivery.some(a=>a.modality===m)))
     throw new UsageError('Required modality missing from capture manifest',4);
   const captureHash=digest(file.bytes);
-  return {captureHash,delivery,measures:[{revision:tree,captureHash,settings:data.settings,measurements:data.measurements}]};
+  return {revision:data.revision,artifacts:data.artifacts.map(a=>a.file),captureHash,delivery,measures:[{revision:data.revision,captureHash,settings:data.settings,measurements:data.measurements}]};
 }

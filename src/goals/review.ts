@@ -142,7 +142,7 @@ export function parseReviewPassOutput(rawText: string): { ok: true; value: Revie
 
 /** Evaluate the proposed transition against all open findings of this set and kind. */
 export function reviewConflict(out: ReviewPassOutput, open: ReviewFindingRow[], threshold: FindingSeverity): string | undefined {
-  const remaining = new Map<string,{severity:FindingSeverity;classification?:FindingClass}>(open.map(f => [f.finding_key, f]));
+  const remaining = new Map<string,{severity:FindingSeverity;classification?:FindingClass}>(open.filter(f=>f.classification!=='subjective_judgment').map(f => [f.finding_key, f]));
   const seen = new Set<string>();
   for (const key of out.resolvedFindingKeys) {
     if (!remaining.delete(key)) return 'unknown or duplicate resolution: ' + key;
@@ -271,7 +271,7 @@ export function buildReviewPassPrompt(opts: {
   readOnlyEvidenceMode: boolean;
 }): string {
   const isArt = opts.pass.pass_kind === 'art_pass';
-  const openText = opts.openFindings.map((f) =>
+  const openText = opts.openFindings.filter(f=>f.classification!=='subjective_judgment').map((f) =>
     `- ${f.finding_key} [${f.severity}/${f.classification}] (${f.files.join(', ') || 'repo'}): ${f.title} — ${squash(f.detail, 200)}`,
   ).join('\n');
 
@@ -288,7 +288,7 @@ export function buildReviewPassPrompt(opts: {
     `## Covered Diff (excluding protected planning docs)\n${opts.diff || '(empty diff)'}`,
     `## Currently Open ${opts.pass.pass_kind} Findings (report fixed ones in resolvedFindingKeys)\n${openText || '_None open._'}`,
     'Use needs_work iff blocking findings remain, minor_only for only lesser findings, clean iff none remain. Resolve only listed open keys with current evidence in the summary.',
-    'Classify every finding. Violated requirements and failed checks are mandatory_defect and always block. Observable quality problems are material_defect and follow the severity threshold. Pure preference after requirements are satisfied is subjective_judgment (medium or low only), reserved for the owner, never a repair. Preserve open classifications. Give concrete evidence and compare alternatives.',
+    'Classify every finding. Violated requirements and failed checks are mandatory_defect and always block. Observable quality problems are material_defect and follow the severity threshold. Pure preference after requirements are satisfied is subjective_judgment (medium or low only), reserved for the owner, never a repair. Preserve open classifications. Report only new owner choices unique to this task. Do not repeat prior preferences or resolve them on the owner’s behalf. Give concrete evidence and compare alternatives.',
     `Blocking severity threshold: "${opts.minBlockingSeverity}" and above block GOALS_MET.`,
     opts.readOnlyEvidenceMode
       ? 'All repository/shell tools are disabled; rely only on the evidence above.'
@@ -326,7 +326,8 @@ export async function executeReviewPass(opts: {
   const isArt = pass.pass_kind === 'art_pass';
   const role = isArt ? config.goals.artPass.role : config.goals.codeReview.role;
   const minBlocking = isArt ? config.goals.artPass.minBlockingSeverity : config.goals.codeReview.minBlockingSeverity;
-  const openBefore = store.listReviewFindings({ taskSet: pass.task_set, passKind: pass.pass_kind, status: 'open' });
+  const currentOpen = () => store.listReviewFindings({taskSet:pass.task_set,passKind:pass.pass_kind,status:'open',excludePreferences:true});
+  const openBefore = currentOpen();
   const evidence = prepareReviewDiff(opts.root, pass.base_sha, opts.commitTreeSha, opts.protectedPaths, 50_000, opts.readOnlyEvidenceMode);
 
   if (!evidence.ok) {
@@ -398,8 +399,6 @@ export async function executeReviewPass(opts: {
       .filter(([, f]) => blocks(f, minBlocking))
       .map(([findingId, f]) => ({ findingId, blocking: true, reason: f.reason }));
   };
-  const currentOpen = () =>
-    store.listReviewFindings({ taskSet: pass.task_set, passKind: pass.pass_kind, status: 'open' });
   const author = resolveSession(config, {
     role: config.advisor.authorRole,
     cli: opts.ctx?.cli,
@@ -531,11 +530,7 @@ export async function executeReviewPass(opts: {
   try {
     error = store.transaction(() => {
       res.revalidate?.();
-      const current = store.listReviewFindings({
-        taskSet: pass.task_set,
-        passKind: pass.pass_kind,
-        status: 'open',
-      });
+      const current = currentOpen();
       const conflict =
         reviewConflict(out, current, minBlocking) ??
         (res.decision && JSON.stringify(current) !== JSON.stringify(openBefore)
@@ -624,11 +619,7 @@ export async function executeReviewPass(opts: {
       if(ownerReview)store.addNote({taskSet:pass.task_set,modeScope:'goals',category:'handoff',
         title:'Art judgment requires owner review',content:ownerReview,importance:3});
       consume(store, res.decision);
-      const openNow = store.listReviewFindings({
-        taskSet: pass.task_set,
-        passKind: pass.pass_kind,
-        status: 'open',
-      });
+      const openNow = currentOpen();
       blockingOpenCount = openNow.filter((f) => blocks(f, minBlocking)).length;
 
       store.updateReviewPass(pass.id, {
@@ -670,6 +661,6 @@ export async function executeReviewPass(opts: {
 export function openBlockingFindings(store: SymphonyStore, taskSet: string, config: Config): ReviewFindingRow[] {
   return (['code_review', 'art_pass'] as const).flatMap(kind => {
     const threshold = kind === 'code_review' ? config.goals.codeReview.minBlockingSeverity : config.goals.artPass.minBlockingSeverity;
-    return store.listReviewFindings({taskSet,passKind:kind,status:'open'}).filter(f=>blocks(f,threshold));
+    return store.listReviewFindings({taskSet,passKind:kind,status:'open',excludePreferences:true}).filter(f=>blocks(f,threshold));
   });
 }

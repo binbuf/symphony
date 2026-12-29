@@ -51,6 +51,7 @@ export interface StopProtocolResult {
   outcome: 'approved' | 'continue' | 'blocked' | 'halted';
   reason: string;
   ownerReview?:boolean;
+  ownerPassId?:number;
   captureHash?:string;
   verifyStatus: 'pass' | 'fail' | 'unconfigured_allowed' | 'not_run';
   verifySummary?: string;
@@ -68,7 +69,7 @@ function quoteCliArg(value: string): string {
 }
 
 /** Preserve `--mode goals`, `--set`, `--goals`, `--config` overrides in generated CLI commands. */
-export function formatGoalCliFlags(ctx: SharedRunCtx, opts: { includeMode?: boolean } = {}): string {
+export function formatGoalCliFlags(ctx: Pick<SharedRunCtx,'taskSet'|'cli'>, opts: { includeMode?: boolean } = {}): string {
   const parts: string[] = [];
   if (opts.includeMode) parts.push('--mode goals');
   if (ctx.taskSet && ctx.taskSet !== 'default') parts.push(`--set ${quoteCliArg(ctx.taskSet)}`);
@@ -643,7 +644,7 @@ export async function runStopProtocol(opts: {
   for (const kind of ['code_review', 'art_pass'] as const) {
     boundary();
     const cov = await ensurePassCoverage(kind);
-    if(ownerReview)return {outcome:'blocked',ownerReview:true,reason:ownerReview,verifyStatus,passingGatesCount};
+    if(ownerReview)return {outcome:'blocked',ownerReview:true,ownerPassId:cov.pass?.id,reason:ownerReview,verifyStatus,passingGatesCount};
     if (cov.pass) covered.push(cov.pass);
     if (!cov.ok) {
       return { outcome: 'halted', reason: cov.halt!.reason, verifyStatus, verifySummary: buildVerifySummary(), passingGatesCount, halt: cov.halt };

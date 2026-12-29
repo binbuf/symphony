@@ -23,6 +23,21 @@ async function capture(fn: () => Promise<number>): Promise<{ code: number; out: 
   }
 }
 
+test('findings ack dispatches through the CLI and clears only the displayed preference', async () => {
+  const root = tempDir();
+  gitRepo(root);
+  writeFakeConfig(root);
+  const store = openStore(resolvePaths(root));
+  const note = store.addNote({ category: 'owner_review', title: 'finish', content: 'test preference', modeScope: 'goals', importance: 1 });
+  store.close();
+  const cli = (...args: string[]) => capture(() => main(['--root', root, ...args]));
+  assert.match((await cli('goals')).out, /test preference/);
+  const ack = await cli('findings', 'ack', 'post:' + note.id, '--by', 'test-owner');
+  assert.equal(ack.code, 0);
+  assert.match(ack.out, /acknowledged/);
+  assert.doesNotMatch((await cli('goals')).out, /test preference/);
+});
+
 test('pilot CLI inspection is offline, execution stays locked and standard cannot reopen bound sets', async () => {
   const root = tempDir('pilot-cli-');
   writePilotProject(root);

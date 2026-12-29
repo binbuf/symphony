@@ -92,6 +92,7 @@ symphony accept T05|D01 [--note "..."]
 symphony approve T05|G01|--global [criterion] [--by "name"] [--note "..."]
 symphony attention [--json]
 symphony steer T05|D01|G01|--global "note" [--by "name"]
+symphony findings ack <key> --by NAME [--set SET]
 symphony reset T05|D01 [--revert] | --all
 symphony clear-halt
 symphony memory search "<query>"
@@ -272,9 +273,11 @@ Approval covers the exact UTF-8 text written, including line endings.
 ### Proposal review and human decisions
 
 Proposal review has a soft limit of 3 rounds (`advisor.preSoftLimit`) and a hard limit of 6
-(`advisor.maxPreRounds`, or the explicit standalone `--max-rounds`). Beyond the soft limit
-each reviewed draft must be new and the remaining blockers a strict subset of the previous
-IDs. A new material issue at this point goes to the operator. Approval always requires agreement
+(`advisor.maxPreRounds`, or the explicit standalone `--max-rounds`). Starting at the soft limit,
+the Advisor receives a stable-ID reminder. Each extension requires a new draft and fewer
+blockers. One shrinking round may introduce one regression for the Author to repair.
+Repeated drafts, a flat or growing count at the limit, or further new issues go to the operator.
+Approval always requires agreement
 on the same bytes. A saved turn can replay only for its exact request chain and review context.
 A new standalone invocation starts a new discussion. A goals-mode impasse pauses for steering.
 Inspect the stored review, then use `symphony steer D01 "decision"` and resume with `--retry`.
@@ -385,8 +388,11 @@ and extra prose do not reset stagnation. Use a probe for stronger domain-specifi
 Optional `calibration` pauses planning the first time its item is verified and blocking
 findings are clear. Specify what should be completed first in the project's protected goals.
 The operator inspects the reference and runs `symphony approve --global calibration --by design-lead`.
-That approval is specific to the baseline, requirements, configuration and optional fixed
-reference manifest. It allows subsequent independent production without approving final work.
+A fixed reference is checked against its own recorded revision, manifest and hashed files.
+Later work and unrelated configuration changes preserve approval. Changing the item,
+reference, goals or protected design invalidates it. The configured approver still applies.
+Missing or malformed evidence pauses the run for repair. Older configuration-bound receipts
+require a fresh approval. Final captures must still match the current candidate.
 Keep the reference available. Use a separate manifest for the evolving final candidate.
 
 ### Review quality and evidence
@@ -399,6 +405,19 @@ preference objection pauses for human judgment, with the original blocker still 
 When automated checks and required reviews pass, pending human decisions produce a
 `paused` run with exit 0, never a completed run. They consume no rejection attempts.
 Check the run status and use the printed approval commands. A fresh resume verifies again.
+
+Task post-review checks the approved contract and regressions. A structured rejection
+consisting only of preferences requires a corrected response. Preferences stay out of
+subsequent review queues and agent memory packs. List them with `symphony goals` and
+use the displayed key, for example `symphony findings ack art_pass:tone --by design-lead`
+or `symphony findings ack post:42 --by design-lead`. Acknowledgment records a decision.
+It cannot close defects or satisfy approval gates.
+
+In standard goals mode, `symphony status` links to `.symphony/PENDING_REVIEW.md` on
+calibration, proposal or post-review impasse, art dispute, review repair limit and final
+approval pauses. Named task sets have separate suffixed files. The card summarizes the
+decision, available checks, matching evidence and commands. It is refreshed on pause and
+cleared on resume. Editing it has no effect on approvals.
 
 For standard-mode review of artifacts outside Git, configure `goals.artPass`. Example
 
@@ -472,13 +491,22 @@ shutdown prevents another attempt.
 
 `watch` fires on critical SQLite events (errors, halts, blocks, timeout kills, repeated failures,
 pivots) with a cooldown debounce, and otherwise every `intervalMin` (default 60) with a holistic
-read-only principal-engineer digest backed by SQLite.
+read-only principal-engineer digest backed by SQLite. Each digest uses a utility session
+even when Slack is disabled. To keep manual Watch (`w`) while suppressing interval and
+critical-event sessions, create `.symphony/WATCH_MANUAL` in the project. Remove it to
+restore automatic digests. The daemon checks for the file on each trigger. Ordinary logs,
+heartbeats and timeout checks are independent of Watch.
 
 ## Continuity and progress
 
 Use `symphony status --json` or `symphony goals --markdown` to inspect the last recorded assessment, criterion evidence, outstanding decisions and prior approvals. The TUI reads stored observations. A matching revision alone cannot certify delivery. Recheck the candidate receipt before using an output.
 
-For ordinary runs, `symphony steer G01 "Keep the public API" --duration until_resolved` leaves guidance active. The default is `once`. Use `project` with `--global` to retain a project constraint. List steering without message text, then use `symphony steer G01 --resolve ID`. Guidance is scoped to its task set. Share facts across modes explicitly with `symphony memory add --project`. Memory search and export include historical observations. Prompt retrieval filters superseded and retired notes.
+For ordinary runs, `symphony steer G01 "Keep the public API" --duration until_resolved` leaves guidance active. The default is `once`. Use `project` with `--global` to retain a project constraint. List steering without message text, then use `symphony steer G01 --resolve ID`. Guidance is scoped to its task set. Share facts across modes explicitly with `symphony memory add --project`. Memory search and export include historical observations. Prompt retrieval filters superseded and retired notes. New worker reports supersede
+earlier progress, verification and handoff snapshots for that task and mode. Prompt packs
+collapse repeated facts and reserve space for the repository map and memory commands
+after active constraints. A verified item with required checks and reviews complete yields
+priority to unfinished work unless a regression, unmet requirement or owner direction
+justifies reopening it.
 
 Roadmap imports compare human requirements and current dependencies with the previous import. Changed contracts reopen dependent tasks and record prior acceptance in decisions. A competing pivot or deleted task pauses reconciliation. Preserve history while reconciling the human task and dependencies. Missed completion markers are retried at the next import.
 
