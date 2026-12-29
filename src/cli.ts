@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { adviseCommand } from './advisor/advise.js';
+import { progressView,progressMarkdown } from './progress.js';
 import { acceptCommand, approveCommand, attentionCommand, briefCommand, clearHaltCommand, goalsCommand, initCommand, lintCommand, logsCommand, memoryCommand, resetCommand, statusCommand, steerCommand } from './commands.js';
 import { DEFAULTS, findTaskSet, loadConfig, type CliOverrides, type Config } from './config.js';
 import { formatChecks, runDoctor } from './doctor.js';
@@ -36,7 +37,7 @@ Usage
   symphony start [flags]               alias for \`symphony run --detach\`
   symphony attach [--set NAME]         open the Ink TUI (q/Ctrl-C detach; S opens Stop menu)
   symphony stop [--wrap-up] [--force]  graceful pause at next boundary, wrap up now, or force stop
-  symphony status [--json] [--mode M]  run/task/goal status and role-level cost attribution
+  symphony status [--json|--markdown] [--mode M]  run/task/goal status and role-level cost attribution
   symphony goals [--json] [--findings] live Goal Scorecard, Gap Analysis history, reviews & findings
   symphony logs [T05|D01]              list sessions or print a task's session log
   symphony doctor [--mode M]           preflight: Node>=24 FTS5, git, providers, catalog, read-only, verify
@@ -57,7 +58,7 @@ Usage
   symphony accept T05|D01 [--note "..."] human sign-off on a blocked/failed task
   symphony approve T05|G01|--global [criterion] [--by "name"] [--note "..."]
   symphony attention [--json]          show tasks/runs waiting for a human
-  symphony steer T05|D01|G01|--global "note" [--by "name"]  queue operator steering for the next session
+  symphony steer T05|D01|G01|--global "note" [--by "name"]  [--duration once|until_resolved|project] [--resolve ID]
   symphony reset T05|D01 [--revert] | --all
   symphony clear-halt
   symphony brief [--mode roadmap|goals] print a paste-ready planning-package prompt
@@ -178,10 +179,10 @@ export async function main(argv: string[]): Promise<number> {
       'wrap-up': { type: 'boolean' },
       force: { type: 'boolean' },
       note: { type: 'string' },
-      by: { type: 'string' },
+      by: { type: 'string' }, duration:{type:'string'},resolve:{type:'string'},
       all: { type: 'boolean' },
       revert: { type: 'boolean' },
-      json: { type: 'boolean' },
+      json: { type: 'boolean' },project:{type:'boolean'},markdown:{type:'boolean'},
       'no-seed': { type: 'boolean' },
       // advise
       out: { type: 'string' },
@@ -278,14 +279,18 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (pilot && cmd === 'run' && v['dry-run']) cmd = 'doctor';
   // Legacy status, goals and memory readers also open a writable store and migrate it.
-  if (pilot && !['doctor','lint','stop','run','start','__daemon','status','approve'].includes(cmd)) throw new UsageError(PILOT_NOTICE);
-  if (pilot && (cmd==='approve' || cmd==='status')) {
+  if (pilot && !['doctor','lint','stop','run','start','__daemon','status','goals','approve'].includes(cmd)) throw new UsageError(PILOT_NOTICE);
+  if (pilot && (cmd==='approve' || cmd==='status' || cmd==='goals')) {
     const {withPilot}=await import('./pilot/authorization.js');
     const {pilotDecision,pilotStatus}=await import('./pilot/stop.js');
     return withPilot({paths,config,cli,taskSet:v.set},w=>{
       if(cmd==='approve') pilotDecision(w,v.digest,v.global?'__goals_global__':positionals[1],
         v.global?positionals[1]:positionals[2],v.by,v['decision-file']);
-      process.stdout.write(pilotStatus(w,config,cli)+'\n');
+      const status=pilotStatus(w,config,cli);
+      if(v.markdown || v.json){
+        const p=progressView(w.store,w.row.task_set,'goals');
+        process.stdout.write((v.json?JSON.stringify({progress:p,status}):progressMarkdown(p))+'\n');
+      }else process.stdout.write(status+'\n');
       return 0;
     });
   }
@@ -320,10 +325,10 @@ export async function main(argv: string[]): Promise<number> {
     return runAttach({ paths, log });
   }
   if (cmd === 'status') {
-    return statusCommand(paths, config, log, v.json === true, v.set, { cli });
+    return statusCommand(paths, config, log, v.json === true, v.set, { cli,markdown:v.markdown });
   }
   if (cmd === 'goals') {
-    return goalsCommand(paths, config, log, { json: v.json === true, findings: v.findings === true, taskSet: v.set });
+    return goalsCommand(paths, config, log, { markdown:v.markdown,json: v.json === true, findings: v.findings === true, taskSet: v.set });
   }
   if (cmd === 'logs') {
     return logsCommand(paths, positionals[1], log, v.set ?? 'default');
@@ -384,11 +389,11 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (cmd === 'steer') {
     if (v.global === true) {
-      return steerCommand(paths, '__global__', positionals.slice(1).join(' '), { by: v.by, global: true, log, taskSet: v.set });
+      return steerCommand(paths, '__global__', positionals.slice(1).join(' '), { duration:v.duration,resolve:v.resolve,by: v.by, global: true, log, taskSet: v.set });
     }
     const id = positionals[1];
     if (!id) throw new UsageError('steer: give a task/goal id or --global and a note, e.g. symphony steer T05 "note" or symphony steer --global "prioritize G02"');
-    return steerCommand(paths, id, positionals.slice(2).join(' '), { by: v.by, log, taskSet: v.set });
+    return steerCommand(paths, id, positionals.slice(2).join(' '), { duration:v.duration,resolve:v.resolve,by: v.by, log, taskSet: v.set });
   }
   if (cmd === 'reset') {
     const id = positionals[1];
@@ -405,6 +410,7 @@ export async function main(argv: string[]): Promise<number> {
     if (importance !== undefined && importance > 3) throw new UsageError('--importance must be 1, 2, or 3');
     const limit = numeric(v.limit, '--limit', { min: 1 });
     return memoryCommand(paths, action, rest, {
+      modeScope:v.project?'project':v.mode==='goals'||(!v.mode && config.execution.mode==='goals')?'goals':'roadmap',
       json: v.json === true,
       task: v.task,
       path: v.path,

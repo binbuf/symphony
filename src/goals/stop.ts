@@ -171,7 +171,7 @@ export async function runStopProtocol(opts: {
     if (config.goals.requireVerificationOnStop) {
       if (config.verify.infer && (opts.maxCycles === 0 || opts.tasksExecuted < opts.maxCycles)) {
         const msg = 'No human-authored verify command, package.json test script, or deterministic GOALS.md acceptance gate exists yet; add a runnable test command or configure verify.command before GOALS_MET.';
-        store.addNote({
+        store.addNote({modeScope:'goals',
           taskSet,
           category: 'verify_tip',
           title: 'Missing deterministic verification for GOALS_MET',
@@ -206,7 +206,7 @@ export async function runStopProtocol(opts: {
     verifyLogs.push(`[${step.label}] ${step.command}: ${res.ok ? 'pass' : `fail (exit ${res.code ?? 'none'})`}`);
     if (!res.ok) {
       const detail = `Stop verification failed on "${step.command}" (exit ${res.code ?? 'none'}): ${squash(res.output, 400)}`;
-      store.addNote({
+      store.addNote({modeScope:'goals',
         taskSet,
         category: 'blocker',
         title: `Stop verify failed: ${step.label}`,
@@ -301,7 +301,7 @@ export async function runStopProtocol(opts: {
     if (r.pendingItems.length) {
       pendingApprovals.push(...r.pendingItems);
     } else if (!r.ok) {
-      store.addNote({ taskSet, category: 'blocker', title: 'Global acceptance gate failed', content: r.reason ?? 'global gate failed', tags: ['stop_gate'], importance: 3 });
+      store.addNote({modeScope:'goals', taskSet, category: 'blocker', title: 'Global acceptance gate failed', content: r.reason ?? 'global gate failed', tags: ['stop_gate'], importance: 3 });
       return { outcome: incompleteCheck ? 'blocked' : 'continue', reason: r.reason ?? 'global acceptance gate failed', verifyStatus: 'fail', verifySummary: buildVerifySummary(), passingGatesCount };
     }
   }
@@ -320,7 +320,7 @@ export async function runStopProtocol(opts: {
       const msg = parsedGoal.priority === 'must'
         ? `Mandatory goal ${parsedGoal.id} acceptance gate failed: ${r.reason}`
         : `Optional goal ${parsedGoal.id} was claimed "met" but failed its acceptance gate (fix it or reclassify as partial/deferred): ${r.reason}`;
-      store.addNote({ taskSet, category: 'blocker', title: `Goal ${parsedGoal.id} gate failed`, content: msg, tags: ['stop_gate', parsedGoal.id], importance: 3 });
+      store.addNote({modeScope:'goals', taskSet, category: 'blocker', title: `Goal ${parsedGoal.id} gate failed`, content: msg, tags: ['stop_gate', parsedGoal.id], importance: 3 });
       return { outcome: incompleteCheck ? 'blocked' : 'continue', reason: msg, verifyStatus: 'fail', verifySummary: buildVerifySummary(), passingGatesCount };
     }
   }
@@ -342,7 +342,7 @@ export async function runStopProtocol(opts: {
   if(paths.pilot) {
     const checks=await runContractChecks(paths.pilot,ctx.exclude,nonProtectedTreeSha);
     if(checks.failure) {
-      store.addNote({taskSet,category:'blocker',title:'Required behavior unproved',content:checks.failure,
+      store.addNote({modeScope:'goals',taskSet,category:'blocker',title:'Required behavior unproved',content:checks.failure,
         tags:['stop_gate','contract'],importance:3});
       return {outcome:checks.blocked?'blocked':'continue',reason:checks.failure,
         verifySummary:checks.failure,verifyStatus:'fail',passingGatesCount};
@@ -467,9 +467,9 @@ export async function runStopProtocol(opts: {
       `- ${p.scopeId}/${p.criterionId}: ${p.text} (${p.detail}) -> run \`${p.command}\``,
     );
     const msg = `waiting for ${pendingApprovals.length} human approval${pendingApprovals.length === 1 ? '' : 's'} (${scopeSummary}) at tree ${nonProtectedTreeSha.slice(0, 12)}:\n${lines.join('\n')}\nThen resume with \`symphony run${resumeFlags}\`.`;
-    store.addNote({
+    store.addNote({modeScope:'goals',
       taskSet,
-      category: 'handoff',
+      category: 'handoff',evidenceRef:'pending-approval',
       title: `Pending human approvals (${pendingApprovals.length})`,
       content: msg,
       tags: ['pending_human', 'stop_gate'],
@@ -549,7 +549,7 @@ export async function runStopProtocol(opts: {
     }
 
     if (stopAuditVerdict === 'NEEDS_WORK') {
-      store.addNote({
+      store.addNote({modeScope:'goals',
         taskSet,
         category: 'stop_rejection',
         title: 'Advisor Stop Audit rejected GOALS_MET',

@@ -153,7 +153,7 @@ export interface RunTaskOptions {
 }
 
 export interface TaskOutcome {
-  kind: 'done' | 'blocked' | 'failed' | 'paused' | 'halted';
+  kind: 'done' | 'blocked' | 'failed' | 'paused' | 'halted' | 'pivot';
   halt?: RalphHalt;
   summary?: string;
   protectedDrift?: boolean;
@@ -329,7 +329,7 @@ export function makeRunner(ctx: SharedRunCtx, opts: { retry?: boolean } = {}): A
         throw e;
       }
       if (res.outcome.result.ok) {
-        return { ok: true, text: res.outcome.result.text || res.outcome.allText, costUsd: res.outcome.costUsd };
+        return { ok: true, sessionId:res.id, text: res.outcome.result.text || res.outcome.allText, costUsd: res.outcome.costUsd };
       }
       const classified = classifyFailure(outcomeEvidence(res.outcome), ctx.config.halt.onCategories);
       lastError = `${classified.category}: ${classified.message}`;
@@ -607,6 +607,17 @@ export async function finalizeTaskOutcome(
     return { exitCode: 0, status: 'paused', processed: state.processed, ...(outcome.summary ? { reason: outcome.summary } : {}) };
   }
   state.processed += 1;
+  if(outcome.kind==='pivot'){
+    const why=isolateFailedWork(ctx,task);
+    if(why)return haltResult(ctx,{category:'git',reason:why,taskId:task.id},3,state.processed);
+    ctx.store.transaction(()=>{
+      ctx.store.updateTask(task.id,ctx.taskSet,{status:'superseded',summary:outcome.summary ?? 'Strategy rejected'});
+      ctx.store.addNote({taskSet:ctx.taskSet,modeScope:'goals',taskId:task.id,runId:ctx.runId,
+        category:'remediation',kind:'decision',title:'Pivot requested for '+task.id,importance:3,
+        content:'Return to selection. Explain changed assumptions and reuse. Do not repeat without new evidence. '+outcome.summary});
+    });
+    return;
+  }
   const taskRow = ctx.store.getTask(task.id, ctx.taskSet);
   const statusLabel = outcome.kind === 'done' ? 'done' : outcome.kind === 'blocked' ? 'blocked' : 'failed';
   if (outcome.kind !== 'done' && !outcome.protectedDrift && (ctx.config.git.checkpointMode === 'ref' || ctx.config.execution.onBlocked === 'continue')) {
@@ -1222,11 +1233,12 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
   const preMode = resolveEffectivePreReviewMode(ctx.config, ctx.modeScope, opts.preReviewMode);
 
   // Advisor pre-execution review (skipped when resuming post-review or preReviewMode === 'off').
-  if (!resumeReview && preMode !== 'off' && ctx.config.advisor.granularity === 'task' && !row.implementation_plan) {
+  const highRisk=ctx.modeScope==='goals' && (row.origin!=='goal_gap' || row.assigned_role==='escalation' || row.goalIds.length>1);
+  if (!resumeReview && preMode !== 'off' && (ctx.config.advisor.granularity === 'task'||highRisk) && !row.implementation_plan) {
     const preReviewCeiling = checkRunCeilings(ctx, task.id);
     if (preReviewCeiling) return { kind: 'halted', halt: preReviewCeiling };
     ctx.store.updateTask(task.id, ctx.taskSet, { status: 'advising' });
-    const contextPack = buildContextPack({
+    const contextPack = buildContextPack({modeScope:ctx.modeScope,criteria:row.goalIds,
       store: ctx.store,
       taskSet: ctx.taskSet,
       taskId: task.id,
@@ -1342,7 +1354,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
       let selection = selectReadySubtasks(ctx, task.id);
       if (!selection.pending.length && ['done', 'accepted'].includes(freshTaskRow.status)) { readyForReview = true; break; }
 
-      const contextPack = buildContextPack({
+      const contextPack = buildContextPack({modeScope:ctx.modeScope,criteria:row.goalIds,
         store: ctx.store,
         taskSet: ctx.taskSet,
         taskId: task.id,
@@ -1463,7 +1475,8 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
       if (preExecCeiling) return { kind: 'halted', halt: preExecCeiling };
 
       ctx.store.updateTask(item.id, ctx.taskSet, { status: 'running' });
-      const steering = ctx.store.pendingSteering(ctx.taskSet, task.id);
+      const steering = [...ctx.store.pendingSteering(ctx.taskSet,task.id),
+        ...(ctx.modeScope==='roadmap'?ctx.store.pendingSteering(ctx.taskSet,'__global__'):[])];
       const steeringText = steering.map((s) => `${s.author ? `${s.author}: ` : ''}${s.note}`).join('\n');
       const itemPlan = item.id === task.id ? undefined : (ctx.store.getTask(item.id, ctx.taskSet)?.implementation_plan ?? undefined);
       const extraHints: string[] = [];
@@ -1494,7 +1507,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
         }),
         ...extraHints,
       ].join('\n\n');
-      consumeSteeringForPack(ctx.store, ctx.taskSet, task.id);
+
       let exec: ExecutionResult;
       try {
         exec = await runExecutionWithTimeoutCheck(
@@ -1512,6 +1525,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
         }
         throw e;
       }
+      consumeSteeringForPack(ctx.store,steering.map(s=>s.id));
       if (ctx.control.forceStopRequested) return { kind: 'paused' };
       addEvent(ctx, { taskId: item.id, sessionId: exec.sessionId, type: 'status', message: `execution session ${exec.sessionId} finished: ${exec.reportedStatus}${exec.costUsd !== undefined ? ` ($${exec.costUsd.toFixed(4)})` : ''}` });
 
@@ -1683,6 +1697,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
         return { kind: 'blocked', summary: 'stall detected' };
       }
 
+      let producer:string|undefined;
       let finished: BoundaryResponse = { subtasks: [], notes: [], sliceComplete: false, raw: '' };
       if (ctx.config.ralph.enabled) {
         const preFinishCeiling = checkRunCeilings(ctx, task.id);
@@ -1710,13 +1725,14 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
         if (!finishRes.ok) {
           return { kind: 'halted', halt: { category: finishRes.haltCategory ?? 'ralph_unavailable', reason: `Ralph finish boundary unavailable: ${finishRes.error ?? 'session failed'}`, taskId: task.id } };
         }
+        producer=finishRes.sessionId;
         finished = parseBoundaryResponse(finishRes.text, { parentTaskId: task.id });
       }
       for (const note of finished.notes) {
         ctx.store.addNote({
           taskSet: ctx.taskSet,
           taskId: item.id,
-          sessionId: exec.sessionId,
+          sessionId: producer,workerSession:exec.sessionId,modeScope:ctx.modeScope,runId:ctx.runId,
           category: note.category,
           title: note.title,
           content: note.content,
@@ -1952,9 +1968,13 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
             taskId: task.id,
             kind: 'pivot',
             summary: 'Advisor post-review requested PIVOT_NEEDED',
-            rationale: squash(post.feedback, 500),
+            rationale: JSON.stringify({reason:post.feedback,rollback:row.pre_task_ref,priorPlan:row.implementation_plan,
+              prerequisites:ctx.store.getTaskDependencies(ctx.taskSet,task.id),candidate:ctx.store.getTask(task.id,ctx.taskSet)?.verified_tree_sha}),
             affectedTasks: [task.id],
           });
+          const summary='Strategy rejected. '+post.feedback;
+          ctx.store.updateTask(task.id,ctx.taskSet,{status:'blocked',summary});
+          return {kind:ctx.modeScope==='goals'?'pivot':'blocked',summary};
         }
         if (rejections <= ctx.config.advisor.maxPostRejections && subtasksCreated < ctx.config.ralph.maxSubtasksPerTask) {
           const rem = createBoundarySubtasks(ctx, task.id, [{ title: `Remediation (post-review ${rejections}): ${squash(post.feedback, 100)}`, role: 'escalation' }]);
@@ -2090,7 +2110,11 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
   });
 
   if (ctx.modeScope === 'roadmap') {
-    try { patchRoadmapFile(ctx.paths.roadmap, task.id, 'done'); } catch { /* best effort */ }
+    try {
+      if(patchRoadmapFile(ctx.paths.roadmap,task.id,'done')==='missing')throw new Error('Missing task');
+    }catch(error){
+      addEvent(ctx,{taskId:task.id,type:'warning',level:'warning',message:'Roadmap marker pending reconciliation. '+String(error)});
+    }
   }
   addEvent(ctx, { taskId: task.id, type: 'status', message: `task ${task.id} done${effectiveCommitSha ? ` (${effectiveCommitSha})` : ''}` });
   return {

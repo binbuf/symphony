@@ -105,6 +105,7 @@ export function assertAuxiliaryReadOnly(config: Config, extraRoles: ModelRoleNam
 }
 
 export interface AdvisorSessionResult {
+  sessionId?: string;
   ok: boolean;
   text: string;
   costUsd?: number;
@@ -184,6 +185,7 @@ export async function runAdvisorPreReview(opts: {
         plan ? `Current draft plan (sha256 ${planSha.slice(0, 12)}):\n${plan}` : '',
         `Structured context pack:\n${opts.contextPack}`,
         advisorNote,
+        'Map each change to a criterion, prerequisite, check and rollback. State what must survive and the cheapest observation that would disprove the plan.',
         plan
           ? `Return the complete, implementation-ready plan (or confirm the exact current draft unchanged with \`CONFIRM_DRAFT_SHA: ${planSha.slice(0, 12)}\`). Do not modify files.`
           : 'Draft a concrete, implementation-ready plan against the live codebase and memory. Do not modify files.',
@@ -255,6 +257,7 @@ export async function runAdvisorPreReview(opts: {
       `Structured context pack:\n${opts.contextPack}`,
       `Author's draft plan (sha256 ${planSha.slice(0, 12)}, authorStatus=${authorStatus}):\n${plan}`,
       selectionRubric,
+      'Separate selection and implementation feedback. Name the strongest eligible alternative and untested assumption. Request changes only for material risks.',
       'Return only JSON {"verdict":"APPROVED|NEEDS_CHANGES","feedback":"..."}',
     ].filter(Boolean).join('\n\n');
     const advisorRes = await runControl(opts.runSession, {
@@ -330,7 +333,7 @@ export async function runAdvisorPostReview(opts: {
     `Candidate tree: ${opts.candidateTree}`,
     `Diff (taskBaseSha..candidateTree):\n${opts.diff || '(empty diff)'}`,
     `Deterministic gate evidence:\n${opts.gateEvidence || '(none)'}`,
-    'Check the task contract against this candidate and current observations. Try a counterexample, check for weakened tests and explain missing evidence. Distinguish repairs from strategy changes. Do not modify files.',
+    'Check the task contract against this candidate and current observations. Try a counterexample, check for weakened tests and explain missing evidence. Use NEEDS_CHANGES for a repair. For PIVOT_NEEDED identify the disproven assumption, reusable work, changed prerequisites, expected benefit and rollback point. Do not modify files.',
     'Return only JSON {"verdict":"APPROVED|NEEDS_CHANGES|PIVOT_NEEDED|BLOCKED","feedback":"..."}',
   ].join('\n\n');
   const res = await runControl(opts.runSession, {

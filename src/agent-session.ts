@@ -1,3 +1,4 @@
+import { redact } from './retention.js';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { childEnvironment } from './pilot/environment.js';
@@ -168,6 +169,7 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
   } else if (opts.config.execution.profile !== 'standard') {
     throw new UsageError('Pilot sessions require a recorded workspace');
   }
+  opts={...opts,prompt:redact(opts.prompt)};
   const spec = opts.spec ?? resolveSession(opts.config, {
     role: opts.role,
     cli: opts.cli,
@@ -213,7 +215,7 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
   const taskIdForFake = opts.fixtureTaskId ?? (opts.taskId ? String(opts.taskId) : opts.kind);
 
   // Write the prompt synchronously before launching; sessions keep a byte-faithful audit copy.
-  try { writeFileSync(promptPath, opts.prompt, 'utf8'); } catch { /* best effort */ }
+  try { writeFileSync(promptPath, opts.prompt,{encoding:'utf8',mode:0o600,flag:'wx'}); } catch { /* best effort */ }
 
   const effectiveSpec: SessionSpec = { ...spec, readOnly };
   const providerCommand = provider.buildCommand({
@@ -294,7 +296,7 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
             sessionId: id,
             type: 'stream',
             level: ev.kind === 'error' ? 'error' : 'info',
-            message: eventMessage(ev),
+            message: redact(eventMessage(ev)),
             payload: ev.kind === 'result' ? { kind: ev.kind, ok: ev.ok, subtype: ev.errorSubtype } : undefined,
           });
         } catch { /* event mirroring must never stop streaming */ }
@@ -318,7 +320,7 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
     const resultBlock = parseResultBlock(outcome.result.text || outcome.allText);
     if (sessionIdRow && opts.store) {
       const status = statusFromOutcome(outcome);
-      const summary = resultBlock?.summary || squash(outcome.result.text || outcome.stderrTail || outcome.result.errorSubtype || status, 500);
+      const summary = redact(resultBlock?.summary || squash(outcome.result.text || outcome.stderrTail || outcome.result.errorSubtype || status, 500));
       opts.store.finishSession(id, {
         status,
         summary,

@@ -180,6 +180,8 @@ export interface LimitsConfig {
   maxSubtaskDepth: number;
   nudgeTimeoutMin: number;
   prepareTimeoutMin: number;
+  promptRetentionDays:number;
+  transcriptRetentionDays:number;
   streamRetentionDays: number;
   maxStreamRows: number;
 }
@@ -427,6 +429,7 @@ export const DEFAULTS: Config = {
     maxSubtaskDepth: 2,
     nudgeTimeoutMin: 45,
     prepareTimeoutMin: 60,
+    promptRetentionDays:0,transcriptRetentionDays:0,
     streamRetentionDays: 7,
     maxStreamRows: 100000,
   },
@@ -661,6 +664,7 @@ const limitsSchema = z.strictObject({
   maxSubtaskDepth: nonNegInt.optional(),
   nudgeTimeoutMin: positive.optional(),
   prepareTimeoutMin: positive.optional(),
+  promptRetentionDays:nonNeg.optional(),transcriptRetentionDays:nonNeg.optional(),
   streamRetentionDays: nonNeg.optional(),
   maxStreamRows: nonNegInt.optional(),
 }).prefault({});
@@ -1277,6 +1281,8 @@ export function configToYaml(config: Config): string {
     `  maxSubtaskDepth: ${config.limits.maxSubtaskDepth}`,
     `  nudgeTimeoutMin: ${config.limits.nudgeTimeoutMin}`,
     `  prepareTimeoutMin: ${config.limits.prepareTimeoutMin}`,
+    `  promptRetentionDays: ${config.limits.promptRetentionDays}`,
+    `  transcriptRetentionDays: ${config.limits.transcriptRetentionDays}`,
     `  streamRetentionDays: ${config.limits.streamRetentionDays}`,
     `  maxStreamRows: ${config.limits.maxStreamRows}`,
     `retry:`,

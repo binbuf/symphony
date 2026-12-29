@@ -1,3 +1,4 @@
+import { pruneSessionFiles } from '../retention.js';
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync } from 'node:fs';
 import { confirmTreeExit, terminateWindowsTree } from '../process-tree.js';
 import { spawn, spawnSync } from 'node:child_process';
@@ -284,6 +285,7 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
     if (!goalsDryRun) {
       await reconcileOrphans(store, paths, config, log, lock.recovered?.runId, { replan: opts.flags?.replan === true });
       store.expireStaleControls(runId);
+      pruneSessionFiles(store,paths.runs,taskSet,config.limits);
       store.pruneEvents({ retentionDays: config.limits.streamRetentionDays, maxStreamRows: config.limits.maxStreamRows });
     }
     if(pilot) workspace=activateWorkspace(opts,store);

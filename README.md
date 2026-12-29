@@ -275,6 +275,16 @@ shutdown prevents another attempt.
 pivots) with a cooldown debounce, and otherwise every `intervalMin` (default 60) with a holistic
 read-only principal-engineer digest backed by SQLite.
 
+## Continuity and progress
+
+Use `symphony status --json` or `symphony goals --markdown` to inspect the last recorded assessment, criterion evidence, outstanding decisions and prior approvals. The TUI reads stored observations. A matching revision alone cannot certify delivery. Recheck the candidate receipt before using an output.
+
+For ordinary runs, `symphony steer G01 "Keep the public API" --duration until_resolved` leaves guidance active. The default is `once`. Use `project` with `--global` to retain a project constraint. List steering without message text, then use `symphony steer G01 --resolve ID`. Guidance is scoped to its task set. Share facts across modes explicitly with `symphony memory add --project`. Memory search and export include historical observations. Prompt retrieval filters superseded and retired notes.
+
+Roadmap imports compare human requirements and current dependencies with the previous import. Changed contracts reopen dependent tasks and record prior acceptance in decisions. A competing pivot or deleted task pauses reconciliation. Preserve history while reconciling the human task and dependencies. Missed completion markers are retried at the next import.
+
+Prompt and transcript expiry are separate opt-ins under `limits.promptRetentionDays` and `limits.transcriptRetentionDays`. Zero retains them. Scope is completed session files with exact recorded names in the active run directory. Store evidence and private workspaces separately and preserve them for the lifetime of an approval. Redaction covers common token patterns only. Keep secrets out of briefs, product files and logs and restrict access to controller storage.
+
 ## SQLite memory & context
 
 `.symphony/symphony.db` uses Node's built-in `node:sqlite` in WAL mode with versioned migrations

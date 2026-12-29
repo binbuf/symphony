@@ -1,8 +1,10 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { acceptanceExcludes } from '../acceptance.js';
-import { contractsFor } from '../graph.js';
-import { parseRoadmap, statusFromMarkers } from '../roadmap.js';
+import { digest } from '../pilot/evidence.js';
+import { canonical } from '../goals/contract.js';
+import { contractsFor,validateContracts } from '../graph.js';
+import { parseRoadmap, patchRoadmapFile,statusFromMarkers } from '../roadmap.js';
 import { discoverTasks, parseFrontMatter, type Task } from '../tasks.js';
 import { UsageError } from '../util.js';
 import {
@@ -36,7 +38,7 @@ function extractHumanOverride(task: Task): Record<string, unknown> | null {
   return Object.keys(out).length ? out : null;
 }
 
-function loadAndSyncTasks(ctx: Pick<RoadmapCtx, 'paths' | 'config' | 'store' | 'taskSet'>): { tasks: Task[]; bodies: Map<string, string> } {
+export function loadAndSyncTasks(ctx: Pick<RoadmapCtx, 'paths' | 'store' | 'taskSet'>,dryRun=false): { tasks: Task[]; bodies: Map<string, string>; reopened:Set<string> } {
   const { paths, store, taskSet } = ctx;
   if (!existsSync(paths.roadmap)) {
     throw new UsageError(`${paths.roadmap} is missing (run: symphony init)`, 4);
@@ -52,35 +54,88 @@ function loadAndSyncTasks(ctx: Pick<RoadmapCtx, 'paths' | 'config' | 'store' | '
     }
   }
   const contracts = contractsFor(tasks, bodies);
+  const errors=validateContracts(tasks,contracts);
+  if(errors.length)throw new UsageError(errors.map(e=>e.taskId+' '+e.message).join('; '),4);
+  const markers=new Map<string,'pending'|'done'|'accepted'>();
+  const changed=new Set<string>();
   store.transaction(() => {
-    const newTasks: string[] = [];
-    for (const t of tasks) {
-      const existing = store.getTask(t.id, taskSet);
-      const placeholder = existing?.sort_order === 9999 && existing.title === t.id && !existing.task_file;
-      const bullet = roadmap.bullets.find((b) => b.id === t.id);
-      const markerStatus = bullet ? statusFromMarkers(bullet) : 'pending';
-      const seeded = existing && !placeholder;
-      store.upsertTask({
-        id: t.id,
-        taskSet,
-        modeScope: 'roadmap',
-        origin: 'roadmap',
-        title: t.title,
-        phase: t.phase,
-        sortOrder: seeded ? existing.sort_order : t.order,
-        status: seeded ? existing.status : (markerStatus === 'accepted' || markerStatus === 'done' ? markerStatus : 'pending'),
-        taskFile: t.taskFileRel ?? null,
-        humanOverride: extractHumanOverride(t),
-      });
-      if (!seeded) newTasks.push(t.id);
+    // Roadmap previews historically seed the initial DAG. Preview edits against
+    // existing rows without consuming the revalidation due on the next live run.
+    if(dryRun)store.db.exec('SAVEPOINT roadmap_preview');
+    const merged=new Map(contracts);
+    const imports=store.db.prepare('SELECT * FROM roadmap_imports WHERE task_set=?').all(taskSet);
+    for(const old of imports){
+      if(!contracts.has(String(old.task_id)) && store.getTask(String(old.task_id),taskSet))
+        throw new UsageError('Roadmap conflict. Removed imported task '+old.task_id+' requires explicit reconciliation.',4);
     }
-    for (const id of newTasks) store.setTaskDependencies(taskSet, id, contracts.get(id)?.dependsOn ?? []);
+    for (const t of tasks) {
+      const existing=store.getTask(t.id,taskSet);
+      if(existing?.mode_scope==='goals')throw new UsageError('Task ID conflicts with goals mode '+t.id,4);
+      const seeded=existing && !(existing.sort_order===9999 && existing.title===t.id && !existing.task_file);
+      const marker=roadmap.bullets.find(b=>b.id===t.id);
+      const status=marker?statusFromMarkers(marker):'pending';
+      const deps=contracts.get(t.id)!.dependsOn.slice().sort();
+      const body=canonical({title:t.title,phase:t.phase,meta:t.meta,body:bodies.get(t.id),file:t.taskFileRel,deps,order:t.order});
+      const hash=digest(body);
+      const old=imports.find(i=>i.task_id===t.id);
+      const prior=old ? JSON.parse(String(old.contract)) : undefined;
+      const live=store.getTaskDependencies(taskSet,t.id).sort();
+      const humanEdit=!!old && old.hash!==hash;
+      const pivoted=seeded && (prior ? (canonical(prior.deps)!==canonical(live) || existing.sort_order!==prior.order) : live.length>0);
+      if(humanEdit && pivoted && (canonical(deps)!==canonical(live) || t.order!==existing.sort_order))
+        throw new UsageError('Roadmap conflict for '+t.id+'. Reconcile the applied pivot with the human task before continuing.',4);
+      if(humanEdit && seeded && !['pending','done','accepted','failed','blocked'].includes(existing.status))
+        throw new UsageError('Roadmap conflict on active task '+t.id,4);
+      if(humanEdit)changed.add(t.id);
+      if(pivoted && !humanEdit)merged.set(t.id,{...contracts.get(t.id)!,dependsOn:live});
+      store.upsertTask({
+        id:t.id,taskSet,modeScope:'roadmap',origin:'roadmap',title:t.title,phase:t.phase,
+        sortOrder:seeded && !humanEdit ? existing.sort_order : t.order,
+        status:seeded?existing.status:(status==='accepted'||status==='done'?status:'pending'),
+        taskFile:t.taskFileRel ?? null,humanOverride:extractHumanOverride(t),
+      });
+      if(!old || humanEdit)store.db.prepare('INSERT OR REPLACE INTO roadmap_imports VALUES(?,?,?,?,?)')
+        .run(taskSet,t.id,hash,body,new Date().toISOString());
+    }
+    const conflicts=validateContracts(tasks,merged);
+    if(conflicts.length)throw new UsageError('Stored roadmap dependency deadlock. '+conflicts.map(e=>e.taskId+' '+e.message).join('; '),2);
+    for(const [id,contract] of merged)store.setTaskDependencies(taskSet,id,contract.dependsOn);
+    for(let size=-1;size!==changed.size;){
+      size=changed.size;
+      for(const [id,contract] of merged)if(contract.dependsOn.some(d=>changed.has(d)))changed.add(id);
+    }
+    if(dryRun){
+      if(changed.size)store.db.exec('ROLLBACK TO roadmap_preview');
+      store.db.exec('RELEASE roadmap_preview');
+      return;
+    }
+    for(const t of tasks){
+      const previous=store.getTask(t.id,taskSet)!;
+      if(changed.has(t.id)){
+        if(!['pending','done','accepted','failed','blocked'].includes(previous.status) ||
+          store.listTasks(taskSet).some(c=>c.parent_id===t.id && !['done','accepted','superseded'].includes(c.status)))
+          throw new UsageError('Roadmap conflict. Reconcile active work on '+t.id,4);
+        store.addDecision({taskSet,taskId:t.id,kind:'scope_change',summary:'Revalidate edited task or dependency',
+          rationale:canonical({prior:imports.find(i=>i.task_id===t.id)?.hash,status:previous.status,summary:previous.summary,
+            approved:previous.approved_tree_sha,commit:previous.final_commit_sha,verified:previous.verified_tree_sha})});
+        store.updateTask(t.id,taskSet,{status:'pending',verification_state:'unverified',verified_tree_sha:null,
+          approved_tree_sha:null,final_commit_sha:null,final_commit_tree_sha:null,final_non_protected_tree_sha:null,
+          base_sha:null,pre_task_ref:null,checkpoint_ref:null,implementation_plan:null,branch:null,summary:null,
+          attempts:0,transient_retries:0,timeout_kills:0,post_rejections:0,last_fingerprint:null,stall_repeats:0});
+        markers.set(t.id,'pending');
+      }else if(previous.status==='accepted'||previous.status==='done')markers.set(t.id,previous.status);
+    }
   });
-  return { tasks, bodies };
+  if(!dryRun)for(const [id,status] of markers){
+    const marker=roadmap.bullets.find(b=>b.id===id);
+    if(!marker || statusFromMarkers(marker)===status)continue;
+    if(patchRoadmapFile(paths.roadmap,id,status)==='missing')throw new UsageError('Roadmap changed during reconciliation '+id,4);
+  }
+  return { tasks, bodies, reopened:changed };
 }
 
 function roadmapGoal(ctx: RoadmapCtx): string {
-  const firstLines = ctx.tasks.slice(0, 6).map((t) => `${t.id} ${t.title}`).join('; ');
+  const firstLines = ctx.tasks.map((t) => `${t.id} ${t.title}`).join('; ');
   return `Complete the roadmap for ${basename(ctx.paths.root)}: ${firstLines}. Preserve existing behaviour and deterministic acceptance gates.`;
 }
 
@@ -118,13 +173,13 @@ export async function runRalphLoop(opts: RalphRunOptions): Promise<RalphRunResul
     exclude: acceptanceExcludes(opts.paths),
     protectedPaths: [],
   };
-  const loaded = loadAndSyncTasks(ctx);
+  const loaded = loadAndSyncTasks(ctx,flags.dryRun);
   ctx.tasks = loaded.tasks;
   ctx.taskBodies = loaded.bodies;
   ctx.goal = roadmapGoal(ctx);
 
   if (flags.dryRun) {
-    const pending = ctx.store.listTasks(ctx.taskSet, { modeScope: 'roadmap' }).filter((t) => !['done', 'accepted'].includes(t.status));
+    const pending=ctx.tasks.filter(t=>loaded.reopened.has(t.id) || !['done','accepted'].includes(ctx.store.getTask(t.id,ctx.taskSet)?.status ?? 'pending'));
     opts.log.info(`dry-run: ${pending.length} pending task(s): ${pending.map((t) => t.id).join(', ')}`);
     return { exitCode: 0, status: 'done', processed: 0 };
   }

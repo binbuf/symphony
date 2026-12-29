@@ -367,6 +367,7 @@ export async function executeReviewPass(opts: {
     let resolvedCount = 0;
     for (const key of out.resolvedFindingKeys) {
       if (store.resolveReviewFinding(pass.task_set, pass.pass_kind, key, pass.source_task_id, 'resolved')) {
+        store.retireNotes(pass.task_set,pass.pass_kind+'/'+key);
         resolvedCount += 1;
       }
     }
@@ -374,7 +375,7 @@ export async function executeReviewPass(opts: {
     for (const f of out.newFindings) {
       const up = store.upsertReviewFinding({
         runId: pass.run_id,
-        reviewPassId: pass.id,
+        reviewPassId: pass.id,sessionId:res.sessionId,
         taskSet: pass.task_set,
         cycleNum: pass.cycle_num,
         passKind: pass.pass_kind,
@@ -389,13 +390,16 @@ export async function executeReviewPass(opts: {
         recommendation: f.recommendation,
         status: 'open',
       });
+      const ref=pass.pass_kind+'/'+f.findingKey;
+      store.retireNotes(pass.task_set,ref,'invalidated');
       if (up.created) newCount += 1;
       // Mirror critical/high findings into SQLite knowledge_notes (FTS5 indexed for Ralph Context Packs).
       if (isBlockingSeverity(f.severity, minBlocking)) {
         store.addNote({
           taskSet: pass.task_set,
           taskId: pass.source_task_id,
-          category: pass.pass_kind,
+          category: pass.pass_kind,kind:'blocker',modeScope:'goals',
+          evidenceRef:ref,sessionId:res.sessionId,candidate:pass.reviewed_tree_sha,runId:pass.run_id,
           title: `[${f.severity}] ${f.title}`,
           content: `${f.detail}\nRecommendation: ${f.recommendation}`,
           scopePaths: f.files,
@@ -409,7 +413,7 @@ export async function executeReviewPass(opts: {
     blockingOpenCount = openNow.filter((f) => isBlockingSeverity(f.severity, minBlocking)).length;
 
     store.updateReviewPass(pass.id, {
-      status: 'completed',
+      status: 'completed',session_id:res.sessionId ?? null,
       verdict: out.verdict,
       findings_new: newCount,
       findings_resolved: resolvedCount,

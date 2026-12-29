@@ -248,6 +248,13 @@ export interface SessionRow {
 }
 
 export interface KnowledgeNote {
+  mode_scope: ModeScope | 'project' | null;
+  kind: 'fact'|'hypothesis'|'decision'|'blocker'|'steering';
+  state: 'active'|'resolved'|'invalidated';
+  evidence_ref: string|null;
+  worker_session: string|null;
+  candidate: string|null;
+  run_id: string|null;
   id: number;
   task_set: string;
   task_id: string | null;
@@ -434,6 +441,7 @@ export interface ReviewFindingRow {
 }
 
 export interface SteeringRow {
+  duration: 'once'|'until_resolved'|'project';
   id: number;
   task_set: string;
   task_id: string;
@@ -457,6 +465,13 @@ export interface ControlRow {
 }
 
 export interface AddNoteInput {
+  modeScope?: ModeScope|'project';
+  kind?: KnowledgeNote['kind'];
+  state?: KnowledgeNote['state'];
+  evidenceRef?: string;
+  workerSession?: string;
+  candidate?: string;
+  runId?: string;
   taskSet?: string;
   task_set?: string;
   taskId?: string | null;
@@ -491,6 +506,7 @@ export interface AddDecisionInput {
 }
 
 export interface SearchOptions {
+  modeScope?: ModeScope;
   taskSet?: string;
   taskId?: string;
   limit?: number;
@@ -519,6 +535,13 @@ function hydrateNote(row: Row): KnowledgeNote {
   const scope_paths = typeof row.scope_paths === 'string' ? row.scope_paths : '[]';
   const tags = typeof row.tags === 'string' ? row.tags : '[]';
   const out: KnowledgeNote = {
+    mode_scope: row.mode_scope as KnowledgeNote['mode_scope'],
+    kind: row.kind as KnowledgeNote['kind'],
+    state: row.state as KnowledgeNote['state'],
+    evidence_ref: row.evidence_ref as string|null,
+    worker_session: row.worker_session as string|null,
+    candidate: row.candidate as string|null,
+    run_id: row.run_id as string|null,
     id: Number(row.id),
     task_set: String(row.task_set ?? 'default'),
     task_id: row.task_id === null || row.task_id === undefined ? null : String(row.task_id),
@@ -1321,9 +1344,15 @@ export class SymphonyStore {
     const taskSet = input.taskSet ?? input.task_set ?? 'default';
     const scope = input.scopePaths ?? input.scope_paths ?? [];
     const tags = input.tags ?? [];
+    const task = input.taskId ?? input.task_id;
+    const session = input.sessionId ?? input.session_id;
+    const mode = input.modeScope ?? (task && this.getTask(task,taskSet)?.mode_scope) ??
+      (['stop_rejection','art_pass','code_review'].includes(input.category) ? 'goals' : 'roadmap');
+    const runId = input.runId ?? (session ? this.db.prepare('SELECT run_id FROM sessions WHERE id=? AND task_set=?').get(session,taskSet)?.run_id : null);
     const res = this.db.prepare(`INSERT INTO knowledge_notes
-      (task_set, task_id, session_id, category, title, content, scope_paths, tags, importance, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      (task_set, task_id, session_id, category, title, content, scope_paths, tags, importance, created_at,
+       mode_scope,kind,state,evidence_ref,worker_session,candidate,run_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       taskSet,
       input.taskId ?? input.task_id ?? null,
       input.sessionId ?? input.session_id ?? null,
@@ -1333,7 +1362,8 @@ export class SymphonyStore {
       JSON.stringify(scope),
       JSON.stringify(tags),
       input.importance ?? 2,
-      now,
+      now, mode, input.kind ?? (input.category==='blocker'?'blocker':'fact'), input.state ?? 'active',
+      input.evidenceRef ?? null,input.workerSession ?? null,input.candidate ?? null,runId ?? null,
     );
     return this.getNote(Number(res.lastInsertRowid))!;
   }
@@ -1351,15 +1381,20 @@ export class SymphonyStore {
     this.db.prepare('DELETE FROM knowledge_notes WHERE id = ?').run(id);
   }
 
-  listNotes(opts: { taskSet?: string; taskId?: string; category?: string; includeSuperseded?: boolean; limit?: number } = {}): KnowledgeNote[] {
+  retireNotes(taskSet:string,ref:string,state:'resolved'|'invalidated'='resolved'){
+    this.db.prepare("UPDATE knowledge_notes SET state=? WHERE task_set=? AND evidence_ref=? AND state='active'").run(state,taskSet,ref);
+  }
+
+  listNotes(opts: SearchOptions & {category?:string;latest?:boolean} = {}): KnowledgeNote[] {
     const where: string[] = [];
     const args: SqlValue[] = [];
     if (opts.taskSet) { where.push('task_set = ?'); args.push(opts.taskSet); }
     if (opts.taskId) { where.push('task_id = ?'); args.push(opts.taskId); }
+    if (opts.modeScope) { where.push("state='active' AND mode_scope IN (?, 'project')"); args.push(opts.modeScope); }
     if (opts.category) { where.push('category = ?'); args.push(opts.category); }
     if (!opts.includeSuperseded) where.push('superseded_by IS NULL');
     const sql = `SELECT * FROM knowledge_notes ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-      ORDER BY importance DESC, created_at DESC, id DESC LIMIT ?`;
+      ORDER BY ${opts.latest ? '' : 'importance DESC,'} created_at DESC, id DESC LIMIT ?`;
     args.push(opts.limit ?? 100);
     return (this.db.prepare(sql).all(...args) as Row[]).map(hydrateNote);
   }
@@ -1371,6 +1406,7 @@ export class SymphonyStore {
     const args: SqlValue[] = [match];
     if (opts.taskSet) { where.push('n.task_set = ?'); args.push(opts.taskSet); }
     if (opts.taskId) { where.push('n.task_id = ?'); args.push(opts.taskId); }
+    if (opts.modeScope) { where.push("n.state='active' AND n.mode_scope IN (?, 'project')"); args.push(opts.modeScope); }
     if (!opts.includeSuperseded) where.push('n.superseded_by IS NULL');
     args.push(opts.limit ?? 20);
     const rows = this.db.prepare(`SELECT n.*, bm25(knowledge_fts) AS rank
@@ -2057,14 +2093,14 @@ export class SymphonyStore {
   }
 
   // ── Steering ────────────────────────────────────────────────────────────────
-  addSteering(input: { taskSet?: string; task_set?: string; taskId: string; task_id?: string; author?: string | null; note: string; createdAt?: string; created_at?: string }): SteeringRow {
-    const res = this.db.prepare(`INSERT INTO steering (task_set, task_id, author, note, created_at)
-      VALUES (?, ?, ?, ?, ?)`).run(
+  addSteering(input: { duration?: SteeringRow['duration']; taskSet?: string; task_set?: string; taskId: string; task_id?: string; author?: string | null; note: string; createdAt?: string; created_at?: string }): SteeringRow {
+    const res = this.db.prepare(`INSERT INTO steering (task_set, task_id, author, note, created_at,duration)
+      VALUES (?, ?, ?, ?, ?, ?)`).run(
       input.taskSet ?? input.task_set ?? 'default',
       input.taskId ?? input.task_id ?? '',
       input.author ?? null,
       input.note,
-      input.createdAt ?? input.created_at ?? nowIso(),
+      input.createdAt ?? input.created_at ?? nowIso(),input.duration ?? 'once',
     );
     return this.db.prepare('SELECT * FROM steering WHERE id = ?').get(Number(res.lastInsertRowid)) as unknown as SteeringRow;
   }
@@ -2077,8 +2113,12 @@ export class SymphonyStore {
     return this.db.prepare(sql).all(...args) as unknown as SteeringRow[];
   }
 
+  resolveSteering(taskSet:string,id:number){
+    return this.db.prepare('UPDATE steering SET consumed_at=? WHERE id=? AND task_set=? AND consumed_at IS NULL').run(nowIso(),id,taskSet).changes;
+  }
+
   consumeSteering(ids: number[], at = nowIso()): void {
-    const stmt = this.db.prepare('UPDATE steering SET consumed_at = ? WHERE id = ?');
+    const stmt = this.db.prepare("UPDATE steering SET consumed_at = ? WHERE id = ? AND duration='once' AND consumed_at IS NULL");
     for (const id of ids) stmt.run(at, id);
   }
 

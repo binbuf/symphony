@@ -53,8 +53,8 @@ export function openRunSinks(runsDir: string, base: string): RunSinks {
   const jsonlPath = join(runsDir, `${base}.jsonl`);
   const logPath = join(runsDir, `${base}.log`);
   const promptPath = join(runsDir, `${base}.prompt.md`);
-  const jsonl = createWriteStream(jsonlPath, { flags: 'a' });
-  const log = createWriteStream(logPath, { flags: 'a' });
+  const jsonl = createWriteStream(jsonlPath, { flags: 'a',mode:0o600 });
+  const log = createWriteStream(logPath, { flags: 'a',mode:0o600 });
   // A write stream with no 'error' listener throws an uncaught exception on an async fault (a full
   // disk, a removed directory). The run should survive a logging failure, so swallow it here.
   jsonl.on('error', () => {});

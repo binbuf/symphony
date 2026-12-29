@@ -190,6 +190,60 @@ function writeStandardTaskFixtures(
   writeFakeFixture(dir, `${taskId}.advisor_post.jsonl`, opts.advisorApproved === false ? 'Needs fix.\nVERDICT: NEEDS_CHANGES' : 'Looks good.\nVERDICT: APPROVED');
 }
 
+test('continuity fault injection rolls back handoff, then reopens with original worker checks, steering and lookahead',async()=>{
+  const dir=tempDir('symphony-restart-contract-');
+  writeGoalsRepo(dir,{advisorEnabled:false,codeReviewCadence:'off',artPassCadence:'off'});
+  const paths=resolvePaths(dir);
+  const {config}=loadConfig(paths);
+  const {log}=makeSilentLogger();
+  let store=openStore(paths);
+  const plan={
+    decision:'next_task',rationale:'Missing behavior',
+    goalStatuses:[{id:'G01',status:'unmet',remaining:'greet'},{id:'G02',status:'deferred'}],
+    gaps:[{key:'app',goalIds:['G01'],summary:'No module'}],
+    nextTask:{title:'Add greeting',gapKey:'app',goalIds:['G01'],selectionRationale:'First dependency',
+      suggestedChecks:['unique-restart-check'],verifyProfiles:['unit'],targets:['G01/src_diff'],
+      alternativesDeferred:'Defer polish',hypothesis:'New module exports greet',disproof:'Missing export',
+      specMarkdown:'## Goal\nImplement\n## Scope\nModule\n## Done when\nGreeting works'},
+    lookahead:[{title:'unique-follow-up',goalIds:['G02']}],
+  };
+  writeFakeFixture(dir,'gap_1.gap_analysis.jsonl',JSON.stringify(plan));
+  writeStandardTaskFixtures(dir,'D01',{writePath:'src/app.ts'});
+  const run=(id:string)=>{
+    store.createRun({id,pid:process.pid,mode:'goals'});
+    return runGoalLoop({paths,config,store,runId:id,taskSet:'default',log,flags:{maxTasks:1}});
+  };
+  try{
+    store.addSteering({taskId:'G01',note:'unique-restart-direction'});
+    store.addSteering({taskId:'G02',note:'next-task-only'});
+    store.db.exec("CREATE TEMP TRIGGER interrupt BEFORE INSERT ON goal_handoffs BEGIN SELECT RAISE(ABORT,'fault at handoff'); END;");
+    await assert.rejects(run('fail'),/fault at handoff/);
+    assert.equal(store.listGapAssessments().length,0);
+    assert.equal(store.listTasks().length,0);
+    assert.equal(store.pendingSteering('default').length,2);
+    store.db.exec('DROP TRIGGER interrupt');
+    const original=store.addEvent.bind(store);
+    store.addEvent=(input)=>{if(input.type==='gap_analysis')throw new Error('after durable selection');return original(input);};
+    await assert.rejects(run('committed'),/after durable selection/);
+    store.close();
+    store=openStore(paths);
+    assert.deepEqual(store.pendingSteering('default').map(s=>s.task_id),['G02']);
+    const assessment=store.latestGapAssessment('default')!;
+    assert.equal(assessment.selected_task_id,'D01');
+    assert.ok(assessment.session_id);
+    assert.equal(store.getTask('D01')!.status,'pending');
+    const res=await run('resume');
+    assert.equal(res.status,'paused',res.reason);
+    const sessions=store.listSessions({runId:'resume'});
+    const prompt=(kind:string)=>readFileSync(sessions.find(s=>s.kind===kind)!.prompt_path!,'utf8');
+    assert.match(prompt('execution'),/unique-restart-check/);
+    assert.match(prompt('execution'),/unique-restart-direction/);
+    assert.match(prompt('gap_analysis'),/unique-follow-up/);
+    assert.equal(store.getTask('D01')?.status,'done');
+    assert.equal(store.listTasks().length,1);
+  }finally{store.close();}
+});
+
 // ── 1. Full Multi-Cycle E2E: Gap -> D01 -> Code Review (1 high) -> D02 fix -> Clean -> GOALS_MET -> Stop Audit ──
 test('full multi-cycle goals run: Gap -> D01 -> CodeReview finding -> D02 fix -> Clean -> GOALS_MET -> Stop Audit APPROVED', async () => {
   const dir = tempDir('symphony-goals-e2e-');

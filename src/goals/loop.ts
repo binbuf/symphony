@@ -41,7 +41,8 @@ import { UsageError, atomicWriteSync, ensureDir, nowIso, squash, stamp } from '.
 import { runCheck } from '../pilot/snapshot.js';
 import { dueAudit, recordAudit, resumeStop } from '../pilot/stop.js';
 import { buildDesignManifest, renderDesignContext, resolveEffectiveProtectedPaths, summarizeGoalChanges } from './design.js';
-import { buildGapAnalysisPrompt, runLiveGapAnalysis } from './gap.js';
+import { discardSelection,steeringRevision,gateLedger, inputRevision, planningPolicy, readHandoff, saveHandoff, taskInput, type Ledger, type TaskHandoff } from './continuity.js';
+import { actionKeys,buildGapAnalysisPrompt, runLiveGapAnalysis } from './gap.js';
 import { loadGoalsDoc, type ParsedGoalsDoc } from './parser.js';
 import { enqueuePostTaskReviewsInTx, executeReviewPass, openBlockingFindings } from './review.js';
 import { formatGoalCliFlags, runStopProtocol } from './stop.js';
@@ -50,6 +51,14 @@ import { resolveGoalVerifyPlan } from './verify.js';
 export const GLOBAL_STEERING_KEY = '__global__';
 
 export interface ProgressVector {
+  version?:1;
+  ledger?:Ledger;
+  repeat?:Record<string,number>;
+  noProgress?:number;
+  reviewFixes?:number;
+  keys?:string[];
+  policy?:string;
+  mustIds?: string[];
   goalStatusVector: string;
   goalStatusMap: Record<string, string>;
   mustMetCount: number;
@@ -106,6 +115,7 @@ export function computeProgressVector(
   const goalStatusVector = sortedGoals.map((g) => `${g.id}:${g.status}`).join(',');
   const sortedKeys = [...new Set(blockingKeys)].sort();
   return {
+    mustIds: sortedGoals.filter(g=>g.priority==='must').map(g=>g.id),
     goalStatusVector,
     goalStatusMap,
     mustMetCount,
@@ -149,13 +159,13 @@ export function evaluateProgress(
   const revisitedState = Boolean(opts.visitedStates?.has(stateKey));
 
   // Any drop in mandatory goal satisfaction/rank or net total rank is a regression, not progress.
-  const mustRegressed = next.mustMetCount < prev.mustMetCount || next.mustRankSum < prev.mustRankSum;
+  const mustRegressed = regressedGoals.some(g=>next.mustIds?.includes(g.id)) || next.mustMetCount < prev.mustMetCount || next.mustRankSum < prev.mustRankSum;
   const netRankDropped = next.totalRankSum < prev.totalRankSum;
   // Lateral swap (one goal improved while another regressed with zero net rank gain) is not progress
   // unless blocking findings or passing gates strictly improved without any mandatory regression.
   const lateralGoalSwap = regressedGoals.length > 0 && next.totalRankSum <= prev.totalRankSum && next.mustMetCount <= prev.mustMetCount;
 
-  const hasNonGoalGain = next.openBlockingCount < prev.openBlockingCount || next.passingGatesCount > prev.passingGatesCount;
+  const hasNonGoalGain = !!next.ledger?.added.length || next.openBlockingCount < prev.openBlockingCount || next.passingGatesCount > prev.passingGatesCount;
   const hasNetGoalGain = !mustRegressed && !netRankDropped && !lateralGoalSwap && (
     next.mustMetCount > prev.mustMetCount
     || next.totalMetCount > prev.totalMetCount
@@ -165,7 +175,7 @@ export function evaluateProgress(
 
   // If the entire `(goalStatusVector, openBlockingKeySetHash)` state was already visited in an earlier
   // assessment (flip-flop reclassification), only a brand-new passing gate count can qualify as progress.
-  const improved = !mustRegressed && !netRankDropped && (
+  const improved = !mustRegressed && !netRankDropped && !next.ledger?.lost.length && (
     revisitedState
       ? next.passingGatesCount > prev.passingGatesCount
       : (hasNetGoalGain || hasNonGoalGain)
@@ -345,7 +355,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
       recordAudit(pilot,due.digest,parsed.verdict ?? 'BLOCKED',parsed.feedback);
       if(parsed.verdict==='APPROVED') return resumeStop(pilot,ctx.runId)!;
       if(parsed.verdict!=='NEEDS_WORK') return {status:'error',exitCode:2,processed:0,reason:parsed.feedback};
-      ctx.store.addNote({taskSet:ctx.taskSet,category:'stop_rejection',title:'Stop audit rejected',content:parsed.feedback,importance:3});
+      ctx.store.addNote({modeScope:'goals',runId:ctx.runId,taskSet:ctx.taskSet,category:'stop_rejection',title:'Stop audit rejected',content:parsed.feedback,importance:3});
     }
   }
   const effectiveMaxCycles = goalsDoc.frontMatter.maxCycles ?? ctx.config.goals.maxCycles;
@@ -373,13 +383,12 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
       goalId: g.id,
       rows: ctx.store.pendingSteering(ctx.taskSet, g.id),
     }));
-    const contextPack = buildContextPack({
+    const contextPack = buildContextPack({modeScope:'goals',
       store: ctx.store,
       taskSet: ctx.taskSet,
       budgetChars: ctx.config.context.memoryBudgetChars,
       maxNotes: ctx.config.context.maxNotesPerSession,
       goal: ctx.goal,
-      ...(ctx.config.context.repoMap ? { repoMap: buildRepoMap(ctx.paths.root) } : {}),
     });
     const gapPrompt = buildGapAnalysisPrompt({
       assessmentNum: 1,
@@ -449,6 +458,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
   }
   const budgetState: LoopBudgetState = { processed: 0, consecutiveFailures: 0, budgetCloseSent: false, maxTasks };
 
+  const initialPolicy=planningPolicy(ctx);
   const currentDesignContext = (role: typeof ctx.config.goals.plannerRole) =>
     currentDesignContextFor(activeGoals, role);
 
@@ -609,7 +619,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         if (!restored) {
           throw new UsageError(`--replan could not safely restore ${ut.pre_task_ref} (dirty non-protected code saved at ${saved.ref}); inspect worktree manually`, 4);
         }
-        ctx.store.addNote({
+        ctx.store.addNote({modeScope:'goals',runId:ctx.runId,
           taskSet: ctx.taskSet,
           taskId: ut.id,
           category: 'handoff',
@@ -625,8 +635,15 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     }
 
     // 3. Stale synthesized plan invalidation when requirements changed without --replan.
-    const reqChanged = (ut.planning_goals_sha256 && ut.planning_goals_sha256 !== goalsDoc.sha256)
+    const saved=readHandoff(ctx.store,ut);
+    const reqChanged = (saved && (saved.basis.policy!==initialPolicy ||
+      (ut.status==='pending' && saved.basis.tree!==worktreeRevision(ctx.paths.root,ctx.exclude)?.tree))) ||
+      (ut.planning_goals_sha256 && ut.planning_goals_sha256 !== goalsDoc.sha256)
       || (ut.planning_design_sha256 && ut.planning_design_sha256 !== manifest.sha256);
+    if(saved && ut.status==='pending' && (reqChanged || saved.steeringRevision!==steeringRevision(ctx.store,ctx.taskSet))){
+      discardSelection(ctx.store,saved,'Inputs changed before the first worker session');
+      continue;
+    }
     if (reqChanged) {
       const dirtyNonProt = nonProtectedDirtyFiles(ctx.paths.root, recoveryProtected);
       if (ut.status === 'pending' && dirtyNonProt.length === 0) {
@@ -657,7 +674,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     if (resumeCtrl) return resumeCtrl;
 
     const resumedTask = toDynamicTaskObject(ut);
-    if (ut.spec_markdown) ctx.taskBodies.set(ut.id, ut.spec_markdown);
+    if (ut.spec_markdown) ctx.taskBodies.set(ut.id,saved?taskInput(saved):ut.spec_markdown);
     let verifyPlan;
     try {
       verifyPlan = resolveGoalVerifyPlan(ctx.config, ctx.paths.root, { goalsDoc, verifyProfiles: ut.verifyProfiles });
@@ -668,6 +685,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     const outcome = await runTask(ctx, resumedTask, {
       preReviewMode: ctx.config.goals.preReviewMode,
       verifyPlan,
+      suggestedChecks:saved?.selected.suggestedChecks,
       ...(ut.selection_context ? { selectionContext: ut.selection_context } : {}),
       onFinalizeInTx: (info) => {
         const changed = changedFilesSince(ctx.paths.root, info.baseSha, ctx.exclude);
@@ -706,7 +724,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
   if (revHalt) return revHalt;
 
   // ── Step 0c: Optional Cycle 1 Baseline Verify (non-fatal evidence; refreshed after every task) ──
-  let lastPassingGatesCount = 0;
+
   if (!latestVerifySummary && ctx.config.goals.baselineVerifyOnStart) {
     const basePlan = resolveGoalVerifyPlan(ctx.config, ctx.paths.root, { goalsDoc });
     if (basePlan.baseline.length) {
@@ -715,7 +733,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         const r = await runCheck(ctx.paths, step.command, Math.max(1000, Math.round(step.timeoutMin * 60_000)),
           {exclude:ctx.exclude,scenario:'startup',criterion:step.label});
         if (ctx.paths.pilot && r.code === null) throw new UsageError('Startup verification inconclusive: '+r.output);
-        if (r.ok) lastPassingGatesCount += 1;
+
         lines.push(`[${step.label}] ${step.command}: ${r.ok ? 'pass' : `fail (exit ${r.code ?? 'none'})`}${r.output ? ` — ${squash(r.output, 240)}` : ''}`);
       }
       latestVerifySummary = `Initial baseline verify (before tasks):\n${lines.join('\n')}`;
@@ -730,16 +748,12 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
   let consecutiveStopAttempts = 0;
   let totalStopAttempts = 0;
   let stopRejections = 0;
-  let consecutiveReviewFixCycles = 0;
-  let noProgressStreak = 0;
-  let previousProgress: ProgressVector | undefined;
-  let taskExecutedSinceLastAssessment = false;
-  let lastTaskExecutedInfo: { gapKey: string; goalIds: string[]; role: string } | undefined;
-  const gapRepeatCounts = new Map<string, number>();
-  const visitedProgressStates = new Set<string>();
-  const visitedTrees = new Set<string>();
-  const startTree = worktreeRevision(ctx.paths.root, ctx.exclude)?.tree;
-  if (startTree) visitedTrees.add(startTree);
+  const visitedTrees=new Set<string>();
+  const visitedProgressStates=new Set<string>();
+  let comparison='';
+  let previousProgress:ProgressVector|undefined;
+  let previousTask:string|null=null;
+  let previousOptions='[]';
 
   // Global belt-and-suspenders safety cap on assessments.
   const hardAssessmentCap = effectiveMaxCycles > 0
@@ -756,6 +770,54 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
       return { exitCode: 2, status: 'error', processed: budgetState.processed, reason: `hard assessment ceiling (${hardAssessmentCap}) reached without convergence` };
     }
 
+    const revision=goalsDoc.sha256+'/'+manifest.sha256+'/'+initialPolicy;
+    if(planningPolicy(ctx)!==initialPolicy)throw new UsageError('Settings changed. Reload before planning.',4);
+    if(revision!==comparison){
+      comparison=revision;
+      previousProgress=undefined;
+      previousTask=null;
+      previousOptions='[]';
+      visitedProgressStates.clear();
+      visitedTrees.clear();
+      const history=ctx.store.listGapAssessments({taskSet:ctx.taskSet,limit:10000});
+      let priorStop=true;
+      for(const a of history){
+        if(a.goals_sha256!==goalsDoc.sha256 || a.design_manifest_sha256!==manifest.sha256)break;
+        const progress:ProgressVector|null=JSON.parse(a.progress_vector_json ?? 'null');
+        if(progress?.version!==1 || progress.policy!==initialPolicy)break;
+        if(a.selected_task_id)priorStop=false;
+        if(priorStop && a.decision==='goals_met' && a.stop_audit_verdict!=='APPROVED' && !a.stop_audit_verdict?.includes('SKIPPED')){
+          const oldRun=ctx.store.getRun(a.run_id);
+          if(oldRun?.status==='running'||oldRun?.status==='error'||oldRun?.status==='starting'){
+            consecutiveStopAttempts++;
+            totalStopAttempts++;
+            if(a.stop_audit_verdict==='NEEDS_WORK')stopRejections++;
+          }
+        }
+        if(!previousProgress){
+          previousProgress=progress;
+          previousTask=a.selected_task_id;
+          previousOptions=a.lookahead_json;
+        }
+        visitedProgressStates.add(progressStateKey(progress));
+        if(a.tree_sha)visitedTrees.add(a.tree_sha);
+      }
+    }
+    const planTree=worktreeRevision(ctx.paths.root,ctx.exclude)?.tree;
+    if(!planTree)throw new UsageError('Cannot snapshot planning inputs',4);
+    visitedTrees.add(planTree);
+    const planHead=headSha(ctx.paths.root)??null;
+    const planInputs=inputRevision(ctx.store,ctx.taskSet);
+    const ledger=gateLedger(ctx.store,ctx.taskSet,goalsDoc,manifest.sha256,planTree,previousProgress?.ledger?.verified);
+    const repeats=new Map(Object.entries(previousProgress?.repeat ?? {}));
+    const consecutiveReviewFixCycles=previousProgress?.reviewFixes ?? 0;
+    const parked=new Set([...repeats].filter(([key,count])=>ctx.config.goals.maxSameGapRepeats>0 &&
+      count>ctx.config.goals.maxSameGapRepeats && !ledger.added.includes(key)).map(([key])=>key));
+    const satisfied=new Set(ledger.verified);
+    for(const goal of goalsDoc.goals){
+      const criteria=goal.acceptance?.criteria.filter(c=>c.blocking) ?? [];
+      if(criteria.length && criteria.every(c=>satisfied.has(goal.id+'/'+c.id)))satisfied.add(goal.id);
+    }
     const finalAssessment = (effectiveMaxCycles > 0 && tasksExecuted >= effectiveMaxCycles)
       || (maxTasks > 0 && tasksExecuted >= maxTasks);
 
@@ -768,16 +830,29 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
       rows: ctx.store.pendingSteering(ctx.taskSet, g.id),
     }));
 
-    const contextPack = buildContextPack({
+    const contextPack = buildContextPack({modeScope:'goals',
       store: ctx.store,
       taskSet: ctx.taskSet,
       budgetChars: ctx.config.context.memoryBudgetChars,
       maxNotes: ctx.config.context.maxNotesPerSession,
       goal: ctx.goal,
-      ...(ctx.config.context.repoMap ? { repoMap: buildRepoMap(ctx.paths.root) } : {}),
+
     });
 
+    const rejectedApproaches=new Map<string,string>();
+    for(const t of allGoalTasksNow){
+      if(!t.summary?.startsWith('Strategy rejected'))continue;
+      const h=readHandoff(ctx.store,t);
+      if(h?.selected.approach && h.basis.tree===planTree && h.basis.goals===goalsDoc.sha256 && h.basis.design===manifest.sha256)
+        for(const k of actionKeys(h.selected))rejectedApproaches.set(k,h.selected.approach);
+    }
     const gapPrompt = buildGapAnalysisPrompt({
+      continuity:'## Current evidence, prior options and attempts (controller)\n'+JSON.stringify({
+        ledger,satisfied:[...satisfied],options:JSON.parse(previousOptions),attempts:Object.fromEntries(repeats),
+        parked:[...parked],recentStrategies:allGoalTasksNow.slice(-3).map(t=>{
+          const handoff=readHandoff(ctx.store,t);
+          return [t.id,handoff?.selected.approach,handoff?.selected.hypothesis,handoff?.selected.disproof,t.summary];
+        })}),
       assessmentNum,
       tasksExecuted,
       maxCycles: effectiveMaxCycles,
@@ -808,7 +883,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
       runSession: runner,
       prompt: gapPrompt,
       validationCtx: {
-        activeGoals,
+        activeGoals,rejectedApproaches,knownCriteria:new Set(Object.keys(ledger.receipts)),satisfied,parked,
         allowedVerifyProfiles: Object.keys(ctx.config.verify.profiles),
         openFindingKeys: new Set(openFindings.map((f) => f.finding_key)),
         openFindingKinds: new Map(openFindings.map((f) => [f.finding_key, f.pass_kind])),
@@ -822,10 +897,16 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     const decision = gapRes.response;
     const currentTree = worktreeRevision(ctx.paths.root, ctx.exclude)?.tree ?? null;
     const currentHead = headSha(ctx.paths.root) ?? null;
-
-    // Persist validated 1:1 goal statuses and assessment row atomically (and consume steering).
-    let assessmentRowId = 0;
-    ctx.store.transaction(() => {
+    const docsNow=loadGoalsDoc(ctx.paths.goals,{maxBytes:ctx.config.goals.maxGoalsBytes});
+    if(planningPolicy(ctx)!==initialPolicy)throw new UsageError('Settings changed during planning. Restart with the current policy.',4);
+    if(currentTree!==planTree || currentHead!==planHead || goalsDoc.sha256!==docsNow.sha256 ||
+       manifest.sha256!==buildDesignManifest(ctx.paths,ctx.config,docsNow).sha256){
+      addEvent(ctx,{type:'goals_changed',message:'Discarded stale proposal after project inputs changed'});
+      latestVerifySummary='Prior evidence stale after input change.';
+      continue;
+    }
+    const snapshot=ctx.store.transaction(()=>{
+      if(planInputs!==inputRevision(ctx.store,ctx.taskSet))return;
       for (const gs of decision.goalStatuses) {
         ctx.store.updateGoalStatus(gs.id, ctx.taskSet, {
           status: gs.status,
@@ -834,8 +915,54 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
           lastAssessedCycle: assessmentNum,
         });
       }
+      const blockingKeys=openBlockingFindings(ctx.store,ctx.taskSet,ctx.config).map(f=>f.pass_kind+':'+f.finding_key);
+      const progress:ProgressVector={
+        ...computeProgressVector(ctx.store.listGoals(ctx.taskSet),blockingKeys,ledger.verified.length),
+        version:1,policy:initialPolicy,ledger,noProgress:previousProgress?.noProgress ?? 0,reviewFixes:consecutiveReviewFixCycles,
+      };
+      const last=previousTask?ctx.store.getTask(previousTask,ctx.taskSet):undefined;
+      if(previousProgress){
+        const result=evaluateProgress(previousProgress,progress,{targetGoalIds:last?.goalIds,visitedStates:visitedProgressStates});
+        if(result.regressedGoals.length || ledger.lost.length){
+          const reason=JSON.stringify({goals:result.regressedGoals,lost:ledger.lost});
+          addEvent(ctx,{type:'goal_regression',level:'warning',message:'Regression or lost proof '+reason});
+          ctx.store.addNote({taskSet:ctx.taskSet,modeScope:'goals',kind:'blocker',category:'blocker',title:'Restore lost evidence',
+            runId:ctx.runId,sessionId:gapRes.sessionId,candidate:currentTree,content:reason,importance:3});
+        }
+        if(last && (last.status!=='superseded'||last.summary?.startsWith('Strategy rejected'))){
+          progress.noProgress=result.improved?0:(previousProgress.noProgress ?? 0)+1;
+          for(const key of previousProgress.keys ?? []){
+            if(result.improved && (result.advancedGoals.some(g=>g.id===key) || ledger.added.includes(key) ||
+              (key.startsWith('finding/') && !openFindings.some(f=>'finding/'+f.finding_key===key))))repeats.delete(key);
+          }
+          ctx.store.addDecision({taskSet:ctx.taskSet,taskId:last.id,sessionId:gapRes.sessionId,kind:'prediction',
+            summary:result.improved?'Observed progress':'No net progress',rationale:JSON.stringify({
+              previous:previousProgress.keys,gained:ledger.added,lost:ledger.lost,advanced:result.advancedGoals,next:decision.decision})});
+        }
+      }
+      const next=decision.nextTask;
+      const limits=ctx.config.goals;
+      const keys=next?actionKeys(next):[];
+      const prevRepeats=Math.max(0,...keys.map(k=>repeats.get(k)??0));
+      const fix=next && next.origin!=='goal_gap';
+      let refuse='';
+      if(next && !finalAssessment){
+        if(limits.maxNoProgressCycles>0 && progress.noProgress!>=limits.maxNoProgressCycles)
+          refuse='no_measurable_progress: '+progress.noProgress+' tasks without net gains';
+        else if(fix && limits.maxReviewFixCycles>0 && consecutiveReviewFixCycles>=limits.maxReviewFixCycles)
+          refuse='maxReviewFixCycles reached. Park this branch for triage.';
+        else if(limits.maxSameGapRepeats>0 && prevRepeats>limits.maxSameGapRepeats)
+          refuse='maxSameGapRepeats exceeded for '+keys.join(', ');
+      }
+      const select=next && !refuse && !finalAssessment;
+      if(select){
+        for(const key of keys)repeats.set(key,(repeats.get(key)??0)+1);
+        progress.keys=keys;
+        progress.reviewFixes=fix?consecutiveReviewFixCycles+1:0;
+      }
+      progress.repeat=Object.fromEntries(repeats);
       const row = ctx.store.recordGapAssessment({
-        runId: ctx.runId,
+        runId: ctx.runId,sessionId:gapRes.sessionId,progressVector:progress,
         taskSet: ctx.taskSet,
         assessmentNum,
         tasksExecuted,
@@ -849,11 +976,68 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         gaps: decision.gaps,
         lookahead: decision.lookahead,
       });
-      assessmentRowId = row.id;
-      const consumedIds = [...globalSteerRows.map((r) => r.id), ...goalSteerRows.flatMap((g) => g.rows.map((r) => r.id))];
-      if (consumedIds.length) ctx.store.consumeSteering(consumedIds);
+      const assessmentRowId=row.id;
+      const common={assessmentRowId,progress,refuse};
+      if(!select || !next){
+        if(decision.decision!=='next_task')ctx.store.consumeSteering([...globalSteerRows,...goalSteerRows.flatMap(g=>g.rows)].map(s=>s.id));
+        return {...common,selected:undefined};
+      }
+      const assignedRole=limits.maxSameGapRepeats>0 && prevRepeats>=limits.maxSameGapRepeats ? 'escalation' : next.recommendedRole;
+      const taskId = ctx.store.nextDynamicTaskId(ctx.taskSet);
+      const cycleNum = tasksExecuted + 1;
+      const selectionContext = [
+        `Gap Analysis rationale: ${decision.rationale}`,
+        `Why highest-value next action: ${next.selectionRationale}`,
+        `Alternatives deferred: ${next.alternativesDeferred}`,
+        next.dependencies.length ? `Dependencies: ${next.dependencies.join(', ')}` : '',
+        next.goalIds.length ? `Targeted goals: ${next.goalIds.join(', ')}` : '',
+        next.addressesFindings.length ? `Addressed review findings: ${next.addressesFindings.join(', ')}` : '',
+      ].filter(Boolean).join('\n');
+      const taskRow = ctx.store.upsertTask({
+        id: taskId,
+        taskSet: ctx.taskSet,
+        modeScope: 'goals',
+        origin: next.origin,
+        goalIds: next.goalIds,
+        specMarkdown: next.specMarkdown,
+        selectionContext,
+        verifyProfiles: next.verifyProfiles,
+        cycleNum,
+        gapKey: next.gapKey,
+        planningGoalsSha256: goalsDoc.sha256,
+        planningDesignSha256: manifest.sha256,
+        title: next.title,
+        phase: 'Goals',
+        sortOrder: cycleNum,
+        status: 'pending',
+        assignedRole,
+      });
+      const delivered=[...globalSteerRows,...goalSteerRows.filter(g=>next.goalIds.includes(g.goalId)).flatMap(g=>g.rows)];
+      ctx.store.consumeSteering(delivered.map(s=>s.id));
+      const handoff:TaskHandoff={
+        steeringRevision:steeringRevision(ctx.store,ctx.taskSet),
+        version:1,scope:{set:ctx.taskSet,task:taskId,assessment:assessmentRowId,producer:gapRes.sessionId},
+        basis:{tree:currentTree,head:currentHead,goals:goalsDoc.sha256,design:manifest.sha256,policy:initialPolicy},
+        selected:next,role:assignedRole,requirements:goalsDoc.goals.filter(g=>next.goalIds.includes(g.id))
+          .map(g=>({id:g.id,title:g.title,text:g.description,acceptance:g.acceptance,design:g.designRefs})),
+        nonGoals:goalsDoc.nonGoals,stop:goalsDoc.stopCriteria,evidence:ledger,
+        steering:delivered.map(({id,task_id,note,duration})=>({id,task_id,note,duration})),
+        prior:allGoalTasksNow.filter(t=>t.goalIds.some(id=>next.goalIds.includes(id))).map(t=>t.id),
+        remaining:{slices:ctx.config.ralph.maxSessionsPerTask,tasks:maxTasks>0?maxTasks-tasksExecuted:null},
+      };
+      saveHandoff(ctx.store,handoff);
+      ctx.store.updateGapAssessment(assessmentRowId,{selected_task_id:taskId});
+      return {...common,selected:{taskId,cycleNum,taskRow,selectionContext,assignedRole,handoff}};
     });
-
+    if(!snapshot){
+      addEvent(ctx,{type:'status',message:'Steering, evidence or findings changed during planning. Reassessing.'});
+      continue;
+    }
+    const {assessmentRowId,progress}=snapshot;
+    previousProgress=progress;
+    previousTask=snapshot.selected?.taskId ?? null;
+    previousOptions=JSON.stringify(decision.lookahead);
+    visitedProgressStates.add(progressStateKey(progress));
     activeGoals = ctx.store.listGoals(ctx.taskSet);
     addEvent(ctx, {
       type: 'gap_analysis',
@@ -875,6 +1059,9 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
 
     // ── Branch 2: GOALS_MET -> Multi-Gate Stop Protocol ──────────────────────
     if (decision.decision === 'goals_met') {
+      if((ctx.config.goals.maxStopAttemptsPerRun>0 && totalStopAttempts>=ctx.config.goals.maxStopAttemptsPerRun)
+        ||(ctx.config.goals.maxConsecutiveStopAttempts>0 && consecutiveStopAttempts>=ctx.config.goals.maxConsecutiveStopAttempts))
+        return {exitCode:2,status:'error',processed:budgetState.processed,reason:'Recovered stop attempt limit. New evidence required.'};
       const stopRes = await runStopProtocol({
         ctx,
         runner,
@@ -890,17 +1077,19 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         goalSetBaseSha: goalSetState.base_sha,
         completedTasks: ctx.store.listTasks(ctx.taskSet, { modeScope: 'goals' }).filter((t) => !t.parent_id && ['done', 'accepted'].includes(t.status)),
       });
-      lastPassingGatesCount = Math.max(lastPassingGatesCount, stopRes.passingGatesCount);
+      progress.ledger=gateLedger(ctx.store,ctx.taskSet,goalsDoc,manifest.sha256,currentTree,ledger.verified);
+      progress.passingGatesCount=progress.ledger.verified.length;
       if (stopRes.verifySummary) {
         latestVerifySummary = `After stop verification (assessment #${assessmentNum}, status=${stopRes.verifyStatus}):\n${stopRes.verifySummary}`;
       }
       ctx.store.updateGapAssessment(assessmentRowId, {
-        verify_status: stopRes.verifyStatus,
+        verify_status: stopRes.verifyStatus,progress_vector_json:JSON.stringify(progress),
         ...(stopRes.stopAuditVerdict ? { stop_audit_verdict: stopRes.stopAuditVerdict } : {}),
         ...(stopRes.stopAuditFeedback ? { stop_audit_feedback: stopRes.stopAuditFeedback } : {}),
       });
 
       if (stopRes.outcome === 'approved') {
+        ctx.store.retireNotes(ctx.taskSet,'pending-approval');
         return { exitCode: 0, status: 'done', processed: budgetState.processed, reason: stopRes.reason };
       }
       if (stopRes.outcome === 'halted') {
@@ -944,48 +1133,10 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     }
 
     // ── Branch 3: NEXT_TASK ──────────────────────────────────────────────────
-    // Evaluate Semantic Progress Vector ONLY AFTER the validated Gap Analysis has refreshed `goals`!
-    const blockingKeysNow = openBlockingFindings(ctx.store, ctx.taskSet, ctx.config).map((f) => `${f.pass_kind}:${f.finding_key}`);
-    const currentProgress = computeProgressVector(activeGoals, blockingKeysNow, lastPassingGatesCount);
-    ctx.store.updateGapAssessment(assessmentRowId, { progress_vector_json: JSON.stringify(currentProgress) });
-
-    if (taskExecutedSinceLastAssessment && previousProgress) {
-      const progressEval = evaluateProgress(previousProgress, currentProgress, {
-        targetGoalIds: lastTaskExecutedInfo?.goalIds,
-        visitedStates: visitedProgressStates,
-      });
-      if (progressEval.regressedGoals.length > 0) {
-        const regText = progressEval.regressedGoals.map((g) => `${g.id} (${g.from} -> ${g.to})`).join(', ');
-        addEvent(ctx, { type: 'goal_regression', level: 'warning', message: `Goal regression detected after last task: ${regText}` });
-        ctx.store.addNote({
-          taskSet: ctx.taskSet,
-          category: 'blocker',
-          title: `Goal regression detected at assessment #${assessmentNum}`,
-          content: `Regressed goals: ${regText}. Repair regressions before expanding scope.`,
-          tags: ['regression', ...progressEval.regressedGoals.map((g) => g.id)],
-          importance: 3,
-        });
-      }
-      if (progressEval.revisitedState && !progressEval.improved) {
-        addEvent(ctx, { type: 'warning', level: 'warning', message: `Reclassification returned to previously visited goal state (${currentProgress.goalStatusVector}); stagnation counter not reset` });
-      }
-      if (progressEval.improved) {
-        noProgressStreak = 0;
-        if (lastTaskExecutedInfo && (progressEval.targetImproved || currentProgress.openBlockingCount < previousProgress.openBlockingCount)) {
-          gapRepeatCounts.delete(lastTaskExecutedInfo.gapKey);
-        }
-      } else {
-        noProgressStreak += 1;
-        if (ctx.config.goals.maxNoProgressCycles > 0 && noProgressStreak >= ctx.config.goals.maxNoProgressCycles) {
-          const msg = `no_measurable_progress: ${noProgressStreak} consecutive completed task(s) produced zero net improvement in goals, blocking findings, or passing gates${progressEval.regressedGoals.length ? ` (regressions: ${progressEval.regressedGoals.map((g) => `${g.id}:${g.from}->${g.to}`).join(', ')})` : ''}`;
-          addEvent(ctx, { type: 'blocked', level: 'error', message: msg });
-          return { exitCode: 2, status: 'error', processed: budgetState.processed, reason: msg };
-        }
-      }
+    if(snapshot.refuse){
+      addEvent(ctx,{type:'blocked',level:'error',message:snapshot.refuse});
+      return {exitCode:2,status:'error',processed:budgetState.processed,reason:snapshot.refuse};
     }
-    visitedProgressStates.add(progressStateKey(currentProgress));
-    previousProgress = currentProgress;
-    taskExecutedSinceLastAssessment = false;
 
     // Task execution caps (checked AFTER the mandatory final Gap Assessment!).
     if (effectiveMaxCycles > 0 && tasksExecuted >= effectiveMaxCycles) {
@@ -1000,60 +1151,8 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     }
 
     const next = decision.nextTask!;
-    const isReviewFix = next.origin === 'code_review' || next.origin === 'art_pass';
-    if (isReviewFix && ctx.config.goals.maxReviewFixCycles > 0 && consecutiveReviewFixCycles >= ctx.config.goals.maxReviewFixCycles) {
-      const msg = `maxReviewFixCycles (${ctx.config.goals.maxReviewFixCycles}) reached without advancing a primary goal; parking for human triage`;
-      addEvent(ctx, { type: 'blocked', level: 'error', message: msg });
-      return { exitCode: 2, status: 'error', processed: budgetState.processed, reason: msg };
-    }
-
-    // Same-gap repeat anti-oscillation check (using freshly updated progress).
-    let assignedRole = next.recommendedRole;
-    const prevRepeats = gapRepeatCounts.get(next.gapKey) ?? 0;
-    if (ctx.config.goals.maxSameGapRepeats > 0 && prevRepeats >= ctx.config.goals.maxSameGapRepeats) {
-      if (assignedRole !== 'escalation' && prevRepeats === ctx.config.goals.maxSameGapRepeats) {
-        assignedRole = 'escalation';
-        addEvent(ctx, { type: 'warning', level: 'warning', message: `gap "${next.gapKey}" repeated ${prevRepeats} time(s); escalating role to "escalation"` });
-      } else {
-        const msg = `maxSameGapRepeats (${ctx.config.goals.maxSameGapRepeats}) exceeded for gap "${next.gapKey}" without advancing target goals or findings`;
-        addEvent(ctx, { type: 'blocked', level: 'error', message: msg });
-        return { exitCode: 2, status: 'error', processed: budgetState.processed, reason: msg };
-      }
-    }
-    gapRepeatCounts.set(next.gapKey, prevRepeats + 1);
-
-    // Materialize synthesized task D{nn} in SQLite + gitignored `.symphony/runs/tasks/D{nn}.md`.
-    const taskId = ctx.store.nextDynamicTaskId(ctx.taskSet);
-    const cycleNum = tasksExecuted + 1;
-    const selectionContext = [
-      `Gap Analysis rationale: ${decision.rationale}`,
-      `Why highest-value next action: ${next.selectionRationale}`,
-      `Alternatives deferred: ${next.alternativesDeferred}`,
-      next.dependencies.length ? `Dependencies: ${next.dependencies.join(', ')}` : '',
-      next.goalIds.length ? `Targeted goals: ${next.goalIds.join(', ')}` : '',
-      next.addressesFindings.length ? `Addressed review findings: ${next.addressesFindings.join(', ')}` : '',
-    ].filter(Boolean).join('\n');
-    const taskRow = ctx.store.upsertTask({
-      id: taskId,
-      taskSet: ctx.taskSet,
-      modeScope: 'goals',
-      origin: next.origin,
-      goalIds: next.goalIds,
-      specMarkdown: next.specMarkdown,
-      selectionContext,
-      verifyProfiles: next.verifyProfiles,
-      cycleNum,
-      gapKey: next.gapKey,
-      planningGoalsSha256: goalsDoc.sha256,
-      planningDesignSha256: manifest.sha256,
-      title: next.title,
-      phase: 'Goals',
-      sortOrder: cycleNum,
-      status: 'pending',
-      assignedRole,
-    });
-    ctx.store.updateGapAssessment(assessmentRowId, { selected_task_id: taskId });
-    ctx.taskBodies.set(taskId, next.specMarkdown);
+    const {taskId,taskRow,cycleNum,selectionContext,assignedRole,handoff}=snapshot.selected!;
+    ctx.taskBodies.set(taskId,taskInput(handoff));
     try {
       const archiveDir = join(ctx.paths.runs, 'tasks');
       ensureDir(archiveDir);
@@ -1073,6 +1172,14 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     await slackNotify(ctx, 'taskStart', `Starting ${taskId} — ${next.title}`, [`origin=${next.origin}`, `goals=${next.goalIds.join(',') || '-'}`], taskId);
 
     const treeBeforeTask = worktreeRevision(ctx.paths.root, ctx.exclude)?.tree;
+    const finalDocs=loadGoalsDoc(ctx.paths.goals,{maxBytes:ctx.config.goals.maxGoalsBytes});
+    if(treeBeforeTask!==handoff.basis.tree || planningPolicy(ctx)!==initialPolicy || finalDocs.sha256!==handoff.basis.goals ||
+        buildDesignManifest(ctx.paths,ctx.config,finalDocs).sha256!==handoff.basis.design ||
+        steeringRevision(ctx.store,ctx.taskSet)!==handoff.steeringRevision){
+      discardSelection(ctx.store,handoff,'Inputs changed between selection and dispatch');
+      previousTask=null;
+      continue;
+    }
     const outcome = await runTask(ctx, dynTask, {
       preReviewMode: ctx.config.goals.preReviewMode,
       verifyPlan,
@@ -1110,12 +1217,8 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     // Count ALL executed tasks (done, blocked, failed, plus resumed tasks) toward both maxCycles and maxTasks!
     tasksExecuted = budgetState.processed;
     consecutiveStopAttempts = 0;
-    taskExecutedSinceLastAssessment = true;
-    lastTaskExecutedInfo = { gapKey: next.gapKey, goalIds: next.goalIds, role: assignedRole };
-    consecutiveReviewFixCycles = isReviewFix ? consecutiveReviewFixCycles + 1 : 0;
-
     if (outcome.kind === 'done') {
-      if (verifyPlan.all.length > 0) lastPassingGatesCount = Math.max(lastPassingGatesCount, verifyPlan.baseline.length);
+
 
       // Immediate post-commit visited-tree oscillation detection (A -> B -> A revert).
       // A clean/no-op task (`landedTree === treeBeforeTask`) is not an A->B->A revert; unproductive

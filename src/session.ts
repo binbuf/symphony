@@ -1,3 +1,4 @@
+import { redact } from './retention.js';
 import { confirmTreeExit, terminateWindowsTree } from './process-tree.js';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createInterface } from 'node:readline';
@@ -110,7 +111,7 @@ export function startSession(o: SessionOpts): Session {
     };
     const line = `${fmtTime()} [error] could not start provider: ${spawnError}`;
     if (o.live !== false) process.stdout.write(`${line}\n`);
-    o.sinks.log.write(`${line}\n`);
+    o.sinks.log.write(redact(`${line}\n`));
     return { done: Promise.resolve(outcome), kill: () => {} };
   }
   const pid = child.pid;
@@ -183,7 +184,7 @@ export function startSession(o: SessionOpts): Session {
       if (live) process.stdout.write(`${ts} ${live}\n`);
     }
     const full = renderEvent(ev, { maxChars: o.logMaxChars, color: false, multiline: true });
-    if (full) o.sinks.log.write(`${ts} ${full}\n`);
+    if (full) o.sinks.log.write(redact(`${ts} ${full}\n`));
     try { o.onEvent?.(ev); } catch { /* observers must not break streaming */ }
   };
 
@@ -201,7 +202,7 @@ export function startSession(o: SessionOpts): Session {
     if (!rlOut) return;
     for await (const line of rlOut) {
       resetIdle();
-      try { o.sinks.jsonl.write(`${line}\n`); } catch { /* logging must never stop the read */ }
+      try { o.sinks.jsonl.write(redact(`${line}\n`)); } catch { /* logging must never stop the read */ }
       if (!line.trim()) continue;
       // A provider parser or renderer that throws on one malformed line must not stop reading: the
       // child would block on a full stdout pipe and the session would hang until the wall timeout.

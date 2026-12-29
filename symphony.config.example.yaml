@@ -169,6 +169,8 @@ limits:
   maxSubtaskDepth: 2
   nudgeTimeoutMin: 45
   prepareTimeoutMin: 60
+  promptRetentionDays: 0       # Opt in to expiry of completed session prompts
+  transcriptRetentionDays: 0   # Completed log and NDJSON files only
   streamRetentionDays: 7
   maxStreamRows: 100000
 

@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { progressView,progressMarkdown,progressSummary } from './progress.js';
 import { basename, join } from 'node:path';
 import { acceptanceExcludes, appendApproval, completeApprovalEvidence, criterionEvidenceHash, parseAcceptanceSpec, readApprovals, readGateResults } from './acceptance.js';
 import { DEFAULTS, type CliOverrides, type Config } from './config.js';
@@ -189,10 +190,11 @@ function detectDisplayMode(paths: Paths, config: Config, cli: CliOverrides | und
   }
 }
 
-export function statusCommand(paths: Paths, config: Config, log: Logger, json: boolean, activeSet?: string, opts: { cli?: CliOverrides } = {}): number {
+export function statusCommand(paths: Paths, config: Config, log: Logger, json: boolean, activeSet?: string, opts: { cli?: CliOverrides;markdown?:boolean } = {}): number {
   const taskSet = activeSet ?? 'default';
   const data = withStore(paths, (store) => {
-    const run = store.latestRun();
+    const latest=store.db.prepare('SELECT id FROM runs WHERE task_set=? ORDER BY started_at DESC,rowid DESC LIMIT 1').get(taskSet);
+    const run=latest?store.getRun(String(latest.id)):undefined;
     const displayMode = detectDisplayMode(paths, config, opts.cli, activeSet, run?.mode);
     const rows = store.listTasks(taskSet, { modeScope: displayMode });
     const byId = new Map(rows.map((r) => [r.id, r]));
@@ -213,7 +215,7 @@ export function statusCommand(paths: Paths, config: Config, log: Logger, json: b
     const goalState = displayMode === 'goals' ? store.getGoalSetState(taskSet) : undefined;
     return {
       run,
-      displayMode,
+      displayMode,progress:progressView(store,taskSet,displayMode,{paths,config}),
       rows,
       byId,
       roleCosts: Object.fromEntries(roleCosts),
@@ -228,6 +230,8 @@ export function statusCommand(paths: Paths, config: Config, log: Logger, json: b
     };
   });
 
+  if(opts.markdown){log.plain(progressMarkdown(data.progress));return 0;}
+  if(!json)log.plain(progressSummary(data.progress));
   const unmeteredNote = data.unmeteredSessions > 0
     ? ` (+${data.unmeteredSessions} unmetered session${data.unmeteredSessions === 1 ? '' : 's'}${data.totalTokens > 0 ? `, ${data.totalTokens} tok` : ''})`
     : (data.totalTokens > 0 ? ` (${data.totalTokens} tok)` : '');
@@ -238,7 +242,7 @@ export function statusCommand(paths: Paths, config: Config, log: Logger, json: b
         root: paths.root,
         mode: 'goals',
         set: activeSet ?? null,
-        run: data.run ?? null,
+        run: data.run ?? null,progress:data.progress,
         goalState: data.goalState ?? null,
         goals: data.goals,
         latestAssessment: data.latestAssessment ?? null,
@@ -290,7 +294,7 @@ export function statusCommand(paths: Paths, config: Config, log: Logger, json: b
       root: paths.root,
       mode: 'roadmap',
       set: activeSet ?? null,
-      run: data.run ?? null,
+      run: data.run ?? null,progress:data.progress,
       tasks: tasks.map((t) => ({ ...t, state: data.byId.get(t.id) ?? null })),
       roleCosts: data.roleCosts,
       usage: { sessions: data.sessionCount, unmeteredSessions: data.unmeteredSessions, totalTokens: data.totalTokens },
@@ -325,7 +329,7 @@ export function goalsCommand(
   paths: Paths,
   config: Config,
   log: Logger,
-  opts: { json?: boolean; findings?: boolean; taskSet?: string } = {},
+  opts: { json?: boolean; markdown?:boolean;findings?: boolean; taskSet?: string } = {},
 ): number {
   const taskSet = opts.taskSet ?? 'default';
   const data = withStore(paths, (store) => {
@@ -336,9 +340,11 @@ export function goalsCommand(
     const findings = opts.findings
       ? store.listReviewFindings({ taskSet, limit: 200 })
       : store.listReviewFindings({ taskSet, status: 'open', limit: 200 });
-    return { state, goals, assessments, reviewPasses, findings };
+    return { state, goals, assessments, reviewPasses, findings, progress:progressView(store,taskSet,'goals',{paths,config}) };
   });
 
+  if(opts.markdown){log.plain(progressMarkdown(data.progress));return 0;}
+  if(!opts.json)log.plain(progressSummary(data.progress));
   // If no run has populated SQLite yet but GOALS.md exists on disk, show a live parsed preview.
   let parsedGoals: ReturnType<typeof loadGoalsDoc> | undefined;
   if (!data.goals.length && existsSync(paths.goals)) {
@@ -349,7 +355,7 @@ export function goalsCommand(
     log.plain(JSON.stringify({
       root: paths.root,
       taskSet,
-      goalsFile: rel(paths.root, paths.goals),
+      goalsFile: rel(paths.root, paths.goals),progress:data.progress,
       state: data.state ?? null,
       goals: data.goals.length
         ? data.goals
@@ -659,7 +665,7 @@ export function attentionCommand(paths: Paths, log: Logger, json: boolean, taskS
   return 0;
 }
 
-export function steerCommand(paths: Paths, rawId: string, message: string | undefined, opts: { by?: string; global?: boolean; log: Logger; taskSet?: string }): number {
+export function steerCommand(paths: Paths, rawId: string, message: string | undefined, opts: { duration?:string; resolve?:string; by?: string; global?: boolean; log: Logger; taskSet?: string }): number {
   const { log } = opts;
   const taskSet = opts.taskSet ?? 'default';
 
@@ -686,14 +692,23 @@ export function steerCommand(paths: Paths, rawId: string, message: string | unde
       }
     }
 
+    if(opts.resolve!==undefined){
+      const id=Number(opts.resolve);
+      if(message || !store.pendingSteering(taskSet,targetId).some(x=>x.id===id) || !store.resolveSteering(taskSet,id))
+        throw new UsageError('Resolve a pending steering ID for this target without additional text',4);
+      log.info('Resolved steering #'+id);
+      return 0;
+    }
     if (!message?.trim()) {
       const pending = store.pendingSteering(taskSet, targetId);
       if (!pending.length) { log.info(`${targetId}: no pending steering`); return 0; }
       log.plain(`pending steering for ${targetId}:`);
-      for (const m of pending) log.plain(`  ${m.created_at}${m.author ? ` · ${m.author}` : ''}: ${m.note.split('\n')[0]}`);
+      for (const m of pending) log.plain(`  #${m.id} ${m.duration} ${m.created_at}${m.author ? ` · ${m.author}` : ''}: ${m.note.split('\n')[0]}`);
       return 0;
     }
-    store.addSteering({ taskSet, taskId: targetId, author: opts.by ?? null, note: message });
+    const duration=opts.duration ?? 'once';
+    if(duration!=='once' && duration!=='until_resolved' && duration!=='project')throw new UsageError('Invalid steering duration',4);
+    store.addSteering({ taskSet,duration,taskId:targetId, author: opts.by ?? null, note: message });
     log.info(`queued steering for ${targetId} in ${rel(paths.root, paths.db)} (picked up at the next session boundary)`);
     return 0;
   });
@@ -791,6 +806,7 @@ Before execution, the plan should already answer the decisions that are expensiv
 }
 
 export interface MemoryCommandOptions {
+  modeScope?:'project'|'roadmap'|'goals';
   json?: boolean;
   task?: string;
   path?: string;
@@ -851,7 +867,7 @@ export function memoryCommand(paths: Paths, action: string | undefined, position
         if (!category || !title || !content) {
           throw new UsageError('memory add: give --category, --title and --content (or positionals: <category> <title> <content...>)');
         }
-        const note = store.addNote({
+        const note = store.addNote({modeScope:opts.modeScope,
           taskSet,
           taskId: opts.task ? canonicalId(opts.task) ?? opts.task : null,
           category,

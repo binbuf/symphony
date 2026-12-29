@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useApp, useInput, useStdout } from 'ink';
 import type { Paths } from '../paths.js';
 import { readDaemonLock } from '../daemon/lock.js';
+import { progressView,progressSummary } from '../progress.js';
 import type { EventRow, GapAssessmentRow, GoalRow, ReviewFindingRow, ReviewPassRow, RunRow, SymphonyStore, TaskRow } from '../store/index.js';
 import { fmtCost, fmtDuration, fmtTime, squash } from '../util.js';
 
@@ -78,6 +79,7 @@ export function App(props: AppProps): React.ReactElement {
   const { exit } = useApp();
   const { stdout } = useStdout();
   const [run, setRun] = useState<RunRow | undefined>(initial?.run);
+  const [progress,setProgress]=useState('');
   const [tasks, setTasks] = useState<TaskRow[]>(initial?.tasks ?? []);
   const [events, setEvents] = useState<EventRow[]>(initial?.events ?? []);
   const [goals, setGoals] = useState<GoalRow[]>(initial?.goals ?? []);
@@ -115,6 +117,7 @@ export function App(props: AppProps): React.ReactElement {
       setRun(r);
       const modeScope = r.mode === 'goals' ? 'goals' : 'roadmap';
       setTasks(s.listTasks(r.task_set, { modeScope }));
+      setProgress(progressSummary(progressView(s,r.task_set,modeScope)));
       if (modeScope === 'goals') {
         setGoals(s.listGoals(r.task_set));
         setReviewPasses(s.listReviewPasses({ taskSet: r.task_set, limit: 20 }));
@@ -244,6 +247,7 @@ export function App(props: AppProps): React.ReactElement {
     <Box flexDirection="column">
       <Box borderStyle="single" paddingX={1} flexDirection="column">
         <Text bold>Symphony v2{isGoalsMode ? ' [GOALS]' : ''} · {project} (run {run?.id ?? 'none'} · pid {run?.pid ?? '-'} · {(run?.status ?? 'offline').toUpperCase()} · {fmtDuration(elapsed)} · {fmtCost(run?.total_cost_usd ?? 0)})</Text>
+        {progress ? <Text dimColor>{progress}</Text> : null}
         {isGoalsMode ? (
           <Text color="green">
             Goals: must {mustMet}/{mustGoals.length}{shouldGoals.length ? ` · should ${shouldMet}/${shouldGoals.length}` : ''} · CodeRev: {codeRevSummary} · ArtPass: {artPassSummary} · Findings: {openFindings.length} · [g] Details

@@ -534,6 +534,34 @@ CREATE TABLE operator_decisions (
   consumed_at INTEGER NOT NULL
 );
 ` },
+  { version:15, name:'continuity', sql:`
+ALTER TABLE steering ADD COLUMN duration TEXT NOT NULL DEFAULT 'once'
+  CHECK(duration IN ('once','until_resolved','project'));
+ALTER TABLE knowledge_notes ADD COLUMN mode_scope TEXT CHECK(mode_scope IN ('goals','roadmap','project'));
+ALTER TABLE knowledge_notes ADD COLUMN kind TEXT NOT NULL DEFAULT 'fact'
+  CHECK(kind IN ('fact','hypothesis','decision','blocker','steering'));
+ALTER TABLE knowledge_notes ADD COLUMN state TEXT NOT NULL DEFAULT 'active'
+  CHECK(state IN ('active','resolved','invalidated'));
+ALTER TABLE knowledge_notes ADD COLUMN evidence_ref TEXT;
+ALTER TABLE knowledge_notes ADD COLUMN worker_session TEXT;
+ALTER TABLE knowledge_notes ADD COLUMN candidate TEXT;
+ALTER TABLE knowledge_notes ADD COLUMN run_id TEXT;
+UPDATE knowledge_notes SET mode_scope=(SELECT mode_scope FROM tasks t
+  WHERE t.task_set=knowledge_notes.task_set AND t.id=knowledge_notes.task_id);
+CREATE INDEX active_memory ON knowledge_notes(task_set,category,state,id DESC);
+CREATE INDEX memory_reference ON knowledge_notes(task_set,evidence_ref);
+CREATE TABLE goal_handoffs (
+  assessment_id INTEGER PRIMARY KEY REFERENCES gap_assessments(id) ON DELETE CASCADE,
+  task_set TEXT NOT NULL, task_id TEXT NOT NULL, body TEXT NOT NULL, hash TEXT NOT NULL,
+  UNIQUE(task_set,task_id)
+);
+CREATE TRIGGER immutable_handoff BEFORE UPDATE ON goal_handoffs
+BEGIN SELECT RAISE(ABORT,'task handoff is immutable'); END;
+CREATE TABLE roadmap_imports (
+  task_set TEXT NOT NULL, task_id TEXT NOT NULL, hash TEXT NOT NULL,
+  contract TEXT NOT NULL, imported_at TEXT NOT NULL, PRIMARY KEY(task_set,task_id)
+);
+` },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

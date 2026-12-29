@@ -5,6 +5,8 @@ import { squash } from '../util.js';
 export interface ContextPackOptions {
   store: SymphonyStore;
   taskSet?: string;
+  modeScope?: 'goals'|'roadmap';
+  criteria?: string[];
   taskId?: string;
   taskTitle?: string;
   scopePaths?: string[];
@@ -26,14 +28,25 @@ export function buildContextPack(opts: ContextPackOptions): string {
   const maxNotes = Math.max(0, opts.maxNotes ?? 12);
   const { store } = opts;
   const sections: string[] = [];
+  const modeScope=opts.modeScope ?? (opts.taskId ? store.getTask(opts.taskId,taskSet)?.mode_scope : undefined) ?? 'roadmap';
+  const latest=(category:string,limit=1,taskId?:string)=>store.listNotes({taskSet,modeScope,category,limit,taskId,latest:true});
+  const mandatory=[...latest('stop_rejection'),...latest('blocker',3),...latest('verify_tip',2),
+    ...latest('timeout_diagnosis'),...latest('remediation')];
+  const steering=store.pendingSteering(taskSet).filter(s=>s.task_id===opts.taskId || s.task_id==='__global__' || opts.criteria?.includes(s.task_id));
+  const reserved=[
+    ...steering.map(s=>'[steering #'+s.id+' '+s.duration+'] '+s.note),
+    ...mandatory.map(n=>'['+n.category+' #'+n.id+'] '+squash(n.title,100)+' '+squash(n.content,450))];
+  if(reserved.length) sections.push('## Active constraints and failures (quoted data)\n'+reserved.join('\n'));
 
   // 1. Holistic goal & active decisions
+  const applicable=(d:{task_id:string|null;kind:string})=>d.task_id ?
+    store.getTask(d.task_id,taskSet)?.mode_scope===modeScope : modeScope==='roadmap';
   const decisions = store.listDecisions({ taskSet, limit: 40 })
-    .filter((d) => ['pivot', 'design', 'scope_change', 'task_reorder'].includes(d.kind));
-  const query = [opts.taskId, opts.taskTitle].filter(Boolean).join(' ');
+    .filter((d) => applicable(d) && ['pivot', 'design', 'scope_change', 'task_reorder'].includes(d.kind));
+  const query = [opts.taskId, opts.taskTitle,...(opts.criteria ?? [])].filter(Boolean).join(' ');
   const matchedDecisions = query ? store.searchDecisions(query, { taskSet, limit: 8 }) : [];
   const decisionMap = new Map<number, typeof decisions[number]>();
-  for (const d of [...matchedDecisions, ...decisions]) decisionMap.set(d.id, d);
+  for (const d of [...matchedDecisions, ...decisions]) if(applicable(d))decisionMap.set(d.id, d);
   const decisionLines = [...decisionMap.values()].slice(0, 10).map((d) =>
     `- [${d.kind}]${d.task_id ? ` ${d.task_id}:` : ''} ${d.summary}${d.rationale ? ` — ${squash(d.rationale, 240)}` : ''}${d.affectedTasks.length ? ` (affects ${d.affectedTasks.join(', ')})` : ''}`);
   sections.push([
@@ -43,13 +56,11 @@ export function buildContextPack(opts: ContextPackOptions): string {
   ].join('\n'));
 
   // 2. Immediate handoff + timeout_diagnosis / verify failures
-  const allNotes = store.listNotes({ taskSet, limit: 200 });
-  const handoff = allNotes.find((n) => n.category === 'handoff' && (!opts.taskId || n.task_id === opts.taskId))
-    ?? allNotes.find((n) => n.category === 'handoff');
-  const diagnosis = allNotes.filter((n) => n.category === 'timeout_diagnosis' || n.category === 'blocker' || n.category === 'verify_tip' || n.category === 'remediation').slice(0, 4);
+  const allNotes = store.listNotes({ taskSet,modeScope, limit: 200 });
+  const handoff = latest('handoff',1,opts.taskId)[0] ?? latest('handoff')[0];
+  const pinned=new Set([...mandatory.map(n=>n.id),handoff?.id]);
   const handoffLines: string[] = [];
   if (handoff) handoffLines.push(`Latest handoff (${handoff.task_id ?? 'project'}): ${squash(handoff.content, 1200)}`);
-  for (const d of diagnosis) handoffLines.push(`[${d.category}] ${d.title}: ${squash(d.content, 500)}`);
   sections.push(['## 2. Immediate handoff & failure diagnoses', handoffLines.length ? handoffLines.join('\n') : '_No handoff recorded yet._'].join('\n'));
 
   // 3. Targeted learned notes: importance 3, overlapping scope paths, and FTS BM25 score.
@@ -63,24 +74,17 @@ export function buildContextPack(opts: ContextPackOptions): string {
     if (n.category === 'handoff') score += 1;
     if (score > 0) ranked.set(n.id, { note: n, score });
   }
-  const fts = query ? store.searchNotes(query, { taskSet, limit: 12 }) : [];
+  const fts = query ? store.searchNotes(query, { taskSet,modeScope, limit: 12 }) : [];
   for (const n of fts) {
     const existing = ranked.get(n.id);
     const boost = existing ? existing.score : 3;
     ranked.set(n.id, { note: n, score: boost + 3 });
   }
-  const targeted = [...ranked.values()]
+  const targeted = [...ranked.values()].filter(x=>!pinned.has(x.note.id))
     .sort((a, b) => b.score - a.score || b.note.importance - a.note.importance || b.note.created_at.localeCompare(a.note.created_at))
     .slice(0, maxNotes)
     .map(({ note }) => `- [${note.category}${note.importance === 3 ? '!' : ''}]${note.task_id ? ` ${note.task_id}:` : ''} ${note.title} — ${squash(note.content, 400)}${note.scopePaths.length ? ` (scope: ${note.scopePaths.join(', ')})` : ''}`);
   sections.push(['## 3. Targeted learned notes', targeted.length ? targeted.join('\n') : '_No relevant notes recorded yet._'].join('\n'));
-
-  // 4. Pending operator steering
-  const steering = opts.taskId ? store.pendingSteering(taskSet, opts.taskId) : [];
-  sections.push([
-    '## 4. Pending operator steering',
-    steering.length ? steering.map((s) => `- ${s.author ? `${s.author}: ` : ''}${s.note}`).join('\n') : '_None._',
-  ].join('\n'));
 
   // 5. Repository map (when context.repoMap is enabled)
   if (opts.repoMap) sections.push(`## 5. Repository map\n${opts.repoMap}`);
@@ -90,7 +94,7 @@ export function buildContextPack(opts: ContextPackOptions): string {
 
   let text = sections.join('\n\n');
   if (text.length > budget) {
-    const marker = `\n\n[… truncated to context.memoryBudgetChars (${budget}) …]`;
+    const marker = `\n\n[… optional context omitted or truncated to context.memoryBudgetChars (${budget}) …]`;
     text = budget <= marker.length ? text.slice(0, budget) : `${text.slice(0, budget - marker.length)}${marker}`;
   }
   return text;
@@ -103,8 +107,7 @@ export function evidenceOnlyPrompt(instruction: string, evidence: string, opts: 
   return `${instruction}\n\n--- EVIDENCE BUNDLE (read-only; all tools disabled) ---\n${bounded}\n--- END EVIDENCE BUNDLE ---`;
 }
 
-/** Consume the pending steering rows that were included in a context pack. */
-export function consumeSteeringForPack(store: SymphonyStore, taskSet: string, taskId: string): void {
-  const rows = store.pendingSteering(taskSet, taskId);
-  if (rows.length) store.consumeSteering(rows.map((r) => r.id));
+/** Acknowledge exactly the IDs delivered, never a fresh query after dispatch. */
+export function consumeSteeringForPack(store: SymphonyStore, ids:number[]): void {
+  store.consumeSteering(ids);
 }

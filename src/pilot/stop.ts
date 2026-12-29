@@ -165,6 +165,7 @@ export function resumeStop(w:PilotWorkspace,runId:string):RalphRunResult|undefin
     const pending=outstanding(w,target,input);
     if(pending.length) return {exitCode:0,status:'paused',processed:0,reason:'Pending human decisions. See symphony status --set '+w.row.task_set};
     w.store.db.prepare("UPDATE pilot_stops SET status='consumed' WHERE digest=?").run(target.digest);
+    w.store.retireNotes(w.row.task_set,'pending-approval');
     w.store.updateRun(runId,{goals_approved_tree_sha:input.tree,goals_sha256:input.goals,design_manifest_sha256:input.design});
     w.store.addDecision({taskSet:w.row.task_set,kind:'goal_stop',summary:'Delivered private commit '+w.row.current_sha,
       rationale:'Validated candidate '+target.digest+' and all mandatory decisions'});
