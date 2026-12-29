@@ -121,6 +121,20 @@ Set `execution.profile` to `trusted_local`, create a new named goals set, choose
 
 Repeat any custom `--config`, `--goals`, provider and budget overrides consistently. A changed contract, protected input, policy or toolchain requires reconciliation. The controller keeps SQLite and logs in the owner checkout. By default durable files live under `~/.symphony/workspaces/<repo-hash>/<workspace-id>/`. Preserve the private branch, frozen inputs, checks and digest-addressed evidence for review. No automatic cleanup or owner-branch update takes place.
 
+### Windows isolated fixture pilot
+
+Set `execution.profile` to `windows_appcontainer` for the same workflow on Windows x64 with Node 24 and the .NET Framework 4 compiler. Use the built distribution from a trusted location. The trusted controller owns the checkout, Git installation and settings, configuration, evaluator code, registry, evidence and SQLite database. Start with a reviewed baseline without secrets, hooks, submodules or Git attributes. Keep both `SYMPHONY_FAKE_FIXTURES` and `SYMPHONY_OPERATOR_KEYS` at absolute paths outside the project and workspace roots.
+
+Workers replay external fixtures in fresh capability-free AppContainers. Only successful declared regular-file writes are copied into the private worktree. Shell and delete tools are disabled. Candidate commands must be `node relative-script.cjs` or `node relative-script.js`. Checks run on staged product files with a separate writable directory per process. The CSV and greet evaluators run their predicates in the controller. Each invocation has a one-process, 512 MiB Job Object and restricted Node permissions. Missing isolation prevents dispatch. This backend has no live model route, browser, native extensions, package installation or visual inspection. It has no disk quota. Use a dedicated test machine and review evidence independently before relying on it for hostile workloads.
+
+The registry is a JSON object mapping named operators to Ed25519 public keys in PEM SPKI format. Each registered key may ratify a contract. Each human gate additionally requires its named approver. The registry bytes are bound to the contract. Keep private keys and signing software on a separate trusted device. Review the output of `contract check` or `status` before signing.
+
+1. Create a JSON object called `payload` with string fields `repo` (the printed repository hash), `taskSet`, `purpose`, `workspace`, `digest`, `scope`, `criterion`, `principal`, and `nonce` (16 random bytes in lowercase hex). Add integer `issued` and `expires` UTC epoch milliseconds with a positive validity window of at most 15 minutes.
+2. For ratification use `ratify`, `unbound`, the checked digest, `contract`, and `v1` for purpose, workspace, digest, scope and criterion respectively. For approval use `approve`, the workspace ID, candidate digest, goal ID (or `__goals_global__`) and criterion ID from status.
+3. Sign the UTF-8 bytes of `JSON.stringify(["symphony.operator.v1",repo,taskSet,purpose,workspace,digest,scope,criterion,principal,issued,expires,nonce])`. Return a JSON object containing `payload` and the padded base64 `signature`. Add `--by PRINCIPAL --decision-file ABSOLUTE_PATH` to the corresponding ratify or approval command. Use a fresh nonce for every decision.
+
+The [signed Windows example](test/hardened-pilot.test.ts) uses disposable keys to exercise the entire exchange. A signature authorizes only that decision. Publication, deployment and spending remain separate.
+
 ## Always-headless daemon & attach-only TUI
 
 Every run is a detached headless daemon with an atomic single-checkout lock

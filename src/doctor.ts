@@ -57,7 +57,7 @@ export function runDoctor(i: DoctorInput): Check[] {
   const checks: Check[] = [];
   const add = (name: string, level: Check['level'], detail: string) => checks.push({ name, level, detail });
   const { config, paths } = i;
-  const pilot = config.execution.profile === 'trusted_local';
+  const pilot = config.execution.profile !== 'standard';
   if (!pilot && i.taskSet) {
     try { assertStandardExecution(paths, config, i.taskSet); }
     catch (e) { return [{ name: 'profile', level: 'fail', detail: (e as Error).message }]; }

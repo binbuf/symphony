@@ -1,6 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { childEnvironment } from './pilot/environment.js';
+import { isolatedWorker } from './pilot/worker.js';
 import type { Config, ModelRoleName, SessionSpec } from './config.js';
 import { resolveSession } from './config.js';
 import type { Logger, RunSinks } from './logger.js';
@@ -160,9 +161,11 @@ function eventMessage(ev: NormalizedEvent): string {
  */
 export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHandle {
   if (opts.paths.pilot) {
+    if(opts.config.execution.profile==='windows_appcontainer' && !opts.paths.pilot.isolated)
+      throw new UsageError('An isolated session cannot use the host runtime',4);
     opts.paths.pilot.assertCurrent();
     if (opts.cwd && opts.cwd !== opts.paths.root) throw new UsageError('Pilot sessions require the private worktree');
-  } else if (opts.config.execution.profile === 'trusted_local') {
+  } else if (opts.config.execution.profile !== 'standard') {
     throw new UsageError('Pilot sessions require a recorded workspace');
   }
   const spec = opts.spec ?? resolveSession(opts.config, {
@@ -261,11 +264,13 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
   }
 
   let spawnedPid: number | undefined;
+  const isolated=pilot?.isolated ? isolatedWorker(pilot,join(pilot.layout.checks,'w-'+id.slice(-16)),providerCommand,
+    budget!.deadline((opts.timeoutMin ?? effectiveSpec.timeoutMin)*60000),readOnly) : undefined;
   const session = startSession({
-    replacementEnv,
-    spec: providerCommand,
+    replacementEnv:isolated?.env ?? replacementEnv,
+    spec: isolated?.spec ?? providerCommand,
     provider,
-    cwd,
+    cwd:isolated?.cwd ?? cwd,
     timeoutMs: budget ? budget.deadline((opts.timeoutMin ?? effectiveSpec.timeoutMin) * 60000)
       : Math.max(50, Math.round((opts.timeoutMin ?? effectiveSpec.timeoutMin) * 60_000)),
     idleTimeoutMs: readOnly ? 0 : (opts.config.timeoutCheck.enabled ? 0 : Math.max(50, Math.round(opts.config.timeoutCheck.idleFallbackMin * 60_000))),
@@ -355,6 +360,11 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
       }
     }
     budget?.settle(id, outcome.costUsd);
+    if(isolated){
+      const clean=outcome.exitCode===0 && !outcome.timedOut && !outcome.stalled && !outcome.interrupted;
+      isolated.finish(clean && outcome.result.ok);
+      if(!clean) throw new UsageError('Isolated worker did not complete cleanly',4);
+    }
     pilot?.assertCurrent();
     const logUsage = outcome.costUsd !== undefined
       ? ` · $${outcome.costUsd.toFixed(4)}`

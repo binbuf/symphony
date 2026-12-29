@@ -11,7 +11,7 @@ const HOOK_TIMEOUT_MS = 120_000;
  * The event is passed through the environment so hooks stay integration-agnostic.
  */
 export function fireHook(config: Config, name: HookName, vars: Record<string, string>, warn: (m: string) => void): void {
-  if (config.execution.profile === 'trusted_local') return;
+  if (config.execution.profile !== 'standard') return;
   const command = config.hooks?.[name];
   if (!command) return;
   try {

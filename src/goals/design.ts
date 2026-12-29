@@ -60,7 +60,7 @@ function walkDesignFiles(absTarget: string, root: string, out: Map<string, strin
 export function resolveProtectedPaths(paths: Paths, config: Config, goalsDoc?: ParsedGoalsDoc): string[] {
   const raw: string[] = [
     rel(paths.root, paths.goals),
-    ...(config.execution.profile === 'trusted_local' ? [rel(paths.root, join(dirname(paths.goals), 'GOALS.contract.json'))] : []),
+    ...(config.execution.profile !== 'standard' ? [rel(paths.root, join(dirname(paths.goals), 'GOALS.contract.json'))] : []),
     rel(paths.root, paths.designDir),
     ...config.goals.designDocs,
     ...(goalsDoc?.frontMatter.designDocs ?? []),

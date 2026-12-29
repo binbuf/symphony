@@ -524,6 +524,16 @@ CREATE TABLE pilot_decisions (
   PRIMARY KEY(digest,scope,criterion)
 );
 ` },
+  { version:14, name:'operator-decisions',sql:`
+CREATE TABLE operator_decisions (
+  nonce TEXT PRIMARY KEY NOT NULL,
+  key_id TEXT NOT NULL,
+  target TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  consumed_at INTEGER NOT NULL
+);
+` },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

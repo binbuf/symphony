@@ -10,6 +10,7 @@ import { usage } from './budget.js';
 import { digest,readBlob,saveBlob } from './evidence.js';
 import { runCheck,verifyAttempts,trees } from './snapshot.js';
 import type { PilotWorkspace } from './workspace.js';
+import { verifyOperatorFile } from './operator.js';
 
 function requireStop(value:unknown,message:string):asserts value {
   if(!value) throw new UsageError('Pilot stop: '+message,4);
@@ -133,13 +134,15 @@ function outstanding(w:PilotWorkspace,target:Target,input:RecordInput){
     .get(target.digest,p.scopeId,p.criterionId,p.approver ?? ''));
 }
 
-export function pilotDecision(w:PilotWorkspace,sha?:string,scope?:string,criterion?:string,by?:string){
+export function pilotDecision(w:PilotWorkspace,sha?:string,scope?:string,criterion?:string,by?:string,file?:string){
   w.store.transaction(()=>{
     const target=current(w);
     requireStop(target?.status==='pending_human' && sha===target.digest,'supply the current candidate --digest');
     const input=validate(w,target);
     const item=outstanding(w,target,input).find(p=>p.scopeId===scope && p.criterionId===criterion);
     requireStop(item && by && item.approver===by,'unknown, already approved, or incorrect --by identity');
+    if(w.isolated) verifyOperatorFile(w.controller,w.store,{repo:w.row.repo_hash,taskSet:w.row.task_set,purpose:'approve',
+      workspace:w.row.id,digest:sha,scope:item.scopeId,criterion:item.criterionId,principal:by},w.row.contract_revision!,file);
     w.store.db.prepare('INSERT INTO pilot_decisions VALUES(?,?,?,?,?)').run(sha,item.scopeId,item.criterionId,by,nowIso());
   });
 }
@@ -178,7 +181,7 @@ export function pilotStatus(w:PilotWorkspace,config:Config,cli:CliOverrides){
     'timeout-min':cli.timeoutMin,role:cli.role,'model-provider':cli.modelProvider,'max-tasks':cli.maxTasks,'max-iterations':cli.maxIterations})
     .filter(([,v])=>v!==undefined).map(([k,v])=>'--'+k+' '+JSON.stringify(v))].join(' ');
   const lines=['Private branch '+row.branch+' at '+row.current_sha,'Workspace '+row.id+' · '+row.worktree_path,
-    'Contract '+row.contract_revision,'Evidence '+w.layout.evidence,
+    'Contract '+row.contract_revision,'Repository '+row.repo_hash,'Evidence '+w.layout.evidence,
     'Remaining sessions '+(config.limits.maxSessionsPerRun-used.sessions)+', active ms '+Math.max(0,config.limits.maxMinutesPerRun*60000-row.active_elapsed_ms)+
       ', calendar expiry '+(row.expires_at ?? 'none'), 'Usage '+JSON.stringify(used)];
   if(target){
@@ -191,7 +194,8 @@ export function pilotStatus(w:PilotWorkspace,config:Config,cli:CliOverrides){
     }
     if(target.status==='pending_human') for(const p of outstanding(w,target,input)){
       const scope=p.scopeId==='__goals_global__'?'--global':p.scopeId;
-      lines.push(p.text,'symphony approve '+scope+' '+p.criterionId+' --by '+JSON.stringify(p.approver)+' --digest '+target.digest+' '+flags);
+      lines.push(p.text,'symphony approve '+scope+' '+p.criterionId+' --by '+JSON.stringify(p.approver)+' --digest '+target.digest+' '+flags+
+        (w.isolated?' --decision-file ABSOLUTE_PATH':''));
     }
   }else{
     const failures=w.store.db.prepare("SELECT scenario,criterion,status FROM pilot_attempts WHERE workspace_id=? AND status!='passed' ORDER BY rowid DESC LIMIT 8").all(row.id);

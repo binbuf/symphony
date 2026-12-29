@@ -11,11 +11,13 @@ import type { Provider } from '../providers/types.js';
 import { inspectTaskSet } from '../store/index.js';
 import { resolveBinary, UsageError } from '../util.js';
 import { assertPilotSet, inspectRepository, validExpiry } from './identity.js';
+import { assertPassiveGit,isolationBinding } from './windows.js';
+import { operatorKeys } from './operator.js';
 
 export const PILOT_NOTICE = 'trusted_local is inspection only without a ratified contract. Use contract check --set NAME first.';
 
 export function assertStandardExecution(paths: Paths, config: Config, set = 'default'): void {
-  if (config.execution.profile === 'trusted_local') throw new UsageError(PILOT_NOTICE);
+  if (config.execution.profile !== 'standard') throw new UsageError(PILOT_NOTICE);
   assertControllerRoot(paths);
   if (set === 'default') return; // reserved by the schema, no pilot can own this set
   if (inspectTaskSet(paths, set).workspace) throw new UsageError('Task set ' + set + ' is bound to a trusted_local workspace');
@@ -39,6 +41,17 @@ export function pilotChecks(paths: Paths, config: Config, mode: string, set = ''
   const fail = (detail: string) => checks.push({ name: 'pilot', level: 'fail', detail });
   const ok = (name: string, detail: string) => checks.push({ name, level: 'ok', detail });
   const { limits, goals } = config;
+  if(config.execution.profile==='windows_appcontainer'){
+    checks[0].detail='Windows AppContainer required for workers and candidate code. No host fallback.';
+    try {
+      isolationBinding();
+      assertPassiveGit(paths.root);
+      const registry=operatorKeys(paths);
+      ok('operator','Ed25519 registry '+registry.hash+'. No private key required by this process.');
+    }catch(e){fail((e as Error).message);}
+    if(!config.verify.command || !/^node [a-zA-Z0-9_./-]+\.c?js$/.test(config.verify.command))
+      fail('Windows isolation requires verify.command: node <relative-script.js>');
+  }
   if (cli.budgetUsd !== undefined && (!Number.isFinite(cli.budgetUsd) || cli.budgetUsd <= 0)) fail('--budget must be finite and positive');
   if (mode !== 'goals') fail('trusted_local requires goals mode');
   if (cli.baseline !== undefined || cli.replan) fail('Cannot use --baseline or --replan with trusted_local');

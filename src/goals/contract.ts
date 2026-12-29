@@ -11,6 +11,8 @@ import { digest, readRegular } from '../pilot/evidence.js';
 import { assertPilotSet, durableDirectory, inspectRepository } from '../pilot/identity.js';
 import { pilotChecks, routeChecks } from '../pilot/profile.js';
 import { toolchain } from '../pilot/snapshot.js';
+import { operatorKeys,verifyOperatorFile } from '../pilot/operator.js';
+import { assertPassiveGit,isolationBinding } from '../pilot/windows.js';
 import { openStore, type SymphonyStore } from '../store/index.js';
 import { UsageError } from '../util.js';
 import { buildDesignManifest } from './design.js';
@@ -99,6 +101,7 @@ export function canonical(value:unknown):string {
 }
 
 export interface ContractRequest {
+  principal?:string; decisionFile?:string;
   paths:Paths; config:Config; cli:CliOverrides; taskSet:string; configPath?:string;
 }
 
@@ -116,12 +119,18 @@ function manifest(req:ContractRequest,store:SymphonyStore) {
     ...design.entries.map(e=>e.relPath), ...contract.references])].sort();
   const blobs = files.map(name=>({name,bytes:readRegular(paths.root,name)}));
   const workspace = store.getWorkspace(taskSet);
+  if(config.execution.profile==='windows_appcontainer'){
+    assertPassiveGit(paths.root);
+    const {keys}=operatorKeys(paths);
+    for(const s of contract.scenarios) requireContract(Object.hasOwn(keys,s.owner),'unregistered owner '+s.owner);
+  }
   const binding = {version:1,taskSet,repo:repo.repoHash,owner:repo.ownerRoot,root:repo.workspacesDir,
+    ...(config.execution.profile==='windows_appcontainer'?{isolation:isolationBinding(),keys:operatorKeys(paths).hash}:{}),
     base:workspace?.base_sha ?? repo.baseSha,goals:rel(paths.root,paths.goals),design:design.sha256,
     files:blobs.map(b=>({name:b.name,sha:digest(b.bytes)})),checks,
     policy:digest(canonical({config,cli,env:['ROLE','PROVIDER','MODEL','MODEL_PROVIDER','VARIANT'].map(k=>process.env['SYMPHONY_'+k])})),
     configFile:req.configPath?digest(readFileSync(req.configPath)):null,
-    routes,limits:config.limits,toolchain:toolchain(),environment:'private-node-v1',evaluator:'git-blobs-v1'};
+    routes,limits:config.limits,toolchain:toolchain(),environment:config.execution.profile==='windows_appcontainer'?'appcontainer-v1':'private-node-v1',evaluator:'git-blobs-v1'};
   return {contract,repo,binding,blobs};
 }
 
@@ -151,7 +160,7 @@ export function checkedContract(req:ContractRequest,store:SymphonyStore,hash:str
 export async function contractCommand(req:ContractRequest,action:string,hash:string|undefined,print:(s:string)=>void){
   const {paths,config,taskSet,cli} = req;
   assertPilotSet(taskSet);
-  requireContract(config.execution.profile==='trusted_local','requires trusted_local');
+  requireContract(config.execution.profile !== 'standard','requires trusted_local');
   requireContract(action==='check'?!hash:action==='ratify' && /^[0-9a-f]{64}$/.test(hash ?? ''),'use check or ratify --digest <digest>');
   const errors = pilotChecks(paths,config,'goals',taskSet,cli).filter(c=>c.level==='fail');
   requireContract(!errors.length,errors.map(e=>e.detail).join(', '));
@@ -165,6 +174,11 @@ export async function contractCommand(req:ContractRequest,action:string,hash:str
       if(action==='ratify'){
         store.transaction(()=>{
           checkedContract(req,store,hash!,false);
+          if(config.execution.profile==='windows_appcontainer'){
+            const repo=inspectRepository(paths);
+            verifyOperatorFile(paths,store,{repo:repo.repoHash,taskSet,purpose:'ratify',workspace:'unbound',
+              scope:'contract',criterion:'v1',digest:hash!,principal:req.principal ?? ''},hash!,req.decisionFile);
+          }
           store.db.prepare('INSERT OR IGNORE INTO pilot_ratifications(digest,task_set,ratified_at) VALUES(?,?,?)')
             .run(hash!,taskSet,new Date().toISOString());
         });
@@ -174,7 +188,7 @@ export async function contractCommand(req:ContractRequest,action:string,hash:str
       const m = manifest(req,store);
       const root = calibrationRoot(m.repo.repositoryDir);
       const controls = [];
-      for(const id of m.contract.ids) controls.push(await calibrate(root,id));
+      for(const id of m.contract.ids) controls.push(await calibrate(root,id,config.execution.profile==='windows_appcontainer'));
       const body = canonical({binding:m.binding,controls});
       const revision = digest(body);
       frozen(join(m.repo.repositoryDir,'contracts',revision),m.blobs,true);
@@ -189,6 +203,7 @@ export async function contractCommand(req:ContractRequest,action:string,hash:str
       for(const r of m.binding.routes) print(r.detail);
       print('Non-goals '+JSON.stringify(m.contract.nonGoals)+'\nLimits '+JSON.stringify(m.binding.limits));
       print('Private worktree only. Review omissions and non-goals before authorizing. No integration or release.');
+      print('Repository '+m.repo.repoHash);
       print('Checked digest '+revision);
       return 0;
     } finally {store.close();}

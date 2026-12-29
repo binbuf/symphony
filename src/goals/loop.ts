@@ -287,13 +287,15 @@ function toDynamicTaskObject(row: TaskRow): Task {
 export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult> {
   const flags = opts.flags ?? {};
   const pilot = opts.paths.pilot;
-  if (pilot || opts.config.execution.profile === 'trusted_local' || opts.store.getRun(opts.runId)?.workspace_id) {
-    if (!pilot || opts.config.execution.profile !== 'trusted_local' || opts.config.git.checkpointMode !== 'ref' ||
+  if (pilot || opts.config.execution.profile !== 'standard' || opts.store.getRun(opts.runId)?.workspace_id) {
+    if (!pilot || opts.config.execution.profile === 'standard' || opts.config.git.checkpointMode !== 'ref' ||
         pilot.row.id !== opts.store.getRun(opts.runId)?.workspace_id || pilot.row.task_set !== opts.taskSet ||
         pilot.paths !== opts.paths || flags.baseline !== undefined || flags.replan) {
       throw new UsageError('Missing or mismatched pilot workspace context');
     }
     pilot.assertCurrent();
+    if(opts.config.execution.profile==='windows_appcontainer' && (!pilot.isolated || !pilot.authorized))
+      throw new UsageError('Missing isolated workspace authorization',4);
     if (pilot.row.pending_task && !opts.store.getTask(pilot.row.pending_task, opts.taskSet)?.finalizing_tree_sha) {
       throw new UsageError('Incomplete pilot finalization intent');
     }

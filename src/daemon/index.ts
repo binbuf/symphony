@@ -231,7 +231,7 @@ function newRunId(): string {
 /** The headless daemon engine: atomic lock -> crash recovery -> Ralph loop -> clean SQLite shutdown. */
 export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
   const { paths, config, log } = opts;
-  const pilot = config.execution.profile==='trusted_local';
+  const pilot = config.execution.profile !== 'standard';
   if(pilot) {
     requireRegistry(paths);
     if(opts.flags?.dryRun || opts.flags?.baseline!==undefined || opts.flags?.replan) throw new UsageError('Unsafe pilot execution flags',4);
@@ -448,6 +448,7 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
         return 3;
       }
       if (e instanceof UsageError) {
+        if(workspace) log.error(e.message);
         store.updateRun(runId, { status: 'error', halt_category: 'preflight', halt_reason: e.message, ended_at: nowIso(), exit_code: e.exitCode });
         store.addEvent({ runId, taskSet, type: 'error', level: 'error', message: e.message });
         return e.exitCode;
@@ -523,7 +524,7 @@ export interface PreflightOptions {
 
 export function runPreflight(opts: PreflightOptions): void {
   const { paths, config, cli } = opts;
-  if(config.execution.profile==='trusted_local') {pilotPreflight(opts); return;}
+  if(config.execution.profile !== 'standard') {pilotPreflight(opts); return;}
   assertStandardExecution(paths, config, opts.taskSet);
   if (!opts.skipGit) {
     if (!gitAvailable()) throw new UsageError('git not found on PATH', 4);
@@ -771,7 +772,7 @@ export async function runCommand(opts: RunCliOptions): Promise<number> {
     return runDaemon({ paths, config, cli: opts.cli, flags: opts.flags, runId, taskSet: opts.taskSet, log, foreground: true });
   }
   const res = await spawnDaemon({ paths, cliEntry: opts.cliEntry, childArgs: opts.childArgs, runId, log,
-    ...(config.execution.profile==='trusted_local'?{ackTimeoutMs:30000}:{}) });
+    ...(config.execution.profile !== 'standard'?{ackTimeoutMs:30000}:{}) });
   if (opts.wait) {
     return waitForRun(paths, res.runId, { log });
   }

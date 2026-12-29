@@ -113,7 +113,7 @@ export function adapterBinding(id:AdapterId){
     inputs:[false,true].map(hidden=>digest(JSON.stringify(adapterInputs(id,hidden)))),...adapters[id]};
 }
 
-export async function calibrate(root:string,id:AdapterId) {
+export async function calibrate(root:string,id:AdapterId,isolated=false) {
   const results:Outcome[]=[];
   for(const negative of [false,true]){
     const dir=join(root,randomUUID());
@@ -127,7 +127,10 @@ export async function calibrate(root:string,id:AdapterId) {
       ...Object.entries(adapterInputs(id,false)).map(([key,v]):[string,string]=>[join(out,key),v])]);
     for(const [file,text] of inputs) writeFileSync(file,text,{flag:'wx'});
     env.SYMPHONY_OUTPUT_DIR=out;
-    const result = await runVerify(product,adapterCommand,15000,undefined,{replacementEnv:env});
+    const result = isolated
+      ? await (await import('./isolated-check.js')).isolatedCheck({home:dir,product,output:out,command:adapterCommand,
+          criterion:id,timeoutMs:15000,onSpawn:()=>{}})
+      : await runVerify(product,adapterCommand,15000,undefined,{replacementEnv:env});
     for(const [file,text] of inputs) if(readFileSync(file,'utf8')!==text) throw new Error('Calibration input drift');
     if(result.shutdownError) throw new Error('Calibration shutdown could not be confirmed');
     results.push({code:result.code,output:result.output});

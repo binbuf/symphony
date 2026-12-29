@@ -92,7 +92,7 @@ export type ArtPassCadence = 'on_ui_touch' | 'every_task' | 'periodic' | 'before
 export type FindingSeverity = 'critical' | 'high' | 'medium' | 'low';
 
 export interface ExecutionConfig {
-  profile: 'standard' | 'trusted_local';
+  profile: 'standard' | 'trusted_local' | 'windows_appcontainer';
   mode: ExecutionMode;
   autoApprove: boolean;
   onBlocked: 'stop' | 'continue';
@@ -575,7 +575,7 @@ const executionModeEnum = z.enum(['roadmap', 'goals', 'auto']);
 const severityEnum = z.enum(['critical', 'high', 'medium', 'low']);
 
 const executionSchema = z.strictObject({
-  profile: z.enum(['standard', 'trusted_local']).optional(),
+  profile: z.enum(['standard', 'trusted_local','windows_appcontainer']).optional(),
   mode: executionModeEnum.optional(),
   autoApprove: z.boolean().optional(),
   onBlocked: z.enum(['stop', 'continue']).optional(),
@@ -1143,7 +1143,7 @@ export function loadConfig(paths: Paths, cli: CliOverrides = {}, env: NodeJS.Pro
   config.slack.events = { ...DEFAULTS.slack.events, ...(parsed.slack.events as Partial<SlackEvents> | undefined) };
   // The brief and v1 migration also emit taskSets[].docs. Never inspect the
   // default package when the operator explicitly selected another pilot root.
-  if (config.execution.profile === 'trusted_local') {
+  if (config.execution.profile !== 'standard') {
     for (const set of config.taskSets) {
       if (set.docs === undefined) continue;
       if (!set.docs.trim() || (set.paths?.docs !== undefined && set.paths.docs !== set.docs)) {

@@ -7,6 +7,7 @@ import type { Paths } from '../paths.js';
 import { runVerify, type VerifyResult } from '../verify.js';
 import type { PilotWorkspace } from './workspace.js';
 import { childEnvironment } from './environment.js';
+import { isolatedCheck } from './isolated-check.js';
 import { admitFile, digest, localFile, readBlob, readRegular, saveBlob } from './evidence.js';
 
 export interface CheckScope {
@@ -103,7 +104,7 @@ function materialize(root:string,tree:string,dir:string) {
 function identity(w:PilotWorkspace) {
   const row = w.row;
   return {workspace:row.id,set:row.task_set,base:row.base_sha,requirements:digest(row.projection_json!),
-    contract:row.contract_revision,toolchain:toolchain(),environment:'private-node-v1',evaluator:'git-blobs-v1'};
+    contract:row.contract_revision,toolchain:toolchain(),environment:w.isolated?'appcontainer-v1':'private-node-v1',evaluator:'git-blobs-v1'};
 }
 
 export function verifyAttempt(w:PilotWorkspace,id:string) {
@@ -180,10 +181,12 @@ export async function runCheck(paths:Paths,command:string,timeoutMs:number,scope
     }
     env.SYMPHONY_OUTPUT_DIR = output;
     validate();
-    const result = await runVerify(product,command,budget.deadline(timeoutMs),undefined,{
-      replacementEnv:env,signal:scope.signal,
-      onSpawn:pid=>{db.prepare('UPDATE pilot_attempts SET pid=? WHERE id=?').run(pid,id);},
-    });
+    const onSpawn=(pid:number)=>{db.prepare('UPDATE pilot_attempts SET pid=? WHERE id=?').run(pid,id);};
+    if(w.isolated && scope.visual) throw new Error('Visual inspection is unavailable in this isolated runtime');
+    const result=w.isolated
+      ? await isolatedCheck({home,product,output,command,criterion:scope.criterion,
+          timeoutMs:budget.deadline(timeoutMs),signal:scope.signal,onSpawn})
+      : await runVerify(product,command,budget.deadline(timeoutMs),undefined,{replacementEnv:env,signal:scope.signal,onSpawn});
     shutdownError = result.shutdownError;
     if(shutdownError) throw new Error('Cannot confirm check shutdown: '+shutdownError);
     budget.heartbeat();

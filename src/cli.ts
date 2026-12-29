@@ -145,6 +145,7 @@ export async function main(argv: string[]): Promise<number> {
       mode: { type: 'string' },
       goals: { type: 'string' },
       digest: { type: 'string' },
+      'decision-file': { type:'string' },
       baseline: { type: 'string' },
       replan: { type: 'boolean' },
       global: { type: 'boolean' },
@@ -257,22 +258,22 @@ export async function main(argv: string[]): Promise<number> {
     const paths = resolvePaths(v.root, effectiveOverrides(cfg, v.set, base.config, v.goals));
     const log = createLogger(undefined);
     const targetMode = v.mode === 'goals' ? 'goals' : v.mode === 'roadmap' ? 'roadmap'
-      : (cfg.execution.mode === 'goals' || cfg.execution.profile==='trusted_local' ? 'goals' : 'roadmap');
+      : (cfg.execution.mode === 'goals' || cfg.execution.profile !== 'standard' ? 'goals' : 'roadmap');
     return cmd === 'init'
       ? initCommand(paths, log, { design: cfg.context.designDocs, mode: targetMode })
-      : briefCommand(paths, log, { design: cfg.context.designDocs, mode: targetMode, pilot:cfg.execution.profile==='trusted_local' });
+      : briefCommand(paths, log, { design: cfg.context.designDocs, mode: targetMode, pilot:cfg.execution.profile !== 'standard' });
   }
 
   const base = resolvePaths(v.root);
   const loaded = loadConfig(base, cli);
   const { config, warnings: cfgWarnings, fileExists: cfgExists, configPath } = loaded;
   const paths = resolvePaths(v.root, effectiveOverrides(config, v.set, base.config, v.goals));
-  const pilot = config.execution.profile === 'trusted_local';
+  const pilot = config.execution.profile !== 'standard';
   if (cmd==='contract') {
     if(positionals.length!==2 || resolveExecutionMode(paths,config,{cli,taskSet:v.set})!=='goals')
       throw new UsageError('Use contract check or contract ratify in goals mode',4);
     const {contractCommand} = await import('./goals/contract.js');
-    return contractCommand({paths,config,cli,taskSet:v.set ?? '',configPath},positionals[1],v.digest,
+    return contractCommand({paths,config,cli,taskSet:v.set ?? '',configPath,principal:v.by,decisionFile:v['decision-file']},positionals[1],v.digest,
       line=>process.stdout.write(line+'\n'));
   }
   if (pilot && cmd === 'run' && v['dry-run']) cmd = 'doctor';
@@ -283,7 +284,7 @@ export async function main(argv: string[]): Promise<number> {
     const {pilotDecision,pilotStatus}=await import('./pilot/stop.js');
     return withPilot({paths,config,cli,taskSet:v.set},w=>{
       if(cmd==='approve') pilotDecision(w,v.digest,v.global?'__goals_global__':positionals[1],
-        v.global?positionals[1]:positionals[2],v.by);
+        v.global?positionals[1]:positionals[2],v.by,v['decision-file']);
       process.stdout.write(pilotStatus(w,config,cli)+'\n');
       return 0;
     });

@@ -16,7 +16,7 @@ export interface PilotOptions {paths:Paths;config:Config;cli?:CliOverrides;taskS
 function request(opts:PilotOptions):ContractRequest {
   const {paths,config,cli={},taskSet=''}=opts;
   assertPilotSet(taskSet);
-  if(config.execution.profile!=='trusted_local' || resolveExecutionMode(paths,config,opts)!=='goals' ||
+  if(config.execution.profile === 'standard' || resolveExecutionMode(paths,config,opts)!=='goals' ||
      cli.baseline!==undefined || cli.replan || config.slack.enabled) throw new UsageError('Invalid pilot mode, baseline, replan or Slack setting',4);
   const routes=routeChecks(paths,config,cli);
   if(routes.some(r=>r.level==='fail'||(r.name==='route'&&!r.detail.includes('→ fake '))))
@@ -55,6 +55,7 @@ export function activateWorkspace(opts:PilotOptions,store:SymphonyStore){
     if(w.row.contract_revision!==hash) throw new UsageError('Workspace contract mismatch',4);
   });
   w.authorized=authorized;
+  w.isolated=req.config.execution.profile==='windows_appcontainer';
   return w;
 }
 
@@ -69,6 +70,7 @@ export function withPilot<T>(opts:PilotOptions,fn:(w:PilotWorkspace)=>T) {
       if(!existing?.contract_revision) throw new UsageError('No active pilot workspace for '+req.taskSet,4);
       const w=recoverPilotWorkspace(opts.paths,store,req.taskSet,existing.id);
       w.authorized=authorized;
+      w.isolated=req.config.execution.profile==='windows_appcontainer';
       return fn(w);
     } finally {store.close();}
   } finally {releaseDaemonLock(opts.paths,runId);}

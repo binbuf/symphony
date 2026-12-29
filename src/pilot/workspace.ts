@@ -29,6 +29,7 @@ interface Projection {
 }
 
 export interface PilotWorkspace {
+  isolated?: boolean;
   authorized?: () => ReturnType<typeof import('../goals/contract.js').loadContract>;
   readonly store: SymphonyStore;
   budget?: import('./budget.js').PilotBudget;
@@ -276,7 +277,7 @@ export function preparePilotWorkspace(input: Request, after?: (step: 'intent' | 
   const { paths, config, store, taskSet } = input;
   assertControllerLock(paths, taskSet);
   assertControllerRoot(paths);
-  requireState(resolve(store.path) === resolve(paths.db) && config.execution.profile === 'trusted_local' &&
+  requireState(resolve(store.path) === resolve(paths.db) && config.execution.profile !== 'standard' &&
     config.git.checkpointMode === 'ref', 'requires trusted_local controller and ref checkpoints');
   const managed = store.db.prepare('SELECT worktree_path FROM workspaces').all().map(r => String(r.worktree_path));
   const repo = inspectRepository(paths, managed);
