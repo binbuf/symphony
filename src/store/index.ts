@@ -1980,7 +1980,9 @@ export class SymphonyStore {
        (classification==='subjective_judgment'||existing.classification==='mandatory_defect'))
       throw Error('Cannot silently reclassify a defect');
     const ranks = ['low', 'medium', 'high', 'critical'];
-    if (existing?.status === 'open' && ranks.indexOf(input.severity) < ranks.indexOf(String(existing.severity)))
+    // Reprioritizing a pending owner choice cannot remove a repair obligation.
+    const samePreference = existing?.classification === 'subjective_judgment' && classification === 'subjective_judgment';
+    if (existing?.status === 'open' && !samePreference && ranks.indexOf(input.severity) < ranks.indexOf(String(existing.severity)))
       throw new Error('Close or independently withdraw a finding before lowering its severity');
     if (existing) {
       this.db

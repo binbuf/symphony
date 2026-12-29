@@ -77,6 +77,29 @@ test('preferences remain visible to the owner without affecting later verdicts o
   assert.deepEqual(store.listReviewFindings({status:'open'}).map(f=>f.finding_key),['missing']);
 });
 
+test('an open owner choice may drop from medium to low without relaxing defect protections',t=>{
+  const store=openMemoryStore();t.after(()=>store.close());
+  store.createRun({id:'r',pid:1,mode:'goals'});
+  const pass=store.createReviewPass({runId:'r',cycleNum:1,passKind:'art_pass',triggerReason:'every_task',
+    reviewedTreeSha:'a',goalsSha256:'g',designManifestSha256:'d'});
+  const choice={runId:'r',cycleNum:1,reviewPassId:pass.id,passKind:'art_pass' as const,reviewedTreeSha:'a',
+    findingKey:'tone',classification:'subjective_judgment' as const,severity:'medium' as const,
+    category:'style',title:'tone',detail:'warm or cool',recommendation:'inspect'};
+  store.upsertReviewFinding(choice);
+  const next=store.createReviewPass({runId:'r',cycleNum:2,passKind:'art_pass',triggerReason:'every_task',
+    reviewedTreeSha:'b',goalsSha256:'g',designManifestSha256:'d'});
+  const updated={...choice,cycleNum:2,reviewPassId:next.id,reviewedTreeSha:'b',severity:'low' as const};
+  assert.equal(store.upsertReviewFinding(updated).created,false);
+  assert.deepEqual(store.listReviewFindings().map(f=>[f.status,f.severity,f.reviewed_tree_sha]),[['open','low','b']]);
+  assert.equal(store.listReviewFindings({excludePreferences:true}).length,0);
+  for(const classification of ['mandatory_defect','material_defect'] as const){
+    const defect={...choice,classification,findingKey:classification};
+    store.upsertReviewFinding(defect);
+    assert.throws(()=>store.upsertReviewFinding({...defect,severity:'low'}),/lowering its severity/);
+    assert.throws(()=>store.upsertReviewFinding({...defect,classification:'subjective_judgment'}),/reclassify/);
+  }
+});
+
 test('preference-only rejection receives a correction, never an automatic approval or repair',async()=>{
   const choice={findingId:'style',classification:'subjective_judgment',reason:'Two equivalent choices',blocking:false};
   const answer=(verdict:string)=>JSON.stringify({verdict,feedback:'review',findings:[choice]});
