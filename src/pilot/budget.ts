@@ -105,6 +105,8 @@ export function startBudget(store: SymphonyStore, id: string, run: string, confi
       store.transaction(() => {
         heartbeat();
         check(!summary().pending, 'Cannot pause with unsettled sessions');
+        check(!store.db.prepare("SELECT 1 FROM pilot_attempts WHERE workspace_id=? AND status='running'").get(id),
+          'Cannot pause with active checks');
         store.db.prepare('UPDATE workspaces SET active_run=NULL,active_since=NULL WHERE id=?').run(id);
       });
     },

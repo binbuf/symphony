@@ -38,7 +38,7 @@ import {
 import type { GoalRow, ReviewPassRow, TaskRow } from '../store/index.js';
 import type { Task } from '../tasks.js';
 import { UsageError, atomicWriteSync, ensureDir, nowIso, squash, stamp } from '../util.js';
-import { runVerify } from '../verify.js';
+import { runCheck } from '../pilot/snapshot.js';
 import { buildDesignManifest, renderDesignContext, resolveEffectiveProtectedPaths, summarizeGoalChanges } from './design.js';
 import { buildGapAnalysisPrompt, runLiveGapAnalysis } from './gap.js';
 import { loadGoalsDoc, type ParsedGoalsDoc } from './parser.js';
@@ -692,7 +692,9 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     if (basePlan.baseline.length) {
       const lines: string[] = [];
       for (const step of basePlan.baseline) {
-        const r = await runVerify(ctx.paths.root, step.command, Math.max(1000, Math.round(step.timeoutMin * 60_000)));
+        const r = await runCheck(ctx.paths, step.command, Math.max(1000, Math.round(step.timeoutMin * 60_000)),
+          {exclude:ctx.exclude,scenario:'startup',criterion:step.label});
+        if (ctx.paths.pilot && r.code === null) throw new UsageError('Startup verification inconclusive: '+r.output);
         if (r.ok) lastPassingGatesCount += 1;
         lines.push(`[${step.label}] ${step.command}: ${r.ok ? 'pass' : `fail (exit ${r.code ?? 'none'})`}${r.output ? ` — ${squash(r.output, 240)}` : ''}`);
       }

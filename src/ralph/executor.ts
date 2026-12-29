@@ -54,7 +54,7 @@ import { notifySlack, slackProject, type SlackEvent } from '../slack.js';
 import type { ModeScope, SymphonyStore, TaskRow } from '../store/index.js';
 import { parseFrontMatter, type Task } from '../tasks.js';
 import { UsageError, sleep, squash, stamp } from '../util.js';
-import { runVerify } from '../verify.js';
+import { runCheck } from '../pilot/snapshot.js';
 import {
   buildExecutionPrompt,
   buildFinishBoundaryPrompt,
@@ -936,7 +936,9 @@ async function runSingleVerifyWithRepair(
   planBudget?: { remaining: number },
 ): Promise<{ ok: boolean; summary: string; restart?: boolean }> {
   const timeoutMs = Math.max(1000, Math.round(timeoutMin * 60_000));
-  let res = await runVerify(ctx.paths.root, command, timeoutMs);
+  const verify = () => runCheck(ctx.paths,command,timeoutMs,{exclude:ctx.exclude,scenario:item.id,criterion:command});
+  let res = await verify();
+  if (ctx.paths.pilot && res.code===null) throw new RepairBlocked('Check inconclusive: '+res.output);
   if (!res.ok && ctx.config.verify.repair && ctx.config.verify.repairAttempts > 0) {
     for (let attempt = 1; attempt <= ctx.config.verify.repairAttempts; attempt++) {
       if (planBudget && planBudget.remaining <= 0) break;
@@ -963,7 +965,8 @@ async function runSingleVerifyWithRepair(
       }
       if (!repair.providerResultOk || repair.reportedStatus !== 'done') break;
       if (planBudget) return { ok: false, restart: true, summary: 'repair completed, restarting all checks' };
-      res = await runVerify(ctx.paths.root, command, timeoutMs);
+      res = await verify();
+      if (ctx.paths.pilot && res.code===null) throw new RepairBlocked('Check inconclusive: '+res.output);
       if (res.ok) break;
     }
   }
@@ -1038,7 +1041,8 @@ async function verifyAndGate(
 
   // Roadmap mode: existing behavior preserved 100%.
   const verifySpec = resolveVerify(ctx.config, task, ctx.paths.root);
-  const runVerifyFn = (cmd: string, timeoutMs: number, env?: Record<string, string>) => runVerify(ctx.paths.root, cmd, timeoutMs, env);
+  const runVerifyFn = (cmd: string, timeoutMs: number, env?: Record<string, string>) =>
+    runCheck(ctx.paths,cmd,timeoutMs,{exclude:ctx.exclude,scenario:item.id,criterion:'acceptance'},env);
   if (verifySpec) {
     const stepRes = await runSingleVerifyWithRepair(ctx, task, item, verifySpec.command, verifySpec.timeoutMin, sessionId, baseSha, opts.reserve, opts.variantOverride);
     verifyOk = stepRes.ok;

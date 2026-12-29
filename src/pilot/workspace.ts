@@ -29,6 +29,7 @@ interface Projection {
 }
 
 export interface PilotWorkspace {
+  readonly store: SymphonyStore;
   budget?: import('./budget.js').PilotBudget;
   controller: Paths;
   paths: Paths;
@@ -230,7 +231,7 @@ function openRecorded(controller: Paths, store: SymphonyStore, row: WorkspaceRow
     validateTree(row, tip, protectedPaths);
   };
   const workspace: PilotWorkspace = {
-    controller, paths, layout, protectedPaths, get row() { return current(); }, assertCurrent,
+    controller, store, paths, layout, protectedPaths, get row() { return current(); }, assertCurrent,
     recordIntent(task, commit, candidate, assessment) {
       assertCurrent();
       const live = current();

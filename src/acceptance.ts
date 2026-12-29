@@ -8,6 +8,8 @@ import { openStore, type SymphonyStore } from './store/index.js';
 import type { Task } from './tasks.js';
 import { ensureDir, headAndTailBytes, isRecord, nowIso, sleep, squash, stamp } from './util.js';
 import type { VerifyResult } from './verify.js';
+import { runCheck, verifyAttempt, type CheckScope } from './pilot/snapshot.js';
+import { admitFile, readBlob, saveBlob } from './pilot/evidence.js';
 
 /**
  * Structured acceptance.
@@ -87,6 +89,7 @@ export interface WorktreeRevisionLike {
 }
 
 export interface GateEvidence {
+  attempt?: string;
   kind: 'command-output' | 'files' | 'artifact' | 'image' | 'review' | 'approval';
   /** Path relative to the project root, when the evidence is a file. */
   path?: string;
@@ -545,7 +548,7 @@ export function appendApproval(paths: Paths, approval: ApprovalRecord, opts: { s
 
 function approvalFiles(result: GateResult): GateEvidence[] {
   // Metric gates also emit an inline artifact. The result's value and samples bind it separately.
-  return result.evidence.filter(e => e.kind === 'image' ||
+  return result.evidence.filter(e => e.kind === 'image' || e.path?.startsWith('sha256:') ||
     (e.kind === 'artifact' && (result.gate !== 'metric' || e.path !== undefined || e.sha256 !== undefined)));
 }
 
@@ -558,6 +561,22 @@ export function completeApprovalEvidence(criterion: AcceptanceCriterion, current
     if (gate.kind === 'metric' && (!Number.isFinite(result.value) || !result.samples?.length || !result.samples.every(Number.isFinite))) return false;
     const files = approvalFiles(result);
     if (gate.kind.startsWith('visual-') && files.filter(e => e.kind === 'image').length < 2) return false;
+    if (paths.pilot) {
+      const w = paths.pilot;
+      if (gate.kind==='diff') return true;
+      if (!files.length || !files.some(e=>e.attempt)) return false;
+      try {
+        if (gate.kind.startsWith('visual-')) {
+          const baseline = files.filter(e=>e.kind==='image')[1];
+          if (baseline.sha256!==admitFile(w,w.controller.root,gate.baseline ?? '')) return false;
+        }
+        return files.every(e=>{
+          if (!e.sha256 || e.path!=='sha256:'+e.sha256) return false;
+          readBlob(w,e.sha256);
+          return !e.attempt || verifyAttempt(w,e.attempt);
+        });
+      } catch { return false; }
+    }
     return files.every(e => !!e.sha256 && !!e.path && fileEvidence(paths, join(paths.root, e.path), e.kind)?.sha256 === e.sha256);
   });
 }
@@ -606,6 +625,10 @@ export function criterionEvidenceHash(
 let artifactSeq = 0;
 
 function writeArtifact(paths: Paths, taskId: string, label: string, content: string): GateEvidence | undefined {
+  if (paths.pilot) {
+    const sha256 = saveBlob(paths.pilot,Buffer.from(headAndTailBytes(content,256*1024)));
+    return {kind:'command-output',sha256,path:'sha256:'+sha256};
+  }
   try {
     const dir = join(evidenceDir(paths, taskId), 'artifacts');
     ensureDir(dir);
@@ -861,6 +884,7 @@ async function runMetricGate(o: EvaluateAcceptanceOptions, gate: AcceptanceGateS
 
   for (let i = 0; i < warmup; i++) {
     const res = await withEvidenceRetries(() => o.runVerify(command, timeoutMs), o.verifyRetries ?? 0, o.retryDelayMs, true);
+    if (o.paths.pilot && !res.ok) incomplete++;
     outputs.push(`# warmup ${i + 1} (exit ${res.code ?? 'none'})\n${res.output}`);
   }
   for (let i = 0; i < wanted; i++) {
@@ -874,7 +898,7 @@ async function runMetricGate(o: EvaluateAcceptanceOptions, gate: AcceptanceGateS
 
   const artifact = writeArtifact(o.paths, o.task.id, `metric-${label}`, outputs.join('\n\n') || '(no output)');
   const evidence = artifact ? [artifact] : [];
-  if (!values.length) {
+  if (!values.length || (o.paths.pilot && incomplete)) {
     return {
       status: 'inconclusive',
       evidence,
@@ -894,6 +918,31 @@ async function runMetricGate(o: EvaluateAcceptanceOptions, gate: AcceptanceGateS
     samples: values,
     details: `${gate.aggregate ?? 'median'} ${value} ${gate.operator ?? '>='} ${gate.target}${incomplete ? ` (${incomplete} of ${wanted} samples incomplete)` : ''}`,
   };
+}
+
+async function pilotVisualGate(o:EvaluateAcceptanceOptions,gate:AcceptanceGateSpec,
+    check:(cmd:string,ms:number,opts:Partial<CheckScope>)=>Promise<VerifyResult>):Promise<GateOutcome>{
+  const w = o.paths.pilot!;
+  w.assertCurrent();
+  const timeout = (gate.timeoutMin || o.config.verify.timeoutMin)*60000;
+  const threshold = String(gate.threshold ?? 0);
+  const baseline = admitFile(w,w.controller.root,gate.baseline ?? '');
+  const inputs = {'baseline.png':baseline};
+  const capture = await withEvidenceRetries(()=>check(gate.capture ?? '',timeout,{
+    inputs,visual:{threshold,compare:false},outputs:['actual.png'],
+  }),o.verifyRetries ?? 0,undefined,true);
+  const actual = capture.artifacts?.['actual.png'];
+  if(!capture.ok || !actual) return {status:'inconclusive',evidence:[],details:'Capture failed: '+capture.output};
+  const compare = await withEvidenceRetries(()=>check(gate.compare ?? '',timeout,{
+    inputs:{...inputs,'actual.png':actual},visual:{threshold,compare:true},optionalOutputs:['diff.png'],
+  }),o.verifyRetries ?? 0,undefined);
+  if(admitFile(w,w.controller.root,gate.baseline ?? '')!==baseline) throw new Error('Visual reference drift');
+  const evidence:GateEvidence[] = [];
+  for(const sha256 of [actual,baseline,compare.artifacts?.['diff.png']]){
+    if(sha256) evidence.push({kind:'image',sha256,path:'sha256:'+sha256});
+  }
+  return {status:compare.code===null?'inconclusive':compare.ok?'pass':'fail',evidence,command:gate.compare,
+    exitCode:compare.code ?? undefined,details:'Visual comparison: '+squash(compare.output,240)};
 }
 
 async function runVisualGate(o: EvaluateAcceptanceOptions, gate: AcceptanceGateSpec, label: string): Promise<GateOutcome> {
@@ -1051,7 +1100,22 @@ export async function evaluateAcceptance(o: EvaluateAcceptanceOptions): Promise<
     details: outcome.details,
   });
 
+  const parent = o;
   const runGate = async (criterion: AcceptanceCriterion, gate: AcceptanceGateSpec, label: string): Promise<GateResult> => {
+    const w = parent.paths.pilot;
+    const receipts:GateEvidence[] = [];
+    const check = async (command:string,ms:number,options:Partial<CheckScope>={})=>{
+      const res = await runCheck(parent.paths,command,ms,{
+        exclude:acceptanceExcludes(parent.paths,w!.protectedPaths),expectedTree:parent.revision.tree,
+        scenario:parent.task.id+'/'+gate.kind,criterion:criterion.id,...options,
+      });
+      if(res.ok && res.artifacts?.log) {
+        const sha256 = res.artifacts.log;
+        receipts.push({attempt:res.attempt,kind:'command-output',sha256,path:'sha256:'+sha256});
+      }
+      return res;
+    };
+    const o:EvaluateAcceptanceOptions = w ? {...parent,runVerify:(command,ms)=>check(command,ms)} : parent;
     let result: GateResult;
     try {
       if (gate.kind === 'verify') {
@@ -1059,7 +1123,7 @@ export async function evaluateAcceptance(o: EvaluateAcceptanceOptions): Promise<
         const timeoutMin = gate.timeoutMin && gate.timeoutMin > 0 ? gate.timeoutMin : o.config.verify.timeoutMin;
         const timeoutMs = Math.max(1, Math.round(timeoutMin * 60_000));
         const key = `${command}\0${timeoutMs}`;
-        let ran = verifyCache.get(key);
+        let ran = w ? undefined : verifyCache.get(key);
         if (!ran) {
           let res = await o.runVerify(command, timeoutMs);
           // An incomplete verify (timeout/spawn/network) is not a task failure. Retry it first.
@@ -1068,7 +1132,7 @@ export async function evaluateAcceptance(o: EvaluateAcceptanceOptions): Promise<
             res = await o.runVerify(command, timeoutMs);
           }
           let repaired = false;
-          if (!res.ok && o.repair) {
+          if (!res.ok && o.repair && !w) {
             repaired = await o.repair(command, res);
             if (repaired) res = await o.runVerify(command, timeoutMs);
           }
@@ -1104,7 +1168,8 @@ export async function evaluateAcceptance(o: EvaluateAcceptanceOptions): Promise<
       } else if (gate.kind === 'metric') {
         result = makeResult(criterion.id, 'metric', await runMetricGate(o, gate, label));
       } else if (gate.kind === 'visual-regression' || gate.kind === 'visual-layout') {
-        result = makeResult(criterion.id, gate.kind, await runVisualGate(o, gate, label));
+        result = makeResult(criterion.id, gate.kind, w
+          ? await pilotVisualGate(o,gate,check) : await runVisualGate(o, gate, label));
       } else {
         result = makeResult(criterion.id, 'human', runHumanGate(o, criterion, gate, results));
       }
@@ -1115,6 +1180,7 @@ export async function evaluateAcceptance(o: EvaluateAcceptanceOptions): Promise<
         details: `acceptance gate failed to run: ${(e as Error).message}`,
       });
     }
+    result.evidence.push(...receipts);
     appendGateResult(o.paths, o.task.id, result, {
       store: o.store,
       taskSet: o.taskSet,

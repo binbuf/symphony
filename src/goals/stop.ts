@@ -15,7 +15,7 @@ import { addEvent, evidenceMode, slackNotify, type SharedRunCtx } from '../ralph
 import type { GoalRow, ReviewPassRow, SymphonyStore, TaskRow } from '../store/index.js';
 import type { Task } from '../tasks.js';
 import { nowIso, squash } from '../util.js';
-import { runVerify } from '../verify.js';
+import { runCheck } from '../pilot/snapshot.js';
 import { buildDesignManifest, renderDesignContext } from './design.js';
 import type { GapAnalysisResponse } from './gap.js';
 import { GLOBAL_ACCEPTANCE_SCOPE_ID, loadGoalsDoc, type ParsedGoalsDoc } from './parser.js';
@@ -194,7 +194,9 @@ export async function runStopProtocol(opts: {
   let qualifyingDeterministicPasses = 0;
   const verifyLogs: string[] = [];
   for (const step of verifyPlan.all) {
-    const res = await runVerify(paths.root, step.command, Math.max(1000, Math.round(step.timeoutMin * 60_000)));
+    const res = await runCheck(paths, step.command, Math.max(1000, Math.round(step.timeoutMin * 60_000)),
+      {exclude:ctx.exclude,scenario:'stop',criterion:step.label,expectedTree:nonProtectedTreeSha});
+    if (paths.pilot && res.code===null) return {outcome:'blocked',reason:'Stop check inconclusive: '+res.output,verifyStatus:'fail',passingGatesCount};
     if (worktreeRevision(paths.root, ctx.exclude)?.tree !== nonProtectedTreeSha) {
       return { outcome: 'continue', reason: 'candidate drifted during ' + step.label, verifyStatus: 'fail', passingGatesCount };
     }
@@ -221,10 +223,12 @@ export async function runStopProtocol(opts: {
   // - should/nice goals: skipped when unmet/partial/deferred; evaluated when claimed `met`
   // Collect ALL pending human approvals across every evaluated scope so the operator receives
   // one complete approval checklist instead of N stop-start interruptions.
-  const runVerifyFn = (cmd: string, timeoutMs: number, env?: Record<string, string>) => runVerify(paths.root, cmd, timeoutMs, env);
+  const runVerifyFn = (cmd: string, timeoutMs: number, env?: Record<string, string>) =>
+    runCheck(paths,cmd,timeoutMs,{exclude:ctx.exclude,scenario:'stop',criterion:'acceptance',expectedTree:nonProtectedTreeSha},env);
   const gateSummaries: string[] = [];
   const pendingApprovals: PendingHumanApprovalItem[] = [];
 
+  let incompleteCheck = false;
   const evalSpec = async (
     scopeId: string,
     title: string,
@@ -248,6 +252,7 @@ export async function runStopProtocol(opts: {
       verifyRetries: config.verify.retries,
     });
     const criterionById = new Map(spec.criteria.map((c) => [c.id, c]));
+    if (paths.pilot && ev.decision.status==='inconclusive') incompleteCheck = true;
     for (const r of ev.results) {
       if (r.status === 'pass') {
         passingGatesCount += 1;
@@ -293,7 +298,7 @@ export async function runStopProtocol(opts: {
       pendingApprovals.push(...r.pendingItems);
     } else if (!r.ok) {
       store.addNote({ taskSet, category: 'blocker', title: 'Global acceptance gate failed', content: r.reason ?? 'global gate failed', tags: ['stop_gate'], importance: 3 });
-      return { outcome: 'continue', reason: r.reason ?? 'global acceptance gate failed', verifyStatus: 'fail', verifySummary: buildVerifySummary(), passingGatesCount };
+      return { outcome: incompleteCheck ? 'blocked' : 'continue', reason: r.reason ?? 'global acceptance gate failed', verifyStatus: 'fail', verifySummary: buildVerifySummary(), passingGatesCount };
     }
   }
 
@@ -312,7 +317,7 @@ export async function runStopProtocol(opts: {
         ? `Mandatory goal ${parsedGoal.id} acceptance gate failed: ${r.reason}`
         : `Optional goal ${parsedGoal.id} was claimed "met" but failed its acceptance gate (fix it or reclassify as partial/deferred): ${r.reason}`;
       store.addNote({ taskSet, category: 'blocker', title: `Goal ${parsedGoal.id} gate failed`, content: msg, tags: ['stop_gate', parsedGoal.id], importance: 3 });
-      return { outcome: 'continue', reason: msg, verifyStatus: 'fail', verifySummary: buildVerifySummary(), passingGatesCount };
+      return { outcome: incompleteCheck ? 'blocked' : 'continue', reason: msg, verifyStatus: 'fail', verifySummary: buildVerifySummary(), passingGatesCount };
     }
   }
 

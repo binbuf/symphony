@@ -2,6 +2,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { confirmTreeExit, terminateWindowsTree } from './process-tree.js';
 
 export interface VerifyResult {
+  attempt?: string;
+  artifacts?: Record<string,string>;
   shutdownError?: string;
   ok: boolean;
   code: number | null;

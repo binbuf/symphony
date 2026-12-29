@@ -153,7 +153,12 @@ test('pilot orphan recovery uses the dead run workspace before index handling ev
   writeFileSync(indexLock, 'SYMPHONY_INDEX_LOCK v1 pid=999999 run=dead\n');
   releaseDaemonLock(f.paths, runId);
   acquireDaemonLock(f.paths, { runId, pid: process.pid, taskSet: 'other' });
+  store.db.prepare("INSERT INTO pilot_attempts(id,workspace_id,run_id,scenario,criterion,status,binding,created_at,pid) VALUES('interrupted',?,'dead','stop','C1','running','{}','now',?)")
+    .run(w.row.id,process.pid);
+  await assert.rejects(reconcileOrphans(store, resolvePaths(root), DEFAULTS), /live check/);
+  store.db.prepare("UPDATE pilot_attempts SET pid=999999 WHERE id='interrupted'").run();
   const stats = await reconcileOrphans(store, resolvePaths(root), DEFAULTS);
+  assert.equal(store.db.prepare("SELECT status FROM pilot_attempts WHERE id='interrupted'").get()?.status,'inconclusive');
   assert.equal(stats.worktreesRecovered, 1);
   assert.equal(existsSync(indexLock), false);
   assert.equal(git(w.paths.root, 'diff', '--', 'README.md'), '');

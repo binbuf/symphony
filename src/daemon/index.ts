@@ -116,6 +116,14 @@ export async function reconcileOrphans(
 
     if (paths.pilot) {
       paths.pilot.assertCurrent();
+      const checks = store.db.prepare("SELECT id,pid FROM pilot_attempts WHERE workspace_id=? AND run_id=? AND status='running'")
+        .all(paths.pilot.row.id,run.id);
+      for(const check of checks) {
+        // A PID alone cannot distinguish the original process from a reused PID.
+        if(check.pid && pidAlive(Number(check.pid))) throw new UsageError('Cannot establish ownership of live check '+check.id,4);
+        store.db.prepare("UPDATE pilot_attempts SET status='inconclusive',pid=NULL,receipt=? WHERE id=? AND status='running'")
+          .run(JSON.stringify({reason:'interrupted check'}),check.id);
+      }
       recoverIndex(paths);
       recoverBudget(store, paths.pilot.row.id);
     }

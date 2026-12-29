@@ -469,6 +469,23 @@ CREATE TABLE pilot_reservations (
 );
 CREATE INDEX pilot_spend ON pilot_reservations(workspace_id, settled);
 ` },
+  { version: 11, name: 'pilot-attempts', sql: `
+CREATE TABLE pilot_attempts (
+  id TEXT PRIMARY KEY NOT NULL,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  run_id TEXT NOT NULL REFERENCES runs(id),
+  scenario TEXT NOT NULL,
+  criterion TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('running','passed','failed','inconclusive')),
+  binding TEXT NOT NULL,
+  receipt TEXT,
+  pid INTEGER,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX pilot_attempt_scope ON pilot_attempts(workspace_id, scenario, criterion);
+CREATE TRIGGER pilot_attempt_final BEFORE UPDATE ON pilot_attempts WHEN OLD.status!='running'
+BEGIN SELECT RAISE(ABORT,'completed attempts are immutable'); END;
+` },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
