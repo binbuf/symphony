@@ -37,7 +37,7 @@ function writeTestConfig(dir: string, c: TestConfig = {}): void {
 advisor: ${c.advisor ?? '{ enabled: false }'}
 watch: ${c.watch ?? '{ enabled: false }'}
 timeoutCheck: ${c.timeoutCheck ?? '{ enabled: false }'}
-verify: ${c.verify ?? '{ command: "true", infer: false }'}
+verify: ${c.verify ?? '{ command: "node -e process.exit(0)", infer: false }'}
 git: ${c.git ?? '{ checkpointMode: commit }'}
 retry: ${c.retry ?? '{ maxAttempts: 1 }'}
 halt: ${c.halt ?? '{ maxAttemptsPerTask: 3, maxConsecutiveFailures: 2 }'}

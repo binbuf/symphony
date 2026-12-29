@@ -2656,6 +2656,105 @@ test('a clean review cannot replace the required greet behavior check', async ()
   }
 });
 
+function splitGoal(finalValue: number) {
+  const ctx = oneSlice('unexpected parent execution');
+  ctx.config.halt.maxAttemptsPerTask = 1;
+  ctx.config.verify.repair = false;
+  ctx.config.goals.baselineVerifyOnStart = false;
+  ctx.config.verify.command = `node -e "if(!require('fs').existsSync('src/app.ts')) process.exit(1)"`;
+  ctx.config.verify.profiles.unit = `node -e "if(require('./src/app.ts').greet() !== 42) process.exit(1)"`;
+  writeFakeFixture(ctx.dir, 'D01.ralph_start.jsonl', JSON.stringify({
+    sliceComplete: false, subtasks: [
+      { id: 'D01.1', title: 'Collect evidence' },
+      { id: 'D01.2', title: 'Deliver result', depends_on: ['D01.1'] },
+    ],
+  }));
+  for (const [id, value] of [['D01.1', 0], ['D01.2', finalValue]] as const) {
+    writeFixtureEvents(ctx.dir, id + '.execution.jsonl', [
+      { type: 'fake_write', path: 'src/app.ts', content: `export function greet(){return ${value}}` },
+      'SYMPHONY_RESULT\nstatus: done\nsummary: slice complete\nEND_SYMPHONY_RESULT',
+    ]);
+  }
+  return ctx;
+}
+
+test('intermediate children run the baseline and the final child must pass the parent profile', async () => {
+  for (const value of [42, 1]) {
+    const { run, store } = splitGoal(value);
+    try {
+      await run();
+      const first = store.getTask('D01.1')!;
+      assert.equal(first.status, 'done');
+      assert.equal(first.attempts, 0);
+      assert.equal(first.verification_state, 'passed');
+      assert.equal(store.getTask('D01.2')?.status, value === 42 ? 'done' : 'failed');
+      const parent = store.getTask('D01')!;
+      assert.equal(parent.status, value === 42 ? 'done' : 'failed');
+      assert.equal(parent.verification_state, value === 42 ? 'passed' : 'failed');
+      assert.equal(Boolean(parent.verified_tree_sha), value === 42);
+      assert.equal(store.listSessions().some(s => s.kind === 'advisor_post'), value === 42);
+      assert.equal(Boolean(store.getRun('contract')?.goals_approved_tree_sha), value === 42);
+    } finally { store.close(); }
+  }
+});
+
+test('retrying a failed child after an intermediate baseline failure preserves its original checkpoint', async () => {
+  const { run, dir, store, config } = splitGoal(42);
+  try {
+    config.git.commitPerSession = false;
+    config.verify.command = `node -e "if(!require('fs').existsSync('.symphony/ready')) process.exit(1)"`;
+    await run();
+    assert.equal(store.getTask('D01.1')?.status, 'failed');
+    assert.equal(store.getTask('D01.1')?.attempts, 1);
+    assert.equal(store.getTask('D01.2')?.status, 'pending');
+    assert.equal(store.getTask('D01')?.verified_tree_sha, null);
+    assert.equal(store.listSessions().some(s => s.kind === 'advisor_post'), false);
+    const before = store.getTask('D01')!.pre_task_ref;
+    assert.ok(before);
+    writeFileSync(join(dir, '.symphony/ready'), 'ready');
+    store.createRun({ id: 'retry', pid: process.pid, mode: 'goals', status: 'running' });
+    await runGoalLoop({ paths: resolvePaths(dir), config, store, runId: 'retry', taskSet: 'default',
+      log: makeSilentLogger().log, flags: { retry: true, maxTasks: 1 } });
+    assert.equal(store.getTask('D01.1')?.attempts, 0);
+    assert.equal(store.getTask('D01')?.status, 'done');
+    assert.equal(store.getTask('D01')?.pre_task_ref, before);
+  } finally { store.close(); }
+});
+
+test('an intermediate checkpoint cannot certify the parent, even without baseline commands', async () => {
+  const { run, config, store } = splitGoal(42);
+  try {
+    config.verify.command = '';
+    config.ralph.maxSessionsPerTask = 1;
+    await run();
+    const child = store.getTask('D01.1')!;
+    assert.equal(child.status, 'done');
+    assert.equal(child.verification_state, 'unverified');
+    assert.equal(store.getTask('D01.2')?.status, 'pending');
+    const parent = store.getTask('D01')!;
+    assert.equal(parent.status, 'blocked');
+    assert.equal(parent.verification_state, 'unverified');
+    assert.equal(parent.verified_tree_sha, null);
+  } finally { store.close(); }
+});
+
+test('a continuation promoted by Ralph cannot skip deferred profiles', async () => {
+  const { dir, run, config, store } = oneSlice('export const incomplete = true');
+  try {
+    config.verify.profiles.unit = NODE_FAIL;
+    config.verify.repair = false;
+    const file = join(dir, '.symphony/fixtures/D01.execution.jsonl');
+    writeFileSync(file, readFileSync(file, 'utf8').replaceAll('status: done', 'status: continue'));
+    await run();
+    const parent = store.getTask('D01')!;
+    assert.equal(parent.status, 'failed');
+    assert.equal(parent.verification_state, 'failed');
+    assert.match(parent.summary!, /profile:unit/);
+    assert.equal(parent.attempts, 0);
+    assert.equal(store.listSessions().some(s => s.kind === 'advisor_post'), false);
+  } finally { store.close(); }
+});
+
 function repairSlice(compatible = false) {
   const ctx = oneSlice('export function greet(){return 1}');
   ctx.config.verify.repair = true;

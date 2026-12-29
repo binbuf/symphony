@@ -275,8 +275,12 @@ How it works:
    same Ralph + Advisor pipeline (`preReviewMode: auto` uses `advisor_only` when the planner is
    already the Author role, or `full` otherwise). Task verification is strictly **additive** over
    human-authored baseline commands and allowlisted `verify.profiles` — planner-generated tasks can
-   never weaken or inject arbitrary verification shell commands. A repair counts toward the task
-   session limit, uses `verify.repairTimeoutMin` and restarts the full plan. Work without checks is
+   never weaken or inject arbitrary verification shell commands. Each intermediate subtask and
+   `continue` slice runs the baseline. Use `done` for a finished subtask even if siblings remain.
+   The last subtask or unsplit task runs the baseline and all selected profiles before review.
+   If a boundary promotes a continuation, Symphony runs the full plan before review there too.
+   A repair counts toward the task session limit, uses `verify.repairTimeoutMin` and restarts
+   all checks for that stage. Work without checks is
    `unverified`. Completed tasks' selected profiles remain required at stop for that goals revision.
 4. **Durable quality reviews**: Separate read-only `code_review` (default `every_task`) and `art_pass`
    (default `on_ui_touch`, fail-closed read-only) passes are scheduled atomically with task completion

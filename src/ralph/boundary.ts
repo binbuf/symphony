@@ -76,6 +76,7 @@ export function buildStartBoundaryPrompt(opts: {
   remainingSlices: number;
   allowedRoles: string[];
   pendingSubtasks?: string[];
+  nextSubtask?: { id: string; title: string };
   /** Approved plan from Advisor pre-review (must be respected by the slice brief). */
   approvedPlan?: string;
   /** Approved/assigned plans for pending subtasks (e.g. remediation feedback). */
@@ -92,6 +93,7 @@ export function buildStartBoundaryPrompt(opts: {
       : '',
     `Structured context pack:\n${opts.contextPack}`,
     `Remaining fresh sessions allowed: ${opts.remainingSlices}. Pending subtasks: ${opts.pendingSubtasks?.join(', ') || '(none)'}.`,
+    opts.nextSubtask ? `The scheduler selected ${opts.nextSubtask.id} — ${opts.nextSubtask.title}. Write the brief for that subtask only. If the work appears complete, ask the worker to verify it and report done before moving on.` : '',
     `Available execution roles: ${opts.allowedRoles.join(', ')}.`,
     opts.readOnlyEvidenceMode
       ? 'All repository/shell tools are disabled for this session; rely only on the evidence above.'

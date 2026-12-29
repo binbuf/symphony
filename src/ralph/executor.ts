@@ -1034,17 +1034,22 @@ async function verifyAndGate(
   item: TaskRow,
   sessionId: string | undefined,
   baseSha: string | undefined,
-  opts: { variantOverride?: string; verifyPlan?: GoalVerifyPlan; repairBudget: { remaining: number }; reserve: () => void },
+  opts: { variantOverride?: string; verifyPlan?: GoalVerifyPlan; deferProfiles?: boolean; repairBudget: { remaining: number }; reserve: () => void },
 ): Promise<{ ok: boolean; blocked: boolean; verifyOk: boolean; verifySummary: string; gateSummary: string; reason?: string }> {
   let verifyOk = true;
   const verifySummaries: string[] = [];
 
   if (ctx.modeScope === 'goals') {
     // Goals mode: strictly human-authored additive VerifyPlan (baseline first, then allowlisted profiles).
-    const steps = opts.verifyPlan?.all ?? [];
+    const steps = (opts.deferProfiles ? opts.verifyPlan?.baseline : opts.verifyPlan?.all) ?? [];
     const budget = opts.repairBudget;
     let tree: string | undefined;
-    if (!steps.length) verifySummaries.push('unverified: no verify command configured');
+    if (opts.deferProfiles) {
+      const message = 'Intermediate slice: task profiles deferred until completion';
+      verifySummaries.push(message);
+      addEvent(ctx, { taskId: item.id, sessionId, type: 'status', message });
+    }
+    if (!steps.length) verifySummaries.push('unverified: no verify command configured for this slice');
     for (let i = 0; i < steps.length; i++) {
       if (i === 0) tree = worktreeRevision(ctx.paths.root, ctx.exclude)?.tree;
       const step = steps[i];
@@ -1060,8 +1065,12 @@ async function verifyAndGate(
     }
     const state = !steps.length ? 'unverified' : verifyOk ? 'passed' : 'failed';
     const patch = { verification_state: state, verified_tree_sha: state === 'passed' ? tree : null };
-    ctx.store.updateTask(item.id, ctx.taskSet, patch);
-    if (item.id !== task.id) ctx.store.updateTask(task.id, ctx.taskSet, patch);
+    // A successful baseline is evidence for this child only. Never issue a
+    // parent receipt until the selected profiles have run on the same tree.
+    if (item.id !== task.id) ctx.store.updateTask(item.id, ctx.taskSet, patch);
+    ctx.store.updateTask(task.id, ctx.taskSet, opts.deferProfiles && verifyOk
+      ? { verification_state: 'unverified', verified_tree_sha: null }
+      : patch);
     // Never execute LLM-emitted `symphony-acceptance` blocks inside synthesized `spec_markdown`!
     const body = taskBody(ctx, task);
     if (/^[ \t]*```[ \t]*symphony-acceptance\b/im.test(body)) {
@@ -1467,7 +1476,10 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
     subtasksCreated = change.created;
   }
   // Never promote a partial worktree to the rollback baseline on resume.
-  const pausedWork = row.status === 'pending' && !!row.pre_task_ref && !!row.base_sha;
+  // Ref checkpoints and continue-on-block runs already isolated their failed edits.
+  const retryInPlace = wasHeld && ctx.flags.retry && ctx.config.git.checkpointMode === 'commit'
+    && ctx.config.execution.onBlocked === 'stop';
+  const pausedWork = (row.status === 'pending' || retryInPlace) && !!row.pre_task_ref && !!row.base_sha;
   const preTaskRef =
     resumeReview || unfinishedPivot || pausedWork
       ? row.pre_task_ref
@@ -1512,6 +1524,13 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
       finalizing_non_protected_tree_sha: null,
       ...(wasHeld && ctx.flags.retry ? { attempts: 0 } : {}),
     });
+    if (wasHeld && ctx.flags.retry) {
+      for (const child of pendingSubtasks(ctx, task.id)) {
+        if (child.status === 'failed' || child.status === 'blocked') {
+          ctx.store.updateTask(child.id, ctx.taskSet, { attempts: 0 });
+        }
+      }
+    }
     row = ctx.store.getTask(task.id, ctx.taskSet)!;
     addEvent(ctx, { taskId: task.id, type: 'status', message: `task ${task.id} started (${task.title})` });
   }
@@ -1593,9 +1612,8 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
   };
   let readyForReview = false;
   let canAdvance = false;
+  let profilesDeferred = false;
   let lastVerifySummary = '';
-  let lastFingerprint: string | null = row.last_fingerprint;
-  let stallRepeats = row.stall_repeats;
   let lastGateSummary = '';
   const taskStartedAt = Date.now();
   let flexWaitMs = 0;
@@ -1665,6 +1683,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
           remainingSlices: ctx.config.ralph.maxSessionsPerTask - sessionCount,
           allowedRoles: ['workhorse', 'art', 'escalation'],
           pendingSubtasks: selection.pending.map((s) => s.id),
+          nextSubtask: selection.ready[0],
           ...(parentPlan ? { approvedPlan: parentPlan } : {}),
           ...(subtaskPlans.length ? { subtaskPlans } : {}),
           readOnlyEvidenceMode: evidenceMode(ctx.config, managerRole, ctx),
@@ -1766,6 +1785,9 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
       const steeringText = steering.map((s) => `${s.author ? `${s.author}: ` : ''}${s.note}`).join('\n');
       const itemPlan = item.id === task.id ? undefined : (ctx.store.getTask(item.id, ctx.taskSet)?.implementation_plan ?? undefined);
       const extraHints: string[] = [];
+      if (item.id !== task.id) {
+        extraHints.push(`The assigned subtask is ${item.id} — ${item.title}. Stay within its scope even if the brief mentions later work. Report done when this subtask is complete, including when you verified existing work. Use continue only if this same subtask needs another session.`);
+      }
       if (ctx.protectedPaths.length) {
         extraHints.push(`Do NOT modify protected human-authored planning documents: ${ctx.protectedPaths.join(', ')}.`);
       }
@@ -1866,7 +1888,13 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
         if (exec.outcome.result.ok) ctx.store.updateTask(item.id, ctx.taskSet, { transient_retries: 0 });
         ctx.store.updateTask(item.id, ctx.taskSet, { status: 'verifying' });
         try {
-          verified = await verifyAndGate(ctx, task, item, exec.sessionId, baseSha, { variantOverride, verifyPlan: opts.verifyPlan, repairBudget, reserve });
+          // The last ready child can still have dependents waiting on it.
+          // Only a done result with no other outstanding work can satisfy the parent.
+          profilesDeferred = ctx.modeScope === 'goals' && !!opts.verifyPlan?.profiles.length &&
+            (effectiveStatus !== 'done' || selection.pending.some(child => child.id !== item.id));
+          verified = await verifyAndGate(ctx, task, item, exec.sessionId, baseSha, {
+            variantOverride, verifyPlan: opts.verifyPlan, deferProfiles: profilesDeferred, repairBudget, reserve,
+          });
         } catch (e) {
           if (e instanceof RepairBlocked) {
             ctx.store.updateTask(task.id, ctx.taskSet, { status: 'blocked', summary: e.message });
@@ -1973,10 +2001,8 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
       }
 
       const fp = progressFingerprint(ctx.paths.root, verified?.verifyOk ?? false, ctx.exclude);
-      const stall = evaluateStall(lastFingerprint, stallRepeats, fp, ctx.config.ralph.stallDetection.maxRepeats);
-      lastFingerprint = fp;
-      stallRepeats = stall.repeats;
-      ctx.store.updateTask(item.id, ctx.taskSet, { last_fingerprint: fp, stall_repeats: stallRepeats });
+      const stall = evaluateStall(item.last_fingerprint, item.stall_repeats, fp, ctx.config.ralph.stallDetection.maxRepeats);
+      ctx.store.updateTask(item.id, ctx.taskSet, { last_fingerprint: fp, stall_repeats: stall.repeats });
       if (ctx.config.ralph.stallDetection.enabled && stall.stalled) {
         ctx.store.updateTask(item.id, ctx.taskSet, { status: 'blocked', summary: `stall detected: identical progress fingerprint repeated ${stall.repeats} time(s)` });
         addEvent(ctx, { taskId: item.id, type: 'blocked', level: 'error', message: `task ${item.id} blocked: deterministic anti-thrash stall detection triggered` });
@@ -2074,9 +2100,10 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
         return { kind: 'blocked', summary, ...(lastVerifySummary ? { verifySummary: lastVerifySummary } : {}) };
       }
       const attempts = (ctx.store.getTask(item.id, ctx.taskSet)?.attempts ?? 0) + 1;
-      ctx.store.updateTask(item.id, ctx.taskSet, { attempts, summary: exec.summary || verifySummary || 'failed' });
+      const failure = verified?.reason || (verified && !verified.ok ? verifySummary : exec.summary) || 'failed';
+      ctx.store.updateTask(item.id, ctx.taskSet, { attempts, summary: failure });
       if (attempts >= ctx.config.halt.maxAttemptsPerTask) {
-        const summary = verified?.reason ?? exec.summary ?? verifySummary ?? 'failed';
+        const summary = failure;
         ctx.store.updateTask(item.id, ctx.taskSet, { status: 'failed', summary });
         if (item.id !== task.id) ctx.store.updateTask(task.id, ctx.taskSet, { status: 'failed', summary });
         addEvent(ctx, { taskId: item.id, type: 'error', level: 'error', message: `task ${item.id} failed after ${attempts} attempt(s): ${squash(summary, 300)}` });
@@ -2115,7 +2142,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
         kind: 'halted',
         halt: { category: 'review_unavailable', reason: 'Stale post-review ' + unfinishedPost.id },
       };
-    } else if (resumeReview || !canAdvance) {
+    } else if (resumeReview || !canAdvance || profilesDeferred) {
       const current = ctx.store.getTask(task.id, ctx.taskSet)!;
       ctx.store.updateTask(task.id, ctx.taskSet, { status: 'verifying' });
       let verified;
