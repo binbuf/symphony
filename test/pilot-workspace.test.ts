@@ -13,6 +13,8 @@ import { resolveProtectedPaths, runGoalLoop } from '../src/goals/index.js';
 import { createLogger } from '../src/logger.js';
 import { resolvePaths } from '../src/paths.js';
 import { newRunControl } from '../src/ralph/executor.js';
+import { startBudget } from '../src/pilot/budget.js';
+import { launchAgentSession } from '../src/agent-session.js';
 import { openStore } from '../src/store/index.js';
 import { writeFakeFixture, writePilotProject } from './helpers.js';
 
@@ -207,7 +209,11 @@ test('pilot runs fixture worker and reviewers in the private checkout with logs 
   config.retry.maxAttempts = 1;
   config.git.autoIgnoreUntracked = false;
   config.limits.maxSessionsPerRun = 6;
-  const fixture = (name: string, text: string) => writeFakeFixture(w.paths.root, name + '.jsonl', text);
+  const fixture = (name: string, text: string) => {
+    writeFakeFixture(w.paths.root, name + '.jsonl', text);
+    const path = join(w.paths.root, '.symphony', 'fixtures', name + '.jsonl');
+    writeFileSync(path, readFileSync(path, 'utf8').replace('"type":"result"', '"type":"result","total_cost_usd":0'));
+  };
   fixture('D01.advisor_pre', 'VERDICT: APPROVED');
   fixture('D01.author_review', 'Plan.\nAUTHOR_STATUS: SATISFIED');
   fixture('D01.ralph_start', JSON.stringify({recommendedRole: 'workhorse', brief: 'Create product.txt', subtasks: [], sliceComplete: false}));
@@ -218,6 +224,7 @@ test('pilot runs fixture worker and reviewers in the private checkout with logs 
   const script = join(w.paths.root, '.symphony', 'fixtures', 'D01.execution.jsonl');
   writeFileSync(script, JSON.stringify({type: 'fake_write', path: 'product.txt', content: 'result'}) + '\n' + readFileSync(script, 'utf8'));
   store.createRun({ id: runId, taskSet, mode: 'goals', workspaceId: w.row.id, pid: process.pid, branch: w.row.branch });
+  w.budget = startBudget(store, w.row.id, runId, config);
   store.upsertTask({ id: 'D01', title: 'Implement', taskSet, modeScope: 'goals', status: 'pending',
     specMarkdown: '# Test\n## Goal\nImplement\n## Scope\nproduct.txt\n## Done when\nresult', goalIds: ['G01'] });
   const result = await runGoalLoop({ paths: w.paths, config, taskSet, store, runId, log: createLogger(), flags: {maxTasks: 1} });
@@ -231,5 +238,34 @@ test('pilot runs fixture worker and reviewers in the private checkout with logs 
   assert.ok(store.listSessions({runId}).some(s => s.kind === 'advisor_post'));
   assert.ok(store.listSessions({runId}).some(s => s.kind === 'code_review'));
   assert.ok(store.listSessions({runId}).every(s => s.prompt_path?.startsWith(f.paths.runs)));
+  assert.equal(w.budget.summary().sessions, 6);
+  assert.equal(w.budget.summary().pending, 0);
+  w.budget.pause();
   assert.deepEqual(fingerprint(f.root), before);
+});
+
+test('pilot provider sees replacement environment and only a session-local prompt path', async t => {
+  const f = setup(t);
+  const w = (await f.prepare())(f);
+  const {store, config} = f;
+  store.createRun({ id: runId, taskSet, mode: 'goals', workspaceId: w.row.id, pid: process.pid, branch: w.row.branch });
+  const session = {paths: w.paths, store, taskSet, runId, config, kind: 'execution' as const, taskId: 'D01', prompt: 'x'.repeat(128000)};
+  assert.throws(() => launchAgentSession(session), /budget/);
+  w.budget = startBudget(store, w.row.id, runId, config);
+  assert.throws(() => launchAgentSession({...session, cli:{provider:'codex'}}), /credential|route/);
+  process.env.PILOT_AMBIENT = 'canary';
+  t.after(() => {delete process.env.PILOT_AMBIENT;});
+  const dir = join(w.paths.root, '.symphony', 'fixtures');
+  mkdirSync(dir, {recursive:true});
+  const command = 'node -e "require(\'fs\').writeFileSync(\'received.json\',JSON.stringify([process.env.PILOT_AMBIENT,process.env.HOME]))"';
+  writeFileSync(join(dir,'D01.execution.jsonl'), [JSON.stringify({type:'fake_run',command}),
+    JSON.stringify({type:'result', result:'ok', total_cost_usd: 0.01})].join('\n'));
+  const result = await launchAgentSession(session).done;
+  assert.ok(result.outcome.result.ok, result.outcome.stderrTail);
+  const [canary,home] = JSON.parse(readFileSync(join(w.paths.root,'received.json'),'utf8'));
+  assert.equal(canary,null);
+  assert.ok(home.startsWith(w.layout.checks));
+  assert.equal(readFileSync(join(dirname(home),'prompt.md'),'utf8'),session.prompt);
+  assert.equal(w.budget.summary().spentUsd,0.01);
+  w.budget.pause();
 });

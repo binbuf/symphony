@@ -1,18 +1,11 @@
 import { spawn, spawnSync } from 'node:child_process';
+import { confirmTreeExit, terminateWindowsTree } from './process-tree.js';
 
 export interface VerifyResult {
+  shutdownError?: string;
   ok: boolean;
   code: number | null;
   output: string;
-}
-
-function killTree(pid: number | undefined, child: ReturnType<typeof spawn>): void {
-  if (!pid) { try { child.kill('SIGKILL'); } catch { /* ignore */ } return; }
-  if (process.platform === 'win32') {
-    try { spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' }); } catch { /* ignore */ }
-  } else {
-    try { process.kill(-pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch { /* ignore */ } }
-  }
 }
 
 /**
@@ -24,15 +17,16 @@ export function runVerify(
   command: string,
   timeoutMs: number,
   extraEnv?: Record<string, string>,
-  opts: { signal?: AbortSignal } = {},
+  opts: { signal?: AbortSignal; replacementEnv?: NodeJS.ProcessEnv; onSpawn?: (pid: number) => void } = {},
 ): Promise<VerifyResult> {
   return new Promise((resolve) => {
+    if (opts.signal?.aborted) return resolve({ok: false, code: null, output: '[verify aborted]'});
     let child: ReturnType<typeof spawn>;
     try {
       child = spawn(command, {
         cwd: root,
-        shell: true,
-        env: { ...process.env, ...extraEnv },
+      shell: opts.replacementEnv?.ComSpec ?? true,
+      env: opts.replacementEnv ?? { ...process.env, ...extraEnv },
         windowsHide: true,
         detached: process.platform !== 'win32',
       });
@@ -43,6 +37,8 @@ export function runVerify(
     const chunks: string[] = [];
     let settled = false;
     let timedOut = false;
+    let aborted = false;
+    let windows: ReturnType<typeof terminateWindowsTree> | undefined;
     let timer: NodeJS.Timeout | undefined;
     const finish = (res: VerifyResult) => {
       if (settled) return;
@@ -51,33 +47,48 @@ export function runVerify(
       opts.signal?.removeEventListener('abort', onAbort);
       resolve(res);
     };
-    const onAbort = () => {
-      killTree(child.pid, child);
-      finish({ ok: false, code: null, output: `${chunks.join('').trim()}\n[verify aborted]`.trim() });
+    const cancel = (timeout: boolean) => {
+      if (aborted || timedOut || settled) return;
+      timedOut = timeout;
+      aborted = !timeout;
+      if (!child.pid) return;
+      if (process.platform === 'win32') windows = terminateWindowsTree(child.pid);
+      else try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
     };
-    if (opts.signal?.aborted) { onAbort(); return; }
+    const onAbort = () => cancel(false);
     opts.signal?.addEventListener('abort', onAbort, { once: true });
     child.stdout?.setEncoding('utf8');
     child.stderr?.setEncoding('utf8');
-    child.stdout?.on('data', (d: string) => chunks.push(d));
-    child.stderr?.on('data', (d: string) => chunks.push(d));
-    timer = setTimeout(() => {
-      timedOut = true;
-      killTree(child.pid, child);
-    }, Math.max(1, timeoutMs));
+    let size = 0;
+    const append = (d: string) => {
+      if (size < 256000 || !opts.replacementEnv) chunks.push(d);
+      size += d.length;
+    };
+    child.stdout?.on('data', append);
+    child.stderr?.on('data', append);
+    timer = setTimeout(() => cancel(true), Math.max(1, timeoutMs));
     timer.unref?.();
     child.on('error', (e) => {
       const output = `${chunks.join('').trim()}\n[verify could not run: ${e.message}]`.trim();
       finish({ ok: false, code: null, output });
     });
-    child.on('close', (code) => {
+    child.on('close', async (code) => {
+      if (timer) clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', onAbort);
       const output = chunks.join('').trim();
-      if (timedOut) {
-        finish({ ok: false, code: null, output: `${output}\n[verify timed out after ${Math.round(timeoutMs / 60_000)} min]`.trim() });
+      if (timedOut || aborted) {
+        const detail = aborted ? 'aborted' : 'timed out after ' + Math.round(timeoutMs / 60000) + ' min';
+        let shutdownError: string | undefined;
+        try { if (child.pid) await confirmTreeExit(child.pid, windows); }
+        catch (e) { shutdownError = (e as Error).message; }
+        finish({ ok: false, code: null, output: `${output}\n[verify ${detail}]`.trim(), ...(shutdownError ? {shutdownError} : {}) });
         return;
       }
       finish({ ok: code === 0, code, output });
     });
+    if (child.pid) {
+      try { opts.onSpawn?.(child.pid); } catch { onAbort(); }
+    }
   });
 }
 

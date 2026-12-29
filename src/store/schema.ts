@@ -450,6 +450,25 @@ ALTER TABLE workspaces ADD COLUMN projection_json TEXT;
 ALTER TABLE workspaces ADD COLUMN pending_commit TEXT;
 ALTER TABLE workspaces ADD COLUMN pending_task TEXT;
 ` },
+  { version: 10, name: 'workspace-budget', sql: `
+ALTER TABLE workspaces ADD COLUMN budget_policy TEXT;
+ALTER TABLE workspaces ADD COLUMN active_run TEXT REFERENCES runs(id);
+CREATE TABLE pilot_reservations (
+  session_id TEXT PRIMARY KEY NOT NULL,
+  task_id TEXT,
+  kind TEXT,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  run_id TEXT NOT NULL REFERENCES runs(id),
+  provider TEXT NOT NULL,
+  policy TEXT NOT NULL,
+  reserved_usd REAL NOT NULL,
+  unresolved INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL,
+  settled INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX pilot_spend ON pilot_reservations(workspace_id, settled);
+` },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

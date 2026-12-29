@@ -335,10 +335,14 @@ export function makeRunner(ctx: SharedRunCtx, opts: { retry?: boolean } = {}): A
       lastError = `${classified.category}: ${classified.message}`;
       if (fatalCategory(ctx.config, classified.category)) return { ok: false, text: res.outcome.result.text || res.outcome.allText, costUsd: res.outcome.costUsd, error: lastError };
       if (!classified.transient || attempt >= attempts) return { ok: false, text: res.outcome.result.text || res.outcome.allText, costUsd: res.outcome.costUsd, error: lastError };
-      await sleep(retryDelayMs(ctx.config.retry, attempt, classified.retryAfterSec), ctx.signal);
+      await waitForRetry(ctx, retryDelayMs(ctx.config.retry, attempt, classified.retryAfterSec));
     }
     return { ok: false, text: '', error: lastError || 'auxiliary session failed' };
   };
+}
+
+function waitForRetry(ctx: SharedRunCtx, ms: number): Promise<void> {
+  return ctx.paths.pilot?.budget?.wait(ms, ctx.signal) ?? sleep(ms, ctx.signal);
 }
 
 export function evidenceMode(config: Config, role: ModelRoleName, overrides: Pick<SharedRunCtx, 'cli' | 'env'> = {}): boolean {
@@ -763,6 +767,7 @@ async function runExecutionWithTimeoutCheck(
               taskSet: ctx.taskSet,
               taskId: item.id,
               fixtureTaskId: 'timeout_check',
+              ...(ctx.paths.pilot ? {cli: ctx.cli, env: ctx.env} : {}),
               signal: checkAbort.signal,
               kind: 'timeout_check',
               role: ctx.config.timeoutCheck.role,
@@ -1628,7 +1633,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
             const waitMs = Math.max(10, budgetMs > 0 ? Math.min(pollMs, remaining || pollMs) : pollMs);
             addEvent(ctx, { taskId: item.id, type: 'flex_wait', message: `flex capacity unavailable; waiting ${waitMs}ms (poll ${ctx.config.flex.pollIntervalSec}s, maxWaitMin=${ctx.config.flex.maxWaitMin})` });
             const waitStart = Date.now();
-            await sleep(waitMs, ctx.signal);
+            await waitForRetry(ctx, waitMs);
             const actual = Date.now() - waitStart;
             flexWaitMs += actual;
             flexEpisodeWaitMs += actual;
@@ -1655,7 +1660,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
             ctx.store.updateTask(item.id, ctx.taskSet, { transient_retries: tr + 1 });
             const delay = retryDelayMs(ctx.config.retry, tr + 1, classified.retryAfterSec);
             addEvent(ctx, { taskId: item.id, type: 'warning', level: 'warning', message: `transient ${classified.category} failure; retry ${tr + 1}/${ctx.config.retry.maxAttempts} in ${Math.round(delay / 1000)}s: ${squash(classified.message, 180)}` });
-            if (delay > 0) await sleep(delay, ctx.signal);
+          if (delay > 0) await waitForRetry(ctx, delay);
             sessionCount = Math.max(0, sessionCount - 1);
             continue;
           }

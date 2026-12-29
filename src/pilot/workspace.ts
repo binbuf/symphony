@@ -29,6 +29,7 @@ interface Projection {
 }
 
 export interface PilotWorkspace {
+  budget?: import('./budget.js').PilotBudget;
   controller: Paths;
   paths: Paths;
   row: WorkspaceRow;

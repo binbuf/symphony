@@ -39,6 +39,7 @@ export function pilotChecks(paths: Paths, config: Config, mode: string, set = ''
   const fail = (detail: string) => checks.push({ name: 'pilot', level: 'fail', detail });
   const ok = (name: string, detail: string) => checks.push({ name, level: 'ok', detail });
   const { limits, goals } = config;
+  if (cli.budgetUsd !== undefined && (!Number.isFinite(cli.budgetUsd) || cli.budgetUsd <= 0)) fail('--budget must be finite and positive');
   if (mode !== 'goals') fail('trusted_local requires goals mode');
   if (cli.baseline !== undefined || cli.replan) fail('Cannot use --baseline or --replan with trusted_local');
   try {

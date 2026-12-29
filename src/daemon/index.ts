@@ -17,6 +17,7 @@ import { WatchMonitor, runWatchDigest } from '../monitors/watch.js';
 import type { Paths } from '../paths.js';
 import { assertStandardExecution } from '../pilot/profile.js';
 import { recoverPilotWorkspace } from '../pilot/workspace.js';
+import { recoverBudget } from '../pilot/budget.js';
 import { checkpointPrefix } from '../git.js';
 import { parsePersistedSnapshot, runRalphLoop, newRunControl, unionProtectedPaths, type RalphFlags, type RunControl } from '../ralph/index.js';
 import { openStore, type SymphonyStore } from '../store/index.js';
@@ -116,6 +117,7 @@ export async function reconcileOrphans(
     if (paths.pilot) {
       paths.pilot.assertCurrent();
       recoverIndex(paths);
+      recoverBudget(store, paths.pilot.row.id);
     }
     let protectedPaths: string[] = paths.pilot?.protectedPaths ?? [];
     if (!paths.pilot && run.mode === 'goals') {

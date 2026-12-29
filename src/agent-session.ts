@@ -1,4 +1,6 @@
 import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { childEnvironment } from './pilot/environment.js';
 import type { Config, ModelRoleName, SessionSpec } from './config.js';
 import { resolveSession } from './config.js';
 import type { Logger, RunSinks } from './logger.js';
@@ -181,6 +183,22 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
   }
 
   const id = newSessionId(opts.kind);
+  const pilot = opts.paths.pilot;
+  const budget = pilot?.budget;
+  let replacementEnv: NodeJS.ProcessEnv | undefined;
+  let publicPrompt: string | undefined;
+  if (pilot) {
+    if (!budget || budget.runId !== opts.runId || !opts.store || opts.store.getRun(budget.runId)?.workspace_id !== pilot.row.id) {
+      throw new UsageError('Pilot session requires an active workspace budget');
+    }
+    if (provider.name !== 'fake') throw new UsageError('No credential-isolated provider route for ' + provider.name);
+    const parent = opts.taskId ? opts.store.getTask(opts.taskId, pilot.row.task_set)?.parent_id : null;
+    spec.budgetUsd = budget.reserve(id, spec, parent ?? opts.taskId ?? undefined, opts.kind);
+    const scratch = join(pilot.layout.checks, 'session-' + id);
+    replacementEnv = childEnvironment(scratch);
+    publicPrompt = join(scratch, 'prompt.md');
+    writeFileSync(publicPrompt, opts.prompt, { flag: 'wx', mode: 0o600 });
+  }
   const runsDir = opts.paths.runs;
   ensureDir(runsDir);
   const sinks = openRunSinks(runsDir, id);
@@ -197,7 +215,7 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
   const providerCommand = provider.buildCommand({
     bin: effectiveSpec.bin,
     prompt: opts.prompt,
-    promptFile: promptPath,
+    promptFile: publicPrompt ?? promptPath,
     taskId: taskIdForFake,
     attempt: 1,
     kind: opts.kind,
@@ -243,10 +261,12 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
 
   let spawnedPid: number | undefined;
   const session = startSession({
+    replacementEnv,
     spec: providerCommand,
     provider,
     cwd,
-    timeoutMs: Math.max(50, Math.round((opts.timeoutMin ?? effectiveSpec.timeoutMin) * 60_000)),
+    timeoutMs: budget ? budget.deadline((opts.timeoutMin ?? effectiveSpec.timeoutMin) * 60000)
+      : Math.max(50, Math.round((opts.timeoutMin ?? effectiveSpec.timeoutMin) * 60_000)),
     idleTimeoutMs: readOnly ? 0 : (opts.config.timeoutCheck.enabled ? 0 : Math.max(50, Math.round(opts.config.timeoutCheck.idleFallbackMin * 60_000))),
     sinks,
     liveMaxChars: 400,
@@ -288,6 +308,7 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
   const done = (async (): Promise<AgentSessionResult> => {
     const outcome = await session.done.finally(() => opts.signal?.removeEventListener('abort', abort));
     await sinks.close().catch(() => {});
+    if (budget && outcome.shutdownError) throw new UsageError('Unable to confirm pilot shutdown: ' + outcome.shutdownError);
     const resultBlock = parseResultBlock(outcome.result.text || outcome.allText);
     if (sessionIdRow && opts.store) {
       const status = statusFromOutcome(outcome);
@@ -332,6 +353,8 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
         }
       }
     }
+    budget?.settle(id, outcome.costUsd);
+    pilot?.assertCurrent();
     const logUsage = outcome.costUsd !== undefined
       ? ` · $${outcome.costUsd.toFixed(4)}`
       : ` · unmetered${outcome.usage ? ` (${(outcome.usage.inputTokens ?? 0) + (outcome.usage.outputTokens ?? 0) + (outcome.usage.reasoningTokens ?? 0)} tok)` : ''}`;

@@ -10,6 +10,7 @@ import { fmtTime } from './util.js';
 export type KillReason = 'timeout' | 'stall' | 'interrupt' | 'quit' | 'force';
 
 export interface SessionOpts {
+  replacementEnv?: NodeJS.ProcessEnv;
   spec: SpawnSpec;
   provider: Provider;
   cwd: string;
@@ -87,7 +88,7 @@ export function startSession(o: SessionOpts): Session {
 
   let child: ChildProcess;
   try {
-    const env = { ...process.env, ...(o.spec.env ?? {}) };
+    const env = o.replacementEnv ?? { ...process.env, ...(o.spec.env ?? {}) };
     const launch = resolveSpawn(o.spec.bin, o.spec.args, { env, cwd: o.cwd });
     child = spawn(launch.command, launch.args, {
       cwd: o.cwd,
