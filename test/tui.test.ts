@@ -9,6 +9,21 @@ import { tempDir } from './helpers.js';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+test('late attach immediately shows the live child and pins its latest progress across noisy streams', async () => {
+  const store = openMemoryStore();
+  store.createRun({ id: 'live', pid: process.pid, status: 'running' });
+  store.upsertTask({ id: 'T01', title: 'Parent', status: 'running' });
+  store.addEvent({ runId: 'live', taskId: 'T01.1', type: 'progress', message: 'T01.1 checking textures' });
+  for (let n = 0; n < 500; n++) store.addEvent({ runId: 'live', taskId: 'T01', type: 'stream', message: 'old' });
+  store.addEvent({ runId: 'live', taskId: 'T01.1', type: 'status', message: 'child output' });
+  const app = render(React.createElement(App, {store, paths: resolvePaths(tempDir()), runId: 'live', pollMs: 1000}));
+  try {
+    await sleep(100);
+    assert.match(app.lastFrame()!, /T01.1 checking textures/);
+    assert.match(app.lastFrame()!, /child output/);
+  } finally { app.unmount(); store.close(); }
+});
+
 test('Ink TUI q detaches without stopping the daemon and S opens the stop modal', async () => {
   const dir = tempDir('symphony-tui-');
   const paths = resolvePaths(dir);

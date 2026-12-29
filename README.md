@@ -179,6 +179,42 @@ terminating its process tree. The next run performs crash recovery in that case.
 Run-scoped control commands and live stream events live in SQLite (`control_queue`, `events`).
 A new daemon expires stale commands targeting a dead run.
 
+## Reading live progress
+
+Standard runs write progress to the daemon log, the configured project log and
+the attach view. Press `f` to switch from all events to progress. The header
+keeps the latest update visible while tool output scrolls. Selecting a parent
+also shows its children. Completed subtask counts exclude superseded work.
+
+```yaml
+logging:
+  level: progress
+  heartbeatSeconds: 60
+  showAgentActivity: true
+  streamVerification: true
+  showResourceUsage: true
+```
+
+These are the defaults. `quiet` suppresses routine progress but keeps the
+existing session logs and failures. `verbose` allows more frequent activity
+updates. Set `heartbeatSeconds` to zero to disable periodic messages.
+
+Each heartbeat reports the foreground phase, elapsed time and time left.
+Activity comes from agent events, verifier output or sampled process activity.
+An interval without observed activity shows **Quiet**. Five such intervals
+and at least five minutes of silence show **Possible stall**. This is advisory.
+Existing timeout and stop policies still control the worker. Sampling uses
+local OS tools and reports the cumulative CPU seconds and summed resident
+memory of currently living processes. Child processes can exit between samples.
+On Windows the sampler can also identify a running Godot validator.
+
+Verification progress recognizes bracketed results such as `[passed ] smoke`
+and reports test output as it arrives. Buffered tools can delay individual
+results until exit. A command may succeed while a device check remains blocked.
+The progress feed uses tool categories and short file names. Raw commands,
+model replies and full check output stay out of activity summaries. No extra
+model calls are needed. Isolated pilots keep their separate evidence workflow.
+
 ## Ralph loop, Advisor mode & read-only enforcement
 
 Each execution session runs in a fresh context window. The read-only **Ralph Boundary Manager**

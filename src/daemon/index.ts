@@ -1,4 +1,5 @@
 import { OperatorStop } from '../quit.js';
+import { LiveProgress, liveProgress } from '../monitors/live-progress.js';
 import { pruneSessionFiles } from '../retention.js';
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync } from 'node:fs';
 import { confirmTreeExit, terminateWindowsTree } from '../process-tree.js';
@@ -258,6 +259,7 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
   const store = openStore(paths);
   let lockAcquired = false;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let reporter: LiveProgress | undefined;
   let controlPoll: ReturnType<typeof setInterval> | undefined;
   let watch: WatchMonitor | undefined;
   const control: RunControl = newRunControl();
@@ -319,8 +321,13 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
     }
 
     const started = Date.now();
+    if (!goalsDryRun && !workspace) {
+      reporter = new LiveProgress(config.logging, store, log, runId, taskSet);
+      liveProgress.set(paths, reporter);
+    }
     heartbeat = setInterval(() => {
       try { store.heartbeatRun(runId); } catch { /* ignore */ }
+      void reporter?.tick().catch(() => {});
       if(workspace?.budget) {
         try {workspace.budget.heartbeat();workspace.budget.deadline(1);}
         catch {control.stopRequested=true;control.active?.kill('force');}
@@ -471,10 +478,12 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
         result = { status: control.forceStopRequested ? 'stopped' as const : 'paused' as const,
           reason: control.forceStopRequested ? 'Force stop immediately' : e.message, exitCode: 0, processed: 0 };
       } else if (e instanceof RunCeilingError) {
+        reporter?.finish('Budget limit', e.message);
         store.updateRun(runId, { status: 'halted', halt_category: 'budget', halt_reason: e.message, ended_at: nowIso(), exit_code: 3 });
         store.addEvent({ runId, taskSet, taskId: e.taskId ?? null, type: 'halt', level: 'error', message: `budget: ${e.message}` });
         return 3;
       } else if (e instanceof UsageError) {
+        reporter?.finish('Preflight failed', e.message);
         if(workspace) log.error(e.message);
         store.updateRun(runId, { status: 'error', halt_category: 'preflight', halt_reason: e.message, ended_at: nowIso(), exit_code: e.exitCode });
         store.addEvent({ runId, taskSet, type: 'error', level: 'error', message: e.message });
@@ -483,7 +492,8 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
         const msg = (e as Error).stack ?? String(e);
         store.updateRun(runId, { status: 'error', halt_category: 'error', halt_reason: (e as Error).message, ended_at: nowIso(), exit_code: 1 });
         store.addEvent({ runId, taskSet, type: 'error', level: 'error', message: msg });
-        log.error(`daemon error: ${msg}`);
+        if (reporter) reporter.finish('error', (e as Error).message);
+        else log.error(`daemon error: ${msg}`);
         return 1;
       }
     }
@@ -491,6 +501,12 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
     if ((control.pauseRequested || result.status === 'paused') && watch?.isRunning)
       interrupt.abort(new OperatorStop('boundary'));
     const finalStatus = result.status === 'error' && result.halt ? 'halted' : result.status;
+    const retryable = result.exitCode === 2 && store.listTasks(taskSet, { modeScope: mode })
+      .some(t => !t.parent_id && t.status === 'failed');
+    reporter?.finish(finalStatus, result.halt?.reason ?? result.reason,
+      retryable && /^[\w.-]+$/.test(taskSet)
+        ? 'After fixing the failure, run symphony start --mode ' + mode + (taskSet === 'default' ? '' : ' --set ' + taskSet) + ' --retry'
+        : undefined);
     store.updateRun(runId, {
       status: finalStatus,
       current_task_id: null,
@@ -526,6 +542,7 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
     return result.exitCode;
   } finally {
     if (heartbeat) clearInterval(heartbeat);
+    liveProgress.delete(paths);
     if (controlPoll) clearInterval(controlPoll);
     watch?.stop();
     // Drain in-flight watch digests before closing SQLite so critical-event digests are not lost.

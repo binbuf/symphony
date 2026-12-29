@@ -1,3 +1,4 @@
+import { liveProgress, checkName } from '../monitors/live-progress.js';
 import { execFileSync } from 'node:child_process';
 import { checkInterruption, OperatorStop } from '../quit.js';
 import { randomUUID } from 'node:crypto';
@@ -138,9 +139,14 @@ export function verifyAttempts(w:PilotWorkspace,ids:string[]) {
 export async function runCheck(paths:Paths,command:string,timeoutMs:number,scope:CheckScope,
     extraEnv?:Record<string,string>):Promise<VerifyResult> {
   checkInterruption(scope.signal);
-  const result = paths.pilot
-    ? await pilotCheck(paths,command,timeoutMs,scope,extraEnv)
-    : await runVerify(paths.root,command,timeoutMs,extraEnv,{signal:scope.signal});
+  const check = liveProgress.get(paths)?.begin('Verifying ' + checkName(command), timeoutMs, scope.scenario);
+  let result: VerifyResult;
+  try {
+    result = paths.pilot
+      ? await pilotCheck(paths,command,timeoutMs,scope,extraEnv)
+      : await runVerify(paths.root,command,timeoutMs,extraEnv,{signal:scope.signal,onOutput:check?.chunk,onSpawn:check?.spawn});
+    check?.end(result.ok ? 'passed' : result.code === null ? 'interrupted or timed out' : 'failed (exit ' + result.code + ')', !result.ok);
+  } finally { check?.end('interrupted', true); }
   // Close any pilot attempt before unwinding out of the verification loop.
   if (scope.signal?.reason instanceof OperatorStop && result.shutdownError)
     throw new Error('Cannot confirm check shutdown: ' + result.shutdownError);

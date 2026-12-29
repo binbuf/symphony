@@ -188,6 +188,13 @@ halt:
   maxAttemptsPerTask: 3
   onCategories: [auth, billing, usage_limit, model, config]
 
+logging:
+  level: progress           # quiet | progress | verbose
+  heartbeatSeconds: 60      # 0 disables periodic updates
+  showAgentActivity: true
+  streamVerification: true
+  showResourceUsage: true   # best-effort worker process tree sampling
+
 ui:
   tui: true
   timeZone: local

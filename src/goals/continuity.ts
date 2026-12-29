@@ -12,7 +12,9 @@ export function planningPolicy(ctx:SharedRunCtx){
   const path=discoverConfig(ctx.paths.pilot?.controller ?? ctx.paths,ctx.cli?.configPath,ctx.env).path;
   const {role,provider,model,modelProvider,variant,safe,noNudge}=ctx.cli ?? {};
   const routing={role,provider,model,modelProvider,variant,safe:!!safe,noNudge:!!noNudge};
-  return digest(canonical({path,file:path?digest(readFileSync(path)):null,config:ctx.config,routing}));
+  // Observability defaults must not invalidate handoffs made before logging was added.
+  const {logging, ...config} = ctx.config;
+  return digest(canonical({path,file:path?digest(readFileSync(path)):null,config,routing}));
 }
 
 export function gateLedger(store:SymphonyStore,set:string,doc:ParsedGoalsDoc,design:string,tree:string,prior:string[]=[]){

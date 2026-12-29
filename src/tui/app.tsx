@@ -55,7 +55,7 @@ export interface AppProps {
   };
 }
 
-const FILTERS = ['all', 'text', 'tool', 'error'] as const;
+const FILTERS = ['all', 'progress', 'text', 'tool', 'error'] as const;
 
 function statusGlyph(status: string): string {
   switch (status) {
@@ -94,6 +94,7 @@ function summarizeLatestReview(passes: ReviewPassRow[], kind: 'code_review' | 'a
 
 function eventMatchesFilter(e: EventRow, filter: typeof FILTERS[number]): boolean {
   if (filter === 'all') return true;
+  if (filter === 'progress') return e.type === 'progress' || e.type === 'halt';
   if (filter === 'error') return e.level === 'error' || /error|fail|halt|blocked/i.test(e.message);
   if (filter === 'tool') return /\[tool_use\]|\[tool_result\]|\[tool\]/i.test(e.message);
   return e.type !== 'stream' || /\[text\]|\[thinking\]/i.test(e.message);
@@ -110,6 +111,7 @@ export function App(props: AppProps): React.ReactElement {
   const [forceError, setForceError] = useState(false);
   const [tasks, setTasks] = useState<TaskRow[]>(initial?.tasks ?? []);
   const [events, setEvents] = useState<EventRow[]>(initial?.events ?? []);
+  const [latest, setLatest] = useState<EventRow | undefined>(() => initial?.events?.filter(e => e.type === 'progress').at(-1));
   const [goals, setGoals] = useState<GoalRow[]>(initial?.goals ?? []);
   const [reviewPasses, setReviewPasses] = useState<ReviewPassRow[]>(initial?.reviewPasses ?? []);
   const [openFindings, setOpenFindings] = useState<ReviewFindingRow[]>(initial?.openFindings ?? []);
@@ -160,8 +162,13 @@ export function App(props: AppProps): React.ReactElement {
       }
       setRoleCosts([...byRole.entries()].filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]));
     }
-    const newEvents = s.listEvents({ runId: id, afterId: lastEventId.current, limit: 200 });
+    // Start at the live tail. Replaying thousands of tool calls hides the
+    // current phase for minutes when attaching to a long-running task.
+    if (!lastEventId.current && id) setLatest(s.listEvents({ runId: id, type: 'progress', limit: 1 })[0]);
+    const newEvents = s.listEvents({ runId: id, afterId: lastEventId.current || undefined, limit: 200 });
     if (newEvents.length) {
+      const current = newEvents.filter(e => e.type === 'progress').at(-1);
+      if (current) setLatest(current);
       lastEventId.current = newEvents[newEvents.length - 1].id;
       setEvents((prev) => [...prev, ...newEvents].slice(-400));
     }
@@ -181,14 +188,15 @@ export function App(props: AppProps): React.ReactElement {
   const filteredEvents = useMemo(() => {
     let list = events.filter((e) => eventMatchesFilter(e, filter));
     if (selectedTask) {
-      const taskEvents = list.filter((e) => e.task_id === selectedTask.id);
+      const taskEvents = list.filter((e) => e.task_id === selectedTask.id || e.task_id?.startsWith(selectedTask.id + '.') ||
+        (!e.task_id && (e.type === 'progress' || e.type === 'halt')));
       if (taskEvents.length) list = taskEvents;
     }
     return list;
   }, [events, filter, selectedTask]);
   const rows = Math.max(10, (stdout as unknown as { rows?: number }).rows ?? 24);
   const taskLinesBudget = Math.max(3, Math.min(8, rows - 14));
-  const outputLinesBudget = Math.max(3, rows - taskLinesBudget - 11 - (quit ? 1 : 0));
+  const outputLinesBudget = Math.max(3, rows - taskLinesBudget - 11 - (quit ? 1 : 0) - (latest ? 1 : 0));
   const maxOffset = Math.max(0, filteredEvents.length - outputLinesBudget);
   const clampedOffset = Math.max(0, Math.min(outputOffset, maxOffset));
   const visibleEvents = follow
@@ -289,6 +297,9 @@ export function App(props: AppProps): React.ReactElement {
         <Text bold>Symphony v2{isGoalsMode ? ' [GOALS]' : ''} · {project} (run {run?.id ?? 'none'} · pid {run?.pid ?? '-'} · {(run?.status ?? 'offline').toUpperCase()} · {fmtDuration(elapsed)} · {fmtCost(run?.total_cost_usd ?? 0)})</Text>
         {quit ? <Text bold color="yellow">Quit mode: {quit}{forceError && live(run) ? ' · shutdown unconfirmed' : ''}</Text> : null}
         {progress ? <Text dimColor>{progress}</Text> : null}
+        {latest ? <Text bold color={latest.level === 'error' ? 'red' : latest.level === 'warning' ? 'yellow' : 'cyan'}>
+          {fmtTime(new Date(latest.created_at))} · {latest.message}
+        </Text> : null}
         {isGoalsMode ? (
           <Text color="green">
             Goals: must {mustMet}/{mustGoals.length}{shouldGoals.length ? ` · should ${shouldMet}/${shouldGoals.length}` : ''} · CodeRev: {codeRevSummary} · ArtPass: {artPassSummary} · Findings: {openFindings.length} · [g] Details

@@ -46,7 +46,7 @@ export function writeFakeConfig(dir: string, extra = ''): void {
 advisor: { enabled: false }
 watch: { enabled: false }
 timeoutCheck: { enabled: false }
-verify: { command: "true", infer: false }
+verify: { command: "node -e process.exit(0)", infer: false }
 ${extra}`);
 }
 

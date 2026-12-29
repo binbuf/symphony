@@ -203,6 +203,14 @@ export interface HaltConfig {
   onCategories: string[];
 }
 
+export interface LoggingConfig {
+  level: 'quiet' | 'progress' | 'verbose';
+  heartbeatSeconds: number;
+  showAgentActivity: boolean;
+  streamVerification: boolean;
+  showResourceUsage: boolean;
+}
+
 export interface UiConfig {
   tui: boolean;
   timeZone: TimeZone;
@@ -270,6 +278,7 @@ export interface Config {
   retry: RetryConfig;
   halt: HaltConfig;
   ui: UiConfig;
+  logging: LoggingConfig;
   slack: SlackConfig;
   hooks: HooksConfig;
   paths: PathOverrides;
@@ -450,6 +459,7 @@ export const DEFAULTS: Config = {
     onCategories: ['auth', 'billing', 'usage_limit', 'model', 'config'],
   },
   ui: { tui: true, timeZone: 'local' },
+  logging: { level: 'progress', heartbeatSeconds: 60, showAgentActivity: true, streamVerification: true, showResourceUsage: true },
   slack: {
     enabled: false,
     apiKeyEnv: 'SLACK_BOT_TOKEN',
@@ -768,6 +778,13 @@ const rawConfigSchema = z.strictObject({
   limits: limitsSchema,
   retry: retrySchema,
   halt: haltSchema,
+  logging: z.strictObject({
+    level: z.enum(['quiet', 'progress', 'verbose']).optional(),
+    heartbeatSeconds: z.number().int().min(0).max(86400).optional(),
+    showAgentActivity: z.boolean().optional(),
+    streamVerification: z.boolean().optional(),
+    showResourceUsage: z.boolean().optional(),
+  }).prefault({}),
   ui: z.strictObject({
     tui: z.boolean().optional(),
     timeZone: z.union([z.string(), z.number()]).optional(),
@@ -1143,6 +1160,7 @@ export function loadConfig(paths: Paths, cli: CliOverrides = {}, env: NodeJS.Pro
     retry: mergeDeep(DEFAULTS.retry as unknown as Record<string, unknown>, parsed.retry) as unknown as RetryConfig,
     halt: mergeDeep(DEFAULTS.halt as unknown as Record<string, unknown>, parsed.halt) as unknown as HaltConfig,
     ui: { tui: parsed.ui.tui ?? DEFAULTS.ui.tui, timeZone },
+    logging: { ...DEFAULTS.logging, ...parsed.logging },
     slack: mergeDeep(DEFAULTS.slack as unknown as Record<string, unknown>, parsed.slack) as unknown as SlackConfig,
     hooks: mergeDeep(DEFAULTS.hooks as unknown as Record<string, unknown>, parsed.hooks) as unknown as HooksConfig,
     paths: mergeDeep(DEFAULTS.paths as unknown as Record<string, unknown>, parsed.paths) as unknown as PathOverrides,
@@ -1302,6 +1320,12 @@ export function configToYaml(config: Config): string {
     `  maxConsecutiveFailures: ${config.halt.maxConsecutiveFailures}`,
     `  maxAttemptsPerTask: ${config.halt.maxAttemptsPerTask}`,
     `  onCategories: ${JSON.stringify(config.halt.onCategories)}`,
+    `logging:`,
+    `  level: ${config.logging.level}`,
+    `  heartbeatSeconds: ${config.logging.heartbeatSeconds}`,
+    `  showAgentActivity: ${config.logging.showAgentActivity}`,
+    `  streamVerification: ${config.logging.streamVerification}`,
+    `  showResourceUsage: ${config.logging.showResourceUsage}`,
     `ui:`,
     `  tui: ${config.ui.tui}`,
     `  timeZone: ${JSON.stringify(config.ui.timeZone)}`,

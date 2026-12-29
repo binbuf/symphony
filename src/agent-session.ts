@@ -1,4 +1,5 @@
 import { OperatorStop, checkInterruption } from './quit.js';
+import { liveProgress } from './monitors/live-progress.js';
 import { requireInputs,verifyDelivery } from './media.js';
 import { redact } from './retention.js';
 import { writeFileSync } from 'node:fs';
@@ -301,6 +302,8 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
     }
   })();
   let spawnedPid: number | undefined;
+  const activity = opts.kind === 'watch' || opts.kind === 'timeout_check' ? undefined :
+    liveProgress.get(opts.paths)?.begin(opts.kind.replaceAll('_', ' ') + ' · ' + effectiveSpec.providerName, timeoutMs, opts.taskId ?? undefined);
   const session = startSession({
     replacementEnv:isolated?.env ?? replacementEnv,
     spec: isolated?.spec ?? providerCommand,
@@ -315,9 +318,11 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
     live: opts.live === true,
     onSpawn: (pid) => {
       spawnedPid = pid;
+      activity?.spawn(pid);
       if (sessionIdRow && opts.store) opts.store.updateSession(id, { child_pid: pid });
     },
     onEvent: (ev) => {
+      activity?.agent(ev);
       try { opts.onEvent?.(ev); } catch { /* observer */ }
       if (opts.store && opts.runId) {
         try {
@@ -348,6 +353,7 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
   const done = (async (): Promise<AgentSessionResult> => {
     try {
       const outcome = await session.done.finally(() => opts.signal?.removeEventListener('abort', abort));
+      activity?.end(statusFromOutcome(outcome), !outcome.result.ok);
       await sinks.close().catch(() => {});
       if (budget && outcome.shutdownError) throw new UsageError('Unable to confirm pilot shutdown: ' + outcome.shutdownError);
       const resultBlock = parseResultBlock(outcome.result.text || outcome.allText);
@@ -420,7 +426,7 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
         jsonlPath,
         promptPath,
       };
-    } finally { isolated?.release(); }
+    } finally { activity?.end('interrupted', true); isolated?.release(); }
   })();
 
   return { id, spec: effectiveSpec, provider, session, sinks, get pid() { return spawnedPid; }, done, kill };

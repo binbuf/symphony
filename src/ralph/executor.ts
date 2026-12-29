@@ -44,6 +44,7 @@ import {
   unionProtectedPaths,
 } from '../goals/design.js';
 import type { GoalVerifyPlan } from '../goals/verify.js';
+import { liveProgress } from '../monitors/live-progress.js';
 import { fireHook, type HookName } from '../hooks.js';
 import type { Logger } from '../logger.js';
 import { isCriticalWatchEvent } from '../monitors/watch.js';
@@ -660,6 +661,7 @@ export async function finalizeTaskOutcome(
     SYMPHONY_COST: String(ctx.store.listSessions({ taskSet: ctx.taskSet, taskId: task.id }).reduce((a, s) => a + Number(s.cost_usd ?? 0), 0).toFixed(4)),
   });
   if (outcome.kind === 'done') {
+    liveProgress.get(ctx.paths)?.milestone(task.id, 'Completed');
     await slackNotify(ctx, 'taskDone', `${task.id} — ${task.title}`, [outcome.summary ?? taskRow?.summary ?? ''], task.id);
     state.consecutiveFailures = 0;
   } else if (outcome.kind === 'blocked' || outcome.kind === 'failed') {
@@ -1780,6 +1782,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
       if (preExecCeiling) return { kind: 'halted', halt: preExecCeiling };
 
       ctx.store.updateTask(item.id, ctx.taskSet, { status: 'running' });
+      liveProgress.get(ctx.paths)?.milestone(item.id, 'Working');
       const steering = [...ctx.store.pendingSteering(ctx.taskSet,task.id),
         ...(ctx.modeScope==='roadmap'?ctx.store.pendingSteering(ctx.taskSet,'__global__'):[])];
       const steeringText = steering.map((s) => `${s.author ? `${s.author}: ` : ''}${s.note}`).join('\n');
@@ -2082,7 +2085,10 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
       }
 
       if (effectiveStatus === 'done' || (effectiveStatus === 'continue' && finished.sliceComplete && item.id === task.id && canAdvance)) {
-        if (item.id !== task.id) ctx.store.updateTask(item.id, ctx.taskSet, { status: 'done', summary: exec.summary });
+        if (item.id !== task.id) {
+          ctx.store.updateTask(item.id, ctx.taskSet, { status: 'done', summary: exec.summary });
+          liveProgress.get(ctx.paths)?.milestone(item.id, 'Completed');
+        }
         if (pendingSubtasks(ctx, task.id).length) {
           ctx.store.updateTask(task.id, ctx.taskSet, { status: 'running', summary: exec.summary });
           continue;
@@ -2102,6 +2108,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
       const attempts = (ctx.store.getTask(item.id, ctx.taskSet)?.attempts ?? 0) + 1;
       const failure = verified?.reason || (verified && !verified.ok ? verifySummary : exec.summary) || 'failed';
       ctx.store.updateTask(item.id, ctx.taskSet, { attempts, summary: failure });
+      liveProgress.get(ctx.paths)?.milestone(item.id, 'Attempt failed · limit ' + ctx.config.halt.maxAttemptsPerTask);
       if (attempts >= ctx.config.halt.maxAttemptsPerTask) {
         const summary = failure;
         ctx.store.updateTask(item.id, ctx.taskSet, { status: 'failed', summary });

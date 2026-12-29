@@ -19,7 +19,8 @@ export function runVerify(
   command: string | readonly string[],
   timeoutMs: number,
   extraEnv?: Record<string, string>,
-  opts: { signal?: AbortSignal; replacementEnv?: NodeJS.ProcessEnv; onSpawn?: (pid: number) => void } = {},
+  opts: { signal?: AbortSignal; replacementEnv?: NodeJS.ProcessEnv; onSpawn?: (pid: number) => void;
+    onOutput?: (stream: 'stdout' | 'stderr', chunk: string) => void } = {},
 ): Promise<VerifyResult> {
   return new Promise((resolve) => {
     if (opts.signal?.aborted) return resolve({ok: false, code: null, output: '[verify aborted]'});
@@ -79,12 +80,13 @@ export function runVerify(
     child.stdout?.setEncoding('utf8');
     child.stderr?.setEncoding('utf8');
     let size = 0;
-    const append = (d: string) => {
+    const append = (stream: 'stdout' | 'stderr', d: string) => {
       if (size < 256000 || !opts.replacementEnv) chunks.push(d);
       size += d.length;
+      try { opts.onOutput?.(stream, d); } catch { /* observation cannot change verification */ }
     };
-    child.stdout?.on('data', append);
-    child.stderr?.on('data', append);
+    child.stdout?.on('data', d => append('stdout', d));
+    child.stderr?.on('data', d => append('stderr', d));
     timer = setTimeout(() => cancel(true), Math.max(1, timeoutMs));
     timer.unref?.();
     child.on('error', (e) => {
