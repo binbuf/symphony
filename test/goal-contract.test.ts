@@ -116,3 +116,11 @@ test('contract check and ratify bind exact goals, binary references, policy and 
     assert.equal(store.getWorkspace('pilot'),undefined);
   }finally{store.close();}
 });
+
+test('synthetic media transport cannot replace a named blocking human inspection',async t=>{
+  const {paths,config,scenario,save}=fixture(t);
+  const {loadContract}=await import('../src/goals/contract.js');
+  scenario.checkId='ui.confirmation';save();
+  config.goals.artPass.requiredModalities=['image','audio','video'];
+  assert.throws(()=>loadContract(paths,config),/human gate/);
+});

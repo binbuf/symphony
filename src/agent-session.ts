@@ -1,3 +1,4 @@
+import { requireInputs,verifyDelivery } from './media.js';
 import { redact } from './retention.js';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -19,6 +20,7 @@ import { UsageError, ensureDir, nowIso, squash, stamp } from './util.js';
 import type { CliOverrides } from './config.js';
 
 export interface LaunchSessionOptions {
+  attachments?:import('./providers/types.js').DeliveredAttachment[];
   paths: Paths;
   config: Config;
   store?: SymphonyStore;
@@ -183,6 +185,11 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
   const provider = getProvider(spec.providerName);
   const readOnly = opts.readOnly === true || spec.readOnly === true;
   if (readOnly) assertReadOnlyProvider(provider);
+  if(opts.attachments?.length){
+    if(!readOnly || opts.kind!=='art_pass')throw new UsageError('Unexpected media delivery',4);
+    requireInputs(provider,spec.model,opts.attachments.map(a=>a.modality),true);
+    verifyDelivery(opts.attachments);
+  }
   if (opts.store && opts.runId) {
     assertRunCeilings(opts.store, opts.runId, opts.config, opts.taskId);
   }
@@ -219,7 +226,7 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
 
   const effectiveSpec: SessionSpec = { ...spec, readOnly };
   const providerCommand = provider.buildCommand({
-    bin: effectiveSpec.bin,
+    bin: effectiveSpec.bin,attachments:opts.attachments,
     prompt: opts.prompt,
     promptFile: publicPrompt ?? promptPath,
     taskId: taskIdForFake,
@@ -235,6 +242,8 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
     cwd,
   });
 
+  if(opts.attachments?.length && JSON.stringify(providerCommand.delivered)!==JSON.stringify(opts.attachments.map(a=>a.sha256)))
+    throw new UsageError('Unassessed media. Adapter failed to attach the manifest.',4);
   let sessionIdRow: string | undefined;
   if (opts.store && opts.runId) {
     opts.store.createSession({

@@ -121,6 +121,14 @@ Set `execution.profile` to `trusted_local`, create a new named goals set, choose
 
 Repeat any custom `--config`, `--goals`, provider and budget overrides consistently. A changed contract, protected input, policy or toolchain requires reconciliation. The controller keeps SQLite and logs in the owner checkout. By default durable files live under `~/.symphony/workspaces/<repo-hash>/<workspace-id>/`. Preserve the private branch, frozen inputs, checks and digest-addressed evidence for review. No automatic cleanup or owner-branch update takes place.
 
+### Runtime and media checks
+
+The opt-in `ui.confirmation` scenario serves the candidate's self-contained `confirmation.html` in Chromium. Install dev dependencies from the lockfile and provide absolute paths in `SYMPHONY_CHROMIUM`, `SYMPHONY_FFMPEG`, `SYMPHONY_FFPROBE` and `PLAYWRIGHT_BROWSERS_PATH` (including Playwright recorder ffmpeg-1013). Use only trusted products with `trusted_local`. Configure `goals.artPass.requiredModalities: [image, audio, video]` and a separate fake reviewer model `fixture-media`. See the [fixture](test/pilot-e2e.test.ts) for transport and [sample page](src/journey.ts) for the expected controls, local storage and inline WAV. The fixture exercises delivery. Leave creative quality with a named human gate.
+
+The browser checks offline retry, persistence on reload, playback events, focus, mute, reduced motion and serious accessibility violations. Review both screenshots, silent video, separate cue, measurements and trace in digest-addressed evidence. The video does not record the audio mix. Browser scratch uses a short temporary path before verified copying. An unavailable tool leaves runtime quality unassessed.
+
+Pilot auditors must cover every ratified scenario using the [scenario audit schema](src/pilot/audit.ts). Use the commands grouped by owner in status. Partial approval keeps the same digest. To retire the entire candidate, replace `approve` with `reject` on an outstanding decision. Stale evidence cannot authorize delivery. A changed contract or obsolete receipt may require a fresh named set.
+
 ### Windows isolated fixture pilot
 
 Set `execution.profile` to `windows_appcontainer` for the same workflow on Windows x64 with Node 24 and the .NET Framework 4 compiler. Use the built distribution from a trusted location. The trusted controller owns the checkout, Git installation and settings, configuration, evaluator code, registry, evidence and SQLite database. Start with a reviewed baseline without secrets, hooks, submodules or Git attributes. Keep both `SYMPHONY_FAKE_FIXTURES` and `SYMPHONY_OPERATOR_KEYS` at absolute paths outside the project and workspace roots.
@@ -130,7 +138,7 @@ Workers replay external fixtures in fresh capability-free AppContainers. Only su
 The registry is a JSON object mapping named operators to Ed25519 public keys in PEM SPKI format. Each registered key may ratify a contract. Each human gate additionally requires its named approver. The registry bytes are bound to the contract. Keep private keys and signing software on a separate trusted device. Review the output of `contract check` or `status` before signing.
 
 1. Create a JSON object called `payload` with string fields `repo` (the printed repository hash), `taskSet`, `purpose`, `workspace`, `digest`, `scope`, `criterion`, `principal`, and `nonce` (16 random bytes in lowercase hex). Add integer `issued` and `expires` UTC epoch milliseconds with a positive validity window of at most 15 minutes.
-2. For ratification use `ratify`, `unbound`, the checked digest, `contract`, and `v1` for purpose, workspace, digest, scope and criterion respectively. For approval use `approve`, the workspace ID, candidate digest, goal ID (or `__goals_global__`) and criterion ID from status.
+2. For ratification use `ratify`, `unbound`, the checked digest, `contract`, and `v1` for purpose, workspace, digest, scope and criterion respectively. For approval use `approve`, the workspace ID, candidate digest, goal ID (or `__goals_global__`) and criterion ID from status. For rejection use the same fields with purpose `reject` and sign a fresh decision.
 3. Sign the UTF-8 bytes of `JSON.stringify(["symphony.operator.v1",repo,taskSet,purpose,workspace,digest,scope,criterion,principal,issued,expires,nonce])`. Return a JSON object containing `payload` and the padded base64 `signature`. Add `--by PRINCIPAL --decision-file ABSOLUTE_PATH` to the corresponding ratify or approval command. Use a fresh nonce for every decision.
 
 The [signed Windows example](test/hardened-pilot.test.ts) uses disposable keys to exercise the entire exchange. A signature authorizes only that decision. Publication, deployment and spending remain separate.

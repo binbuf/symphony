@@ -28,7 +28,7 @@ test('Windows isolated pilot requires separate signatures on the contract and ex
   const fixtures=join(authority,'fixtures');mkdirSync(fixtures);
   for(const [kind,result] of Object.entries({
     gap_analysis:{decision:'goals_met',rationale:'Tested',goalStatuses:[{id:'G01',status:'met',evidence:'greet.cjs',remaining:''}],gaps:[],lookahead:[]},
-    code_review:{verdict:'clean',summary:'Reviewed',newFindings:[]},goal_stop_audit:{verdict:'APPROVED',feedback:'Good'},
+    code_review:{verdict:'clean',summary:'Reviewed',newFindings:[]},goal_stop_audit:{verdict:'APPROVED',feedback:'Good',coverage:[{ref:'G01/answer',observation:'Returned 42',challenge:'Mutant returned zero'}]},
   })){
     const text=JSON.stringify(result);
     writeFileSync(join(fixtures,'default.'+kind+'.jsonl'),[

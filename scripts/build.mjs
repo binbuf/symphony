@@ -47,6 +47,7 @@ await build({
 // Copy prompt templates into dist/prompts so the bundled CLI can read them at runtime.
 const from = join(root, 'src', 'prompts');
 const to = join(dist, 'prompts');
+cpSync(join(root,'scripts','confirmation.mjs'),join(dist,'confirmation.mjs'));
 cpSync(join(root,'src','pilot','ContainedNode.cs'),join(dist,'ContainedNode.cs'));
 mkdirSync(to, { recursive: true });
 if (existsSync(from)) {

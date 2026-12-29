@@ -222,3 +222,26 @@ test('doctor warns about an aliased art reviewer without failing text projects',
   assert.equal(DEFAULTS.goals.artPass.role, 'advisor');
   assert.equal(DEFAULTS.goals.codeReview.cadence, 'every_task');
 });
+
+test('doctor refuses an image-only reviewer for an audio obligation',()=>{
+  const {paths}=project();
+  const config=structuredClone(fakeConfig());
+  config.execution.mode='goals';
+  config.models.advisor={provider:'fake',model:'fixture-image'};
+  config.goals.artPass.requiredModalities=['audio'];
+  const check=runDoctor({paths,config,skipCatalog:true,skipAuth:true}).find(c=>c.name==='media');
+  assert.equal(check?.level,'fail');
+  assert.match(check!.detail,/audio/);
+});
+
+test('doctor fails when a model accepts PDFs but the pilot has no capture adapter',()=>{
+  const {paths}=project();
+  const config=structuredClone(fakeConfig());
+  config.execution.mode='goals';
+  config.execution.profile='trusted_local';
+  config.models.advisor={provider:'fake',model:'fixture-media'};
+  config.goals.artPass.requiredModalities=['pdf'];
+  const check=runDoctor({paths,config,skipCatalog:true,skipAuth:true}).find(c=>c.name==='media');
+  assert.equal(check?.level,'fail');
+  assert.match(check!.detail,/PDF/);
+});

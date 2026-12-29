@@ -1,3 +1,6 @@
+import { requireInputs } from '../media.js';
+import { resolveSession } from '../config.js';
+import { getProvider } from '../providers/index.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -44,6 +47,14 @@ export function loadContract(paths:Paths,config:Config){
   const parsed = schema.safeParse(raw.toString().trim().startsWith('{')?controlJson(raw.toString()):undefined);
   requireContract(parsed.success,'invalid version 1 JSON, duplicate key or malformed scenario');
   const contract = parsed.data;
+  if(contract.scenarios.some(s=>s.checkId==='ui.confirmation')){
+    requireContract(config.execution.profile==='trusted_local','browser requires the trusted local profile');
+    const required=config.goals.artPass.requiredModalities ?? [];
+    requireContract(['image','audio','video'].every(m=>required.some(k=>k===m)),
+      'confirmation requires image, audio and video inspection');
+  }
+  if(config.goals.artPass.requiredModalities?.length)
+    requireContract(contract.scenarios.some(s=>s.checkId==='ui.confirmation'),'no ratified media capture profile');
   requireContract(contract.goalsSha256===goals.sha256,'stale GOALS.md digest');
   requireContract(!contract.ambiguities.length,'contains unresolved ambiguities');
   const scopes = goals.goals.map(g=>({id:g.id,required:g.priority==='must',synthetic:g.syntheticId,
@@ -66,10 +77,11 @@ export function loadContract(paths:Paths,config:Config){
       requireContract(c,'unknown criterion '+id);
       return c;
     });
-    if(s.checkId==='human'){
+    if(s.checkId==='human' || s.checkId==='ui.confirmation'){
       requireContract(criteria.some(c=>c.blocking && c.gates.some(g=>g.kind==='human' && g.approver===s.owner)),
         'requires a matching named human gate for '+k);
-    }else{
+    }
+    if(s.checkId!=='human'){
       requireContract(Object.hasOwn(adapters,s.checkId),'unsupported registry check '+s.checkId);
       ids.add(s.checkId as AdapterId);
     }
@@ -114,6 +126,13 @@ function manifest(req:ContractRequest,store:SymphonyStore) {
   const design = buildDesignManifest(paths,config,goals);
   const routes = routeChecks(paths,config,cli);
   requireContract(!routes.some(r=>r.level==='fail'),'invalid provider route');
+  if(config.goals.artPass.requiredModalities?.length){
+    const reviewer=resolveSession(config,{role:config.goals.artPass.role,cli}).spec;
+    const artist=resolveSession(config,{assignedRole:'art',cli}).spec;
+    requireInputs(getProvider(reviewer.providerName),reviewer.model,config.goals.artPass.requiredModalities,true);
+    requireContract(reviewer.providerName!==artist.providerName||reviewer.model!==artist.model,'independent reviewer required');
+    requireContract(!config.goals.artPass.requiredModalities.includes('pdf'),'no PDF capture in confirmation profile');
+  }
   const checks = contract.ids.map(adapterBinding);
   const files = [...new Set([rel(paths.root,paths.goals),rel(paths.root,companionPath(paths)),
     ...design.entries.map(e=>e.relPath), ...contract.references])].sort();

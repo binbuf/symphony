@@ -11,7 +11,7 @@ import { durableDirectory } from './identity.js';
 
 const string=z.string().min(1).max(256);
 const hash=z.string().regex(/^[0-9a-f]{64}$/);
-const targetSchema=z.strictObject({repo:hash,taskSet:string,purpose:z.enum(['approve','ratify']),
+const targetSchema=z.strictObject({repo:hash,taskSet:string,purpose:z.enum(['approve','ratify','reject']),
   workspace:string,digest:hash,scope:string,criterion:string,principal:string});
 const payloadSchema=targetSchema.extend({issued:z.number().int().positive(),expires:z.number().int().positive(),
   nonce:z.string().regex(/^[0-9a-f]{32}$/)});

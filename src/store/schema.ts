@@ -562,6 +562,14 @@ CREATE TABLE roadmap_imports (
   contract TEXT NOT NULL, imported_at TEXT NOT NULL, PRIMARY KEY(task_set,task_id)
 );
 ` },
+  {version:16,name:'inspection-receipts',sql:`
+CREATE TABLE media_inspections(
+  pass_id INTEGER PRIMARY KEY REFERENCES review_passes(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL REFERENCES sessions(id),
+  manifest TEXT NOT NULL, observations TEXT NOT NULL, prompt_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+` },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

@@ -114,6 +114,7 @@ export interface AdvisorSessionResult {
 }
 
 export type AdvisorSessionRunner = (req: {
+  attachments?:import('../providers/types.js').DeliveredAttachment[];
   kind: SessionKind;
   role: ModelRoleName;
   prompt: string;

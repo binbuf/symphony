@@ -56,6 +56,7 @@ Usage
   symphony migrate [--no-seed]         convert v1 JSON config → YAML; seed SQLite from state/progress
   symphony init [--mode roadmap|goals] scaffold docs/ package (ROADMAP or GOALS, design/, adr/) + YAML config
   symphony accept T05|D01 [--note "..."] human sign-off on a blocked/failed task
+  symphony reject G01|--global criterion --by NAME --digest HASH  retire a pending pilot package
   symphony approve T05|G01|--global [criterion] [--by "name"] [--note "..."]
   symphony attention [--json]          show tasks/runs waiting for a human
   symphony steer T05|D01|G01|--global "note" [--by "name"]  [--duration once|until_resolved|project] [--resolve ID]
@@ -80,7 +81,7 @@ export const VERSION: string = (() => {
 
 const COMMANDS = new Set([
   'contract',
-  'run', 'start', 'attach', 'stop', 'status', 'goals', 'logs', 'doctor', 'lint', 'init', 'accept', 'approve',
+  'run', 'start', 'attach', 'stop', 'status', 'goals', 'logs', 'doctor', 'lint', 'init', 'accept', 'approve','reject',
   'attention', 'steer', 'reset', 'clear-halt', 'brief', 'memory', 'advise', 'migrate', 'help', '__daemon',
 ]);
 
@@ -279,13 +280,14 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (pilot && cmd === 'run' && v['dry-run']) cmd = 'doctor';
   // Legacy status, goals and memory readers also open a writable store and migrate it.
-  if (pilot && !['doctor','lint','stop','run','start','__daemon','status','goals','approve'].includes(cmd)) throw new UsageError(PILOT_NOTICE);
-  if (pilot && (cmd==='approve' || cmd==='status' || cmd==='goals')) {
+  if (pilot && !['doctor','lint','stop','run','start','__daemon','status','goals','approve','reject'].includes(cmd)) throw new UsageError(PILOT_NOTICE);
+  if(!pilot && cmd==='reject')throw new UsageError('reject requires a pending pilot decision',4);
+  if (pilot && (cmd==='approve'||cmd==='reject' || cmd==='status' || cmd==='goals')) {
     const {withPilot}=await import('./pilot/authorization.js');
     const {pilotDecision,pilotStatus}=await import('./pilot/stop.js');
     return withPilot({paths,config,cli,taskSet:v.set},w=>{
-      if(cmd==='approve') pilotDecision(w,v.digest,v.global?'__goals_global__':positionals[1],
-        v.global?positionals[1]:positionals[2],v.by,v['decision-file']);
+      if(cmd==='approve'||cmd==='reject') pilotDecision(w,v.digest,v.global?'__goals_global__':positionals[1],
+        v.global?positionals[1]:positionals[2],v.by,v['decision-file'],cmd==='reject');
       const status=pilotStatus(w,config,cli);
       if(v.markdown || v.json){
         const p=progressView(w.store,w.row.task_set,'goals');

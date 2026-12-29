@@ -315,7 +315,7 @@ export function makeRunner(ctx: SharedRunCtx, opts: { retry?: boolean } = {}): A
           fixtureTaskId: req.taskId ?? req.kind,
           kind: req.kind,
           role: req.role,
-          prompt: req.prompt,
+          prompt: req.prompt,attachments:req.attachments,
           readOnly: true,
           timeoutMin: req.timeoutMin,
           cli: ctx.cli,

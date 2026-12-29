@@ -25,6 +25,9 @@ import type { Provider } from './types.js';
  */
 export const fakeProvider: Provider = {
   name: 'fake',
+  inputs:model=>model==='fixture-media'
+    ? {modalities:['image','audio','video','pdf'],delivery:'native'}
+    : model==='fixture-image'?{modalities:['image'],delivery:'native'}:{modalities:['text'],delivery:'none'},
   supportsBudget: true,
   supportsResume: true,
   supportsVariant: true,
@@ -52,7 +55,9 @@ export const fakeProvider: Provider = {
     return {
       bin: process.execPath,
       args: [...loader, script, fixture],
-      stdinPayload: o.prompt,
+      stdinPayload: o.attachments?.length?JSON.stringify({prompt:o.prompt,
+        attachments:o.attachments.map(({bytes,...meta})=>({...meta,data:bytes.toString('base64')}))}):o.prompt,
+      delivered:o.attachments?.map(a=>a.sha256),
       env: { SYMPHONY_FAKE_TASK: o.taskId, SYMPHONY_FAKE_KIND: o.kind, SYMPHONY_FAKE_ROLE: o.role ?? '', SYMPHONY_FAKE_RESUME: o.resumeId ?? '' },
     };
   },

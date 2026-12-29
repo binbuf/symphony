@@ -7,6 +7,8 @@ import type { Paths } from '../paths.js';
 import { runVerify, type VerifyResult } from '../verify.js';
 import type { PilotWorkspace } from './workspace.js';
 import { childEnvironment } from './environment.js';
+import { adapterCommand } from './adapters.js';
+import { runJourney } from '../journey.js';
 import { isolatedCheck } from './isolated-check.js';
 import { admitFile, digest, localFile, readBlob, readRegular, saveBlob } from './evidence.js';
 
@@ -183,7 +185,10 @@ export async function runCheck(paths:Paths,command:string,timeoutMs:number,scope
     validate();
     const onSpawn=(pid:number)=>{db.prepare('UPDATE pilot_attempts SET pid=? WHERE id=?').run(pid,id);};
     if(w.isolated && scope.visual) throw new Error('Visual inspection is unavailable in this isolated runtime');
-    const result=w.isolated
+    if(w.isolated && scope.criterion==='ui.confirmation')throw new Error('Browser unavailable in isolated runtime');
+    const result=command===adapterCommand && scope.criterion==='ui.confirmation' && /\/(public|holdout)$/.test(scope.scenario)
+      ? await runJourney(product,output,budget.deadline(timeoutMs),scope.scenario.endsWith('/holdout'),onSpawn,scope.signal)
+      : w.isolated
       ? await isolatedCheck({home,product,output,command,criterion:scope.criterion,
           timeoutMs:budget.deadline(timeoutMs),signal:scope.signal,onSpawn})
       : await runVerify(product,command,budget.deadline(timeoutMs),undefined,{replacementEnv:env,signal:scope.signal,onSpawn});

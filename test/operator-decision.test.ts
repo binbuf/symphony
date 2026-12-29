@@ -16,7 +16,7 @@ test('signed operator decisions bind purpose, scope, repository, expiry, princip
   const signature=sign(null,operatorMessage(payload),privateKey).toString('base64');
   const proof={payload,signature};
   const consume=(p=proof)=>consumeOperatorDecision(store,target,p,key,now);
-  for(const change of [{repo:'different'},{principal:'another'},{digest:'other'},{purpose:'ratify' as const},
+  for(const change of [{repo:'different'},{principal:'another'},{digest:'other'},{purpose:'ratify' as const},{purpose:'reject' as const},
       {workspace:'other'},{scope:'G02'},{criterion:'C2'},{taskSet:'other'}]){
     assert.throws(()=>consumeOperatorDecision(store,{...target,...change},proof,key,now),/decision|scope|principal/);
   }

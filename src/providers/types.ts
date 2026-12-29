@@ -26,7 +26,22 @@ export type SessionKind =
   | 'judge'
   | 'repair';
 
+export type Modality = 'text'|'image'|'audio'|'video'|'pdf';
+export interface ProviderInputs {
+  modalities:readonly Modality[];
+  delivery:'native'|'file_tool'|'none';
+}
+export interface Attachment {
+  artifactId:string;
+  modality:Exclude<Modality,'text'>;
+  mimeType:string;
+  sha256:string;
+  byteLength:number;
+  durationMs?:number;
+}
+export interface DeliveredAttachment extends Attachment {bytes:Buffer}
 export interface BuildCommandOpts {
+  attachments?:readonly DeliveredAttachment[];
   bin: string;
   prompt: string;
   /** The runner writes the prompt here first so every session keeps an auditable copy on disk. */
@@ -49,6 +64,7 @@ export interface BuildCommandOpts {
 }
 
 export interface SpawnSpec {
+  delivered?:string[];
   bin: string;
   args: string[];
   stdinPayload?: string;
@@ -116,6 +132,7 @@ export interface LineParser {
 export type ReadOnlyEnforcement = 'flags' | 'evidence' | 'none';
 
 export interface Provider {
+  readonly inputs?:(model:string|undefined,readOnly:boolean)=>ProviderInputs;
   readonly name: ProviderName;
   readonly supportsBudget: boolean;
   readonly supportsResume: boolean;

@@ -297,6 +297,9 @@ function toDynamicTaskObject(row: TaskRow): Task {
 export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult> {
   const flags = opts.flags ?? {};
   const pilot = opts.paths.pilot;
+  if(opts.config.goals.artPass.requiredModalities?.length && (!pilot || !pilot.authorized ||
+    opts.config.execution.profile!=='trusted_local'||!opts.config.goals.artPass.enabled||opts.config.goals.artPass.cadence==='off'))
+    throw new UsageError('Required media unassessed. Ratified runtime capture and independent review required.',4);
   if (pilot || opts.config.execution.profile !== 'standard' || opts.store.getRun(opts.runId)?.workspace_id) {
     if (!pilot || opts.config.execution.profile === 'standard' || opts.config.git.checkpointMode !== 'ref' ||
         pilot.row.id !== opts.store.getRun(opts.runId)?.workspace_id || pilot.row.task_set !== opts.taskSet ||
@@ -345,13 +348,14 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     const due=dueAudit(pilot);
     if(due){
       const {runControl}=await import('../control-response.js');
-      const {parseStopAuditVerdict}=await import('./stop.js');
+      const {parsePilotAudit}=await import('../pilot/audit.js');
+      const refs=pilot.authorized().scenarios.map(s=>s.scopeId+'/'+s.scenarioId);
       const result=await runControl(runner,{kind:'goal_stop_audit',role:ctx.config.goals.stopAuditRole,
         prompt:due.audit_prompt,taskId:'goal_stop_audit',timeoutMin:ctx.config.goals.timeoutMin},
-        text=>parseStopAuditVerdict(text).verdict ? undefined : 'Expected one valid stop verdict');
+        text=>parsePilotAudit(text,refs)?.verdict ? undefined : 'Expected one valid stop verdict');
       if(!result.ok) return haltResult(ctx,{category:result.haltCategory ?? 'advisor_unavailable',
         reason:result.error ?? 'Required audit unavailable'},3,0);
-      const parsed=parseStopAuditVerdict(result.text);
+      const parsed=parsePilotAudit(result.text,refs)!;
       recordAudit(pilot,due.digest,parsed.verdict ?? 'BLOCKED',parsed.feedback);
       if(parsed.verdict==='APPROVED') return resumeStop(pilot,ctx.runId)!;
       if(parsed.verdict!=='NEEDS_WORK') return {status:'error',exitCode:2,processed:0,reason:parsed.feedback};

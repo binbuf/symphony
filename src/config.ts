@@ -108,6 +108,7 @@ export interface GoalCodeReviewConfig {
 }
 
 export interface GoalArtPassConfig {
+  requiredModalities?: Array<'image'|'audio'|'video'|'pdf'>;
   enabled: boolean;
   role: ModelRoleName;
   cadence: ArtPassCadence;
@@ -612,6 +613,7 @@ const goalsSchema = z.strictObject({
     minBlockingSeverity: severityEnum.optional(),
   }).prefault({}),
   artPass: z.strictObject({
+    requiredModalities:z.array(z.enum(['image','audio','video','pdf'])).max(4).optional(),
     enabled: z.boolean().optional(),
     role: roleEnum.optional(),
     cadence: z.enum(['on_ui_touch', 'every_task', 'periodic', 'before_stop', 'off']).optional(),

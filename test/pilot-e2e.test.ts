@@ -10,7 +10,7 @@ import { resolvePaths } from '../src/paths.js';
 import { openStore } from '../src/store/index.js';
 import { writePilotProject } from './helpers.js';
 
-function fixture(t:TestContext,defect:boolean,sessions=3) {
+function fixture(t:TestContext,defect:boolean,sessions=3,media=false,partial=false) {
   const tmp = (parent:string)=>mkdtempSync(join(realpathSync.native(parent),'symphony-pilot-e2e-'));
   const root = tmp(tmpdir());
   const dir = tmp(process.env.SYMPHONY_TEST_DURABLE_PARENT ?? homedir());
@@ -24,14 +24,24 @@ function fixture(t:TestContext,defect:boolean,sessions=3) {
   const goal = '# Goals\n## Goals\n### G01 [must] Import transactions\nPersist transactions.\n\n' +
     '\x60\x60\x60symphony-acceptance\n'+JSON.stringify({version:2,criteria:[
       {id:'signoff',text:'Check public import example',blocking:true,gates:[{kind:'human',approver:'operator'}]},
+      ...(partial?[{id:'release',text:'Authorize handoff',blocking:true,gates:[{kind:'human',approver:'operator'}]}]:[]),
     ]})+'\n\x60\x60\x60\n';
   writeFileSync(paths.goals,goal);
   const scenarios = ['import-once','invalid-row','retain-data'].map((id,i)=>({
     scopeId:'G01',scenarioId:id,source:'Persist transactions.',actor:'operator',setup:'empty state',
     action:'import twice, try invalid line 4, reopen',example:'12 public rows',expected:'12 distinct, 123750 cents, failed import leaves data unchanged',
     nearMiss:'duplicate or partial write',platforms:[process.platform],owner:'operator',evidence:'json',
-    criterionIds:i===0?['signoff']:[],checkId:'csv.'+id,
+    criterionIds:i===0?(partial?['signoff','release']:['signoff']):[],checkId:'csv.'+id,
   }));
+  if(media){
+    const config=readFileSync(paths.rootConfig,'utf8').replace('advisor: {role: workhorse}','advisor: {provider: fake, model: fixture-media}')
+      .replace('maxConsecutiveStopAttempts: 1','maxConsecutiveStopAttempts: 1, artPass: {requiredModalities: [image, audio, video]}');
+    writeFileSync(paths.rootConfig,config);
+    scenarios[0].checkId='ui.confirmation';
+    scenarios[0].expected='Save once, retry offline without a cue, restore focus and state.';
+    scenarios.length=1;
+    writeFileSync(join(root,'confirmation.html'),controlSource('ui.confirmation'));
+  }
   const companion = join(paths.docs,'GOALS.contract.json');
   writeFileSync(companion,JSON.stringify({version:1,goalsSha256:digest(goal),scenarios,nonGoals:[],ambiguities:[]}));
   writeFileSync(join(root,'import.cjs'),controlSource('csv.import-once',defect));
@@ -49,7 +59,10 @@ function fixture(t:TestContext,defect:boolean,sessions=3) {
   response('gap_analysis',{decision:'goals_met',rationale:'The importer implements the required behavior.',
     goalStatuses:[{id:'G01',status:'met',evidence:'import.cjs present',remaining:''}],gaps:[],lookahead:[]});
   response('code_review',{verdict:'clean',summary:'Reviewed the importer',newFindings:[]});
-  response('goal_stop_audit',{verdict:'APPROVED',feedback:'Checks and review passed.'});
+  const approval={verdict:'APPROVED',feedback:'Checks and review passed.',coverage:scenarios.map(s=>({
+    ref:s.scopeId+'/'+s.scenarioId,observation:s.expected,challenge:'Check for '+s.nearMiss}))};
+  response('goal_stop_audit',approval);
+  if(media)writeFileSync(join(fixtures,'default.art_pass.jsonl'),JSON.stringify({type:'fake_inspect'})+'\n');
   const cli=(...args:string[])=>{
     const p=spawnSync(process.execPath,['dist/cli.js',...args,'--set','pilot','--root',root],{
       env:{...process.env,SYMPHONY_FAKE_FIXTURES:fixtures},encoding:'utf8',windowsHide:true,timeout:240000});
@@ -67,8 +80,36 @@ function fixture(t:TestContext,defect:boolean,sessions=3) {
   assert.notEqual(before.code,0);
   const ratify=cli('contract','ratify','--digest',hash);
   assert.equal(ratify.code,0,ratify.out);
-  return {paths,cli,companion,git,base,response};
+  return {paths,cli,companion,git,base,response,approval};
 }
+
+test('runtime captures are delivered, independently recorded, and bound to provisional approval',
+  {skip:!process.env.SYMPHONY_CHROMIUM,timeout:170000},t=>{
+    const {paths,cli}=fixture(t,false,4,true);
+    const result=cli('run','--foreground');
+    const db=openStore(paths);
+    try{
+      const errors=()=>db.db.prepare("SELECT receipt FROM pilot_attempts WHERE status!='passed'").all().map(r=>{
+        const receipt=JSON.parse(String(r.receipt));
+        const sha=receipt?.artifacts?.log;
+        return sha?readFileSync(join(db.getWorkspace('pilot')!.worktree_path,'..','evidence',sha),'utf8').slice(0,3000):receipt;
+      });
+      assert.equal(result.code,0,result.out+JSON.stringify(errors()));
+      const receipt=db.db.prepare('SELECT * FROM media_inspections').get();
+      assert.equal(JSON.parse(String(receipt?.manifest)).length,4);
+      const status=cli('status');
+      assert.match(status.out,/PROVISIONALLY_APPROVED_PENDING_HUMAN/);
+      const sha=status.out.match(/--digest ([a-f0-9]{64})/)![1];
+      const approve=()=>cli('approve','G01','signoff','--by','operator','--digest',sha);
+      db.db.prepare("UPDATE media_inspections SET observations='[]'").run();
+      assert.notEqual(approve().code,0);
+      db.db.prepare("UPDATE media_inspections SET observations=?").run(receipt!.observations);
+      assert.equal(approve().code,0);
+      assert.equal(cli('run','--foreground').code,0);
+      assert.equal(db.listSessions().length,4);
+      assert.equal(db.db.prepare('SELECT status FROM pilot_stops').get()!.status,'consumed');
+    }finally{db.close();}
+  });
 
 test('pilot CLI refuses a duplicate importer despite green baseline and clean fake reviewers',t=>{
   const {paths,cli,git,base}=fixture(t,true);
@@ -83,8 +124,8 @@ test('pilot CLI refuses a duplicate importer despite green baseline and clean fa
 });
 
 test('pilot resumes an outstanding mandatory audit before planner, gates or human approval',{timeout:240000},t=>{
-  const {paths,cli,response}=fixture(t,false,5);
-  response('goal_stop_audit',{verdict:'AMBIGUOUS'});
+  const {paths,cli,response,approval}=fixture(t,false,5);
+  response('goal_stop_audit',{verdict:'APPROVED',feedback:'Missing coverage'});
   const initial=cli('run','--foreground');
   const store=openStore(paths);
   try{
@@ -94,7 +135,7 @@ test('pilot resumes an outstanding mandatory audit before planner, gates or huma
     assert.notEqual(cli('approve','G01','signoff','--by','operator','--digest',String(first?.digest)).code,0);
     const attempts=()=>store.db.prepare('SELECT COUNT(*) n FROM pilot_attempts').get()?.n;
     const before=attempts();
-    response('goal_stop_audit',{verdict:'APPROVED',feedback:'All objective checks passed.'});
+    response('goal_stop_audit',approval);
     const resumed=cli('run','--foreground');
     assert.equal(resumed.code,0,resumed.out);
     assert.equal(store.db.prepare('SELECT status FROM pilot_stops').get()?.status,'pending_human');
@@ -144,4 +185,27 @@ test('pilot detached human pause, candidate binding, zero session resume and com
     for(const session of store.listSessions({taskSet:'pilot'})) assert.doesNotMatch(readFileSync(session.prompt_path!,'utf8'),/HOLDOUT-/);
     assert.doesNotMatch(JSON.stringify(store.db.prepare('SELECT * FROM events').all()),/HOLDOUT-/);
   }finally{store.close();}
+});
+
+test('partial receipt retains digest and operator rejection retires the package without accepting it',{timeout:240000},t=>{
+  const {paths,cli}=fixture(t,false,3,false,true);
+  const result=cli('run','--foreground');
+  assert.equal(result.code,0,result.out);
+  const db=openStore(paths);
+  try {
+    const row=db.db.prepare('SELECT digest,snapshot FROM pilot_stops').get()!;
+    const decide=(action:string,id:string)=>cli(action,'G01',id,'--by','operator','--digest',String(row.digest));
+    assert.equal(decide('approve','signoff').code,0);
+    assert.equal(cli('run','--foreground').code,0);
+    const status=cli('status').out;
+    assert.ok(status.includes(String(row.digest)));
+    assert.doesNotMatch(status,/approve G01 signoff/);
+    assert.match(status,/approve G01 release/);
+    assert.equal(decide('reject','release').code,0);
+    assert.notEqual(decide('approve','release').code,0);
+    assert.equal(db.db.prepare('SELECT status FROM pilot_stops').get()?.status,'retired');
+    assert.equal(db.listSessions().length,3);
+    assert.equal(db.db.prepare('SELECT 1 FROM runs WHERE goals_approved_tree_sha IS NOT NULL').get(),undefined);
+    assert.match(JSON.parse(String(row.snapshot)).pendingCriteriaHash,/^[a-f0-9]{64}$/);
+  }finally{db.close();}
 });

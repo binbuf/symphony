@@ -1,3 +1,6 @@
+import { parsePilotAudit,auditInstructions } from '../pilot/audit.js';
+import { captureInputs } from '../media.js';
+import { digest } from '../pilot/evidence.js';
 import { runControl, verdictOf } from '../control-response.js';
 import { configRevision, evaluateAcceptance, type AcceptanceDecision } from '../acceptance.js';
 import type { AdvisorSessionRunner } from '../advisor/index.js';
@@ -351,14 +354,16 @@ export async function runStopProtocol(opts: {
     verifyLogs.push(...checks.lines);
     passingGatesCount+=checks.ids.length;
   }
+  const media=paths.pilot && config.goals.artPass.requiredModalities?.length?captureInputs(paths.pilot,attempts):undefined;
   // Run final automated reviews BEFORE requesting human approvals so any blocking review findings
   // are fixed autonomously first rather than invalidating a human sign-off afterwards.
   const ensurePassCoverage = async (kind: 'code_review' | 'art_pass'): Promise<{ ok: boolean; halt?: { category: string; reason: string }; pass?: ReviewPassRow }> => {
     const cfg = kind === 'art_pass' ? config.goals.artPass : config.goals.codeReview;
-    const reviewPolicy = 'review-v1:' + configRevision(config);
+    const reviewPolicy = 'review-v1:' + configRevision(config)+(kind==='art_pass' && media?
+      ':media-v1:'+digest(JSON.stringify(media.delivery.map(a=>[a.artifactId,a.sha256]))):'');
     if (!cfg.enabled || cfg.cadence === 'off') return { ok: true };
 
-    if (kind === 'art_pass' && cfg.cadence === 'on_ui_touch') {
+    if (kind === 'art_pass' && !media && cfg.cadence === 'on_ui_touch') {
       const repoFiles = trackedRepoFiles(paths.root);
       if (!repoFiles) return { ok: false, halt: { category: 'git', reason: 'Cannot determine art review applicability' } };
       const applicable = isArtPassApplicable({ files: repoFiles, pathGlobs: config.goals.artPass.pathGlobs, goals: activeGoals });
@@ -423,7 +428,7 @@ export async function runStopProtocol(opts: {
       designManifestSha256: designSha256,
       status: 'pending',
     });
-    const ran = await executeReviewPass({
+    const ran = await executeReviewPass({media:kind==='art_pass'?media:undefined,
       root: paths.root,
       store,
       config,
@@ -498,19 +503,24 @@ export async function runStopProtocol(opts: {
       return `- ${s.id} [${g?.priority ?? 'must'}] => ${s.status}: ${s.evidence}${s.remaining ? ` (remaining: ${s.remaining})` : ''}`;
     }).join('\n');
     const commitLines = opts.completedTasks.map((t) => `- ${t.id} (${t.status}, verification: ${t.verification_state}, ${t.final_commit_sha ?? '-'}) — ${t.title}`).join('\n');
+    const scenarios=paths.pilot?.authorized?.().scenarios.map(s=>({
+      ref:s.scopeId+'/'+s.scenarioId,action:s.action,expected:s.expected,check:s.checkId,owner:s.owner
+    }));
+    const parseAudit=(text:string)=>scenarios ? parsePilotAudit(text,scenarios.map(s=>s.ref)) : parseStopAuditVerdict(text);
     const auditPrompt = [
       'You are the independent Advisor performing a strict read-only Stop Audit (`goal_stop_audit`) before Symphony accepts GOALS_MET.',
       `## GOALS.md\n${goalsDoc.raw}`,
       `## Design Docs\n${opts.designContext}`,
-      `## Gap Analyzer's 1:1 Goal Scorecard\n${scorecardLines}`,
-      `## Gap Analyzer Rationale\n${assessment.rationale}`,
+      paths.pilot?'':`## Gap Analyzer's 1:1 Goal Scorecard\n${scorecardLines}`,
+      paths.pilot?'':`## Gap Analyzer Rationale\n${assessment.rationale}`,
       `## Deterministic Verification & Acceptance Evidence (verifyStatus=${verifyStatus})\n${verifyLogs.join('\n') || '(none)'}\n${gateSummaries.join(', ') || '(no goal gates)'}`,
       `## Durable Review Passes on Tree ${nonProtectedTreeSha.slice(0, 12)}\n${reviewSummary || '(none)'}`,
-      `## Completed Synthesized Tasks\n${commitLines || '(none)'}`,
+      paths.pilot?'':`## Completed Synthesized Tasks\n${commitLines || '(none)'}`,
       evidenceMode(config, config.goals.stopAuditRole, ctx)
         ? 'All repository/shell tools are disabled; rely only on the evidence above.'
         : 'Do NOT modify files. Inspect the live repository read-only to confirm claims are grounded.',
-      'Decide whether all [must] goals and stop criteria are genuinely satisfied "good enough" to stop the run.',
+      'Assess the original criteria independently. Attempt a counterexample to the highest impact claim. Withhold approval when an automated outcome is contradicted or unknown. Name a minimal discriminating check for each gap. Only named human criteria may remain pending.',
+      scenarios ? auditInstructions+'\n'+JSON.stringify(scenarios)+'\nRuntime observations '+JSON.stringify(media?.measures ?? []) :
       'Return only JSON {"verdict":"APPROVED|NEEDS_WORK|BLOCKED","feedback":"evidence and remaining gaps"}.',
     ].join('\n\n');
 
@@ -525,7 +535,7 @@ export async function runStopProtocol(opts: {
       prompt,
       taskId: 'goal_stop_audit',
       timeoutMin: config.goals.timeoutMin,
-    }, text => parseStopAuditVerdict(text).verdict ? undefined : 'Expected one valid stop verdict');
+    }, text => parseAudit(text)?.verdict ? undefined : 'Expected one valid stop verdict and full scenario coverage on pilot approval');
     if (!auditRes.ok) {
       return {
         outcome: 'halted',
@@ -536,7 +546,7 @@ export async function runStopProtocol(opts: {
         halt: { category: auditRes.haltCategory ?? 'advisor_unavailable', reason: `Advisor stop audit unavailable: ${auditRes.error ?? 'session failed'}` },
       };
     }
-    const parsed = parseStopAuditVerdict(auditRes.text);
+    const parsed = parseAudit(auditRes.text)!;
     stopAuditVerdict = parsed.verdict ?? 'NEEDS_WORK';
     stopAuditFeedback = parsed.feedback;
     if(paths.pilot && target) {

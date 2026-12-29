@@ -1,3 +1,4 @@
+import { requireInputs } from './media.js';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { activeAuxiliaryRoles, assertAuxiliaryReadOnly } from './advisor/index.js';
@@ -192,7 +193,22 @@ function providerChecks(i: DoctorInput, mode: 'goals' | 'roadmap'): Check[] {
 function finishChecks(i: DoctorInput, mode: 'goals' | 'roadmap', checks: Check[]): Check[] {
   const { config, paths } = i;
   const add = (name: string, level: Check['level'], detail: string) => checks.push({ name, level, detail });
-  if (mode === 'goals' && config.goals.artPass.enabled && config.goals.artPass.cadence !== 'off') {
+  const required=config.goals.artPass.requiredModalities ?? [];
+  if(mode==='goals' && required.length){
+    try{
+      const reviewer=resolveSession(config,{role:config.goals.artPass.role,cli:i.cli}).spec;
+      const artist=resolveSession(config,{assignedRole:'art',cli:i.cli}).spec;
+      requireInputs(getProvider(reviewer.providerName),reviewer.model,required,true);
+      if(required.includes('pdf'))throw new Error('No PDF capture adapter in the confirmation pilot');
+      if(!(['image','audio','video'] as const).every(m=>required.includes(m)))
+        throw new Error('Confirmation requires image, audio and video together');
+      if(artist.providerName===reviewer.providerName && reviewer.model===artist.model)throw new Error('Independent media reviewer required');
+      if(config.execution.profile!=='trusted_local'||!config.goals.artPass.enabled||config.goals.artPass.cadence==='off')
+        throw new Error('Required media needs the trusted_local capture adapter and active review');
+      add('media','ok','Fixture-only media delivery for '+required.join(', '));
+    }catch(e){add('media','fail',(e as Error).message);}
+  }
+  if (mode === 'goals' && !required.length && config.goals.artPass.enabled && config.goals.artPass.cadence !== 'off') {
     try {
       const reviewer = resolveSession(config, { role: config.goals.artPass.role, cli: i.cli }).spec;
       const artist = resolveSession(config, { assignedRole: 'art', cli: i.cli }).spec;

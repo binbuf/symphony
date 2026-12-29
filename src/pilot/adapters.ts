@@ -1,12 +1,14 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { journeyBinding,runJourney,sampleApp } from '../journey.js';
 import { runVerify } from '../verify.js';
 import { childEnvironment } from './environment.js';
 import { digest } from './evidence.js';
 import { durableDirectory } from './identity.js';
 
 export const adapters = {
+  'ui.confirmation':{good:'saved once with timed cue',bad:'failure cue',mutant:'false success'},
   'csv.import-once': { good:'12/12/123750', bad:'24/12/247500', mutant:'duplicates' },
   'csv.invalid-row': { good:'4/unchanged', bad:'4/changed', mutant:'partial' },
   'csv.retain-data': { good:'12/12/123750', bad:'0/0/0', mutant:'volatile' },
@@ -43,6 +45,7 @@ if(mutant!=='volatile')fs.writeFileSync(state,JSON.stringify(rows));
 `;
 
 export function controlSource(id:AdapterId,negative=false) {
+  if(id==='ui.confirmation')return sampleApp(negative);
   if(id==='greet.result') return 'exports.greet=()=>'+(negative?'0':'42');
   return 'const mutant='+JSON.stringify(negative?adapters[id].mutant:'none')+';\n'+importer;
 }
@@ -96,7 +99,8 @@ if(assertion==='csv.invalid-row'){
 observe(report(final),line===4 && exact(final));
 `;
 
-export function adapterInputs(id:AdapterId,hidden:boolean) {
+export function adapterInputs(id:AdapterId,hidden:boolean):Record<string,string> {
+  if(id==='ui.confirmation')return {'view.json':JSON.stringify({hidden})};
   const rows = Array.from({length:12},(_,i)=>{
     const key = (hidden?'HOLDOUT-':'public-')+String(i+1);
     const cents = String(10000+ (i===11?3750:0) + (hidden ? i===0?150:i===1?-150:0 : 0));
@@ -108,7 +112,7 @@ export function adapterInputs(id:AdapterId,hidden:boolean) {
 export const adapterCommand = 'node -e "require(require(\'path\').join(process.env.SYMPHONY_OUTPUT_DIR,\'oracle.cjs\'))"';
 
 export function adapterBinding(id:AdapterId){
-  return {id,version:1,command:adapterCommand,
+  return {id,version:1,command:adapterCommand,...(id==='ui.confirmation'?{runtime:journeyBinding()}:{}),
     controls:[false,true].map(n=>digest(controlSource(id,n))),
     inputs:[false,true].map(hidden=>digest(JSON.stringify(adapterInputs(id,hidden)))),...adapters[id]};
 }
@@ -122,16 +126,18 @@ export async function calibrate(root:string,id:AdapterId,isolated=false) {
     const out=join(dir,'out');
     mkdirSync(product);
     mkdirSync(out);
-    const control=join(product,id==='greet.result'?'greet.cjs':'import.cjs');
+    const control=join(product,id==='ui.confirmation'?'confirmation.html':id==='greet.result'?'greet.cjs':'import.cjs');
     const inputs = new Map([[control,controlSource(id,negative)],
       ...Object.entries(adapterInputs(id,false)).map(([key,v]):[string,string]=>[join(out,key),v])]);
     for(const [file,text] of inputs) writeFileSync(file,text,{flag:'wx'});
     env.SYMPHONY_OUTPUT_DIR=out;
-    const result = isolated
+    if(id==='ui.confirmation' && isolated)throw new Error('Browser unavailable in isolated runtime');
+    const result = id==='ui.confirmation'?await runJourney(product,out,45000,false):isolated
       ? await (await import('./isolated-check.js')).isolatedCheck({home:dir,product,output:out,command:adapterCommand,
           criterion:id,timeoutMs:15000,onSpawn:()=>{}})
       : await runVerify(product,adapterCommand,15000,undefined,{replacementEnv:env});
     for(const [file,text] of inputs) if(readFileSync(file,'utf8')!==text) throw new Error('Calibration input drift');
+    if(result.code===null)throw new Error('Inconclusive calibration. '+result.output);
     if(result.shutdownError) throw new Error('Calibration shutdown could not be confirmed');
     results.push({code:result.code,output:result.output});
   }

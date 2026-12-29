@@ -10,6 +10,7 @@ import { usage } from './budget.js';
 import { digest,readBlob,saveBlob } from './evidence.js';
 import { runCheck,verifyAttempts,trees } from './snapshot.js';
 import type { PilotWorkspace } from './workspace.js';
+import { journeyFiles } from '../journey.js';
 import { verifyOperatorFile } from './operator.js';
 
 function requireStop(value:unknown,message:string):asserts value {
@@ -28,7 +29,9 @@ export async function runContractChecks(w:PilotWorkspace,exclude:string[],tree:s
       const scope=s.scopeId+'/'+s.scenarioId+'/'+(hidden?'holdout':'public');
       const inputs=Object.fromEntries(Object.entries(adapterInputs(criterion,hidden))
         .map(([name,bytes])=>[name,saveBlob(w,Buffer.from(bytes))]));
-      const result=await runCheck(w.paths,adapterCommand,15000,{exclude,scenario:scope,criterion,inputs,expectedTree:tree});
+      const ui=criterion==='ui.confirmation';
+      const result=await runCheck(w.paths,adapterCommand,ui?45000:15000,
+        {exclude,scenario:scope,criterion,inputs,expectedTree:tree,...(ui?{outputs:journeyFiles}:{})});
       if(!result.attempt || !matchesControl(criterion,result)){
         const blocked=result.code===null;
         // Never return raw evaluator text, private paths, rows or logs to the worker.
@@ -97,7 +100,10 @@ function snapshot(w:PilotWorkspace,input:RecordInput) {
   const history = ['tasks','review_passes','review_findings','steering','gate_results','goals'].map(table=>
     digest(canonical(store.db.prepare('SELECT * FROM '+table+' WHERE task_set=? ORDER BY rowid').all(set))));
   requireStop(!store.db.prepare("SELECT 1 FROM tasks WHERE task_set=? AND mode_scope='goals' AND status NOT IN ('done','accepted','superseded','skipped')").get(set),'pending task');
-  return canonical({version:1,workspace:row.id,commit:row.current_sha,contract:row.contract_revision,set,
+  const media=store.db.prepare('SELECT m.*,s.provider,s.model,s.variant FROM media_inspections m JOIN review_passes p ON p.id=m.pass_id JOIN sessions s ON s.id=m.session_id WHERE p.task_set=? AND p.reviewed_tree_sha=? ORDER BY m.pass_id').all(set,input.tree);
+  if(draft.ids.includes('ui.confirmation'))requireStop(media.length,'missing inspection receipts');
+  const pendingCriteriaHash=digest(canonical(input.pending.map(p=>canonical([p.scopeId,p.criterionId,p.approver])).sort()));
+  return canonical({version:2,pendingCriteriaHash,auditPolicy:'scenario-coverage-v1',media:digest(canonical(media)),workspace:row.id,commit:row.current_sha,contract:row.contract_revision,set,
     history,assessment,attempts:digest(canonical(attempts)),input:{...input,prompt:digest(input.prompt)}});
 }
 
@@ -134,15 +140,23 @@ function outstanding(w:PilotWorkspace,target:Target,input:RecordInput){
     .get(target.digest,p.scopeId,p.criterionId,p.approver ?? ''));
 }
 
-export function pilotDecision(w:PilotWorkspace,sha?:string,scope?:string,criterion?:string,by?:string,file?:string){
+export function pilotDecision(w:PilotWorkspace,sha?:string,scope?:string,criterion?:string,by?:string,file?:string,reject=false){
   w.store.transaction(()=>{
     const target=current(w);
     requireStop(target?.status==='pending_human' && sha===target.digest,'supply the current candidate --digest');
     const input=validate(w,target);
     const item=outstanding(w,target,input).find(p=>p.scopeId===scope && p.criterionId===criterion);
     requireStop(item && by && item.approver===by,'unknown, already approved, or incorrect --by identity');
-    if(w.isolated) verifyOperatorFile(w.controller,w.store,{repo:w.row.repo_hash,taskSet:w.row.task_set,purpose:'approve',
+    if(w.isolated) verifyOperatorFile(w.controller,w.store,{repo:w.row.repo_hash,taskSet:w.row.task_set,purpose:reject?'reject':'approve',
       workspace:w.row.id,digest:sha,scope:item.scopeId,criterion:item.criterionId,principal:by},w.row.contract_revision!,file);
+    if(reject){
+      const reason='Operator '+by+' rejected '+item.scopeId+'/'+item.criterionId+' on '+target.digest;
+      w.store.db.prepare("UPDATE pilot_stops SET status='retired' WHERE digest=?").run(sha);
+      w.store.addDecision({taskSet:w.row.task_set,kind:'goal_stop',summary:'Human rejection',rationale:reason});
+      w.store.addNote({taskSet:w.row.task_set,modeScope:'goals',category:'stop_rejection',kind:'blocker',
+        title:'Human rejection',content:reason,evidenceRef:target.digest,importance:3});
+      return;
+    }
     w.store.db.prepare('INSERT INTO pilot_decisions VALUES(?,?,?,?,?)').run(sha,item.scopeId,item.criterionId,by,nowIso());
   });
 }
@@ -188,12 +202,19 @@ export function pilotStatus(w:PilotWorkspace,config:Config,cli:CliOverrides){
   if(target){
     const input=validate(w,target);
     lines.push('Candidate '+target.digest+' · '+target.status+' · '+input.attempts.length+' checks');
+    if(target.status==='pending_human')lines.push('PROVISIONALLY_APPROVED_PENDING_HUMAN · review all evidence before authorizing this exact candidate.');
+
     for(const id of input.attempts){
       const check=w.store.db.prepare('SELECT scenario,criterion,receipt FROM pilot_attempts WHERE id=?').get(id)!;
-      const log=JSON.parse(String(check.receipt)).artifacts.log;
+      const {log,...artifacts}=JSON.parse(String(check.receipt)).artifacts;
+      if(check.criterion==='ui.confirmation')lines.push('Captures '+JSON.stringify(artifacts));
       lines.push('Passed '+check.scenario+' / '+check.criterion+' · log '+log);
     }
-    if(target.status==='pending_human') for(const p of outstanding(w,target,input)){
+    const pending=outstanding(w,target,input).sort((a,b)=>String(a.approver).localeCompare(String(b.approver)));
+    if(target.status==='pending_human' && pending.length)lines.push('Review by owner. Approve only after checking the linked evidence. Replace approve with reject to withdraw the entire package. Work waits without consuming active time.');
+    let owner='';
+    if(target.status==='pending_human') for(const p of pending){
+      if(p.approver && p.approver!==owner){owner=p.approver;lines.push('Owner '+owner);}
       const scope=p.scopeId==='__goals_global__'?'--global':p.scopeId;
       lines.push(p.text,'symphony approve '+scope+' '+p.criterionId+' --by '+JSON.stringify(p.approver)+' --digest '+target.digest+' '+flags+
         (w.isolated?' --decision-file ABSOLUTE_PATH':''));
