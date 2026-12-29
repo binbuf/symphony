@@ -40,7 +40,7 @@ Usage
   symphony goals [--json] [--findings] live Goal Scorecard, Gap Analysis history, reviews & findings
   symphony logs [T05|D01]              list sessions or print a task's session log
   symphony doctor [--mode M]           preflight: Node>=24 FTS5, git, providers, catalog, read-only, verify
-    trusted_local (inspection only)   doctor or run --dry-run --set NAME, no provider calls
+    trusted_local                     doctor or run --dry-run --set NAME, no provider calls
   symphony lint [--mode M]             check the docs package layout (ROADMAP or GOALS) and acceptance contracts
   symphony contract check --set NAME   calibrate the local pilot checks and show the digest
   symphony contract ratify --set NAME --digest HASH   authorize the checked contract
@@ -277,9 +277,19 @@ export async function main(argv: string[]): Promise<number> {
   }
   if (pilot && cmd === 'run' && v['dry-run']) cmd = 'doctor';
   // Legacy status, goals and memory readers also open a writable store and migrate it.
-  if (pilot && !['doctor', 'lint', 'stop'].includes(cmd)) throw new UsageError(PILOT_NOTICE);
-  if (['run', 'start', '__daemon', 'accept', 'approve', 'reset', 'steer', 'advise', 'clear-halt'].includes(cmd)
-      || (cmd === 'memory' && ['add', 'export'].includes(positionals[1]))) {
+  if (pilot && !['doctor','lint','stop','run','start','__daemon','status','approve'].includes(cmd)) throw new UsageError(PILOT_NOTICE);
+  if (pilot && (cmd==='approve' || cmd==='status')) {
+    const {withPilot}=await import('./pilot/authorization.js');
+    const {pilotDecision,pilotStatus}=await import('./pilot/stop.js');
+    return withPilot({paths,config,cli,taskSet:v.set},w=>{
+      if(cmd==='approve') pilotDecision(w,v.digest,v.global?'__goals_global__':positionals[1],
+        v.global?positionals[1]:positionals[2],v.by);
+      process.stdout.write(pilotStatus(w,config,cli)+'\n');
+      return 0;
+    });
+  }
+  if (!pilot && (['run', 'start', '__daemon', 'accept', 'approve', 'reset', 'steer', 'advise', 'clear-halt'].includes(cmd)
+      || (cmd === 'memory' && ['add', 'export'].includes(positionals[1])))) {
     assertStandardExecution(paths, config, v.set);
   }
   const log = createLogger(pilot || cmd === 'doctor' ? undefined : paths.log);
@@ -424,11 +434,12 @@ export async function main(argv: string[]): Promise<number> {
   };
 
   if (cmd === '__daemon') {
+    if(pilot) (await import('./pilot/authorization.js')).requireRegistry(paths);
     const runId = v['run-id'];
     if (!runId) throw new UsageError('__daemon requires --run-id');
     // The launcher already validated the live model catalog and read-only roles; avoid repeating slow
     // network catalog probes inside the startup-ack window when spawned by `run`/`start`.
-    if (process.env.SYMPHONY_PREFLIGHT_DONE !== '1') {
+    if (!pilot && process.env.SYMPHONY_PREFLIGHT_DONE !== '1') {
       const { assertValidModelCatalog } = await import('./catalog.js');
       const { assertAuxiliaryReadOnly } = await import('./advisor/index.js');
       const resolvedMode = resolveExecutionMode(paths, config, { cli, taskSet: v.set });

@@ -27,8 +27,8 @@ export function runVerify(
     try {
       child = spawn(command, {
         cwd: root,
-      shell: opts.replacementEnv?.ComSpec ?? true,
-      env: opts.replacementEnv ?? { ...process.env, ...extraEnv },
+        shell: opts.replacementEnv?.ComSpec ?? true,
+        env: opts.replacementEnv ?? { ...process.env, ...extraEnv },
         windowsHide: true,
         detached: process.platform !== 'win32',
       });

@@ -502,6 +502,28 @@ CREATE TABLE pilot_ratifications (
 CREATE TRIGGER pilot_contract_frozen BEFORE UPDATE ON pilot_contracts
 BEGIN SELECT RAISE(ABORT,'checked contracts are immutable'); END;
 ` },
+  { version:13, name:'pilot-stop-targets', sql:`
+CREATE TABLE pilot_stops (
+  digest TEXT PRIMARY KEY NOT NULL,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  run_id TEXT NOT NULL REFERENCES runs(id),
+  assessment_id INTEGER NOT NULL REFERENCES gap_assessments(id),
+  snapshot TEXT NOT NULL,
+  audit_prompt TEXT NOT NULL,
+  audit TEXT,
+  status TEXT NOT NULL CHECK(status IN ('audit_due','pending_human','consumed','retired')),
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX one_current_stop ON pilot_stops(workspace_id) WHERE status!='retired';
+CREATE TABLE pilot_decisions (
+  digest TEXT NOT NULL REFERENCES pilot_stops(digest),
+  scope TEXT NOT NULL,
+  criterion TEXT NOT NULL,
+  approver TEXT NOT NULL,
+  approved_at TEXT NOT NULL,
+  PRIMARY KEY(digest,scope,criterion)
+);
+` },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

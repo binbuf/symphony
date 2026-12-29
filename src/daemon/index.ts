@@ -17,7 +17,9 @@ import { WatchMonitor, runWatchDigest } from '../monitors/watch.js';
 import type { Paths } from '../paths.js';
 import { assertStandardExecution } from '../pilot/profile.js';
 import { recoverPilotWorkspace } from '../pilot/workspace.js';
-import { recoverBudget } from '../pilot/budget.js';
+import { recoverBudget,startBudget } from '../pilot/budget.js';
+import { activateWorkspace,pilotPreflight,requireRegistry } from '../pilot/authorization.js';
+import type { PilotWorkspace } from '../pilot/workspace.js';
 import { checkpointPrefix } from '../git.js';
 import { parsePersistedSnapshot, runRalphLoop, newRunControl, unionProtectedPaths, type RalphFlags, type RunControl } from '../ralph/index.js';
 import { openStore, type SymphonyStore } from '../store/index.js';
@@ -229,7 +231,12 @@ function newRunId(): string {
 /** The headless daemon engine: atomic lock -> crash recovery -> Ralph loop -> clean SQLite shutdown. */
 export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
   const { paths, config, log } = opts;
-  assertStandardExecution(paths, config, opts.taskSet);
+  const pilot = config.execution.profile==='trusted_local';
+  if(pilot) {
+    requireRegistry(paths);
+    if(opts.flags?.dryRun || opts.flags?.baseline!==undefined || opts.flags?.replan) throw new UsageError('Unsafe pilot execution flags',4);
+  } else assertStandardExecution(paths, config, opts.taskSet);
+  let workspace:PilotWorkspace|undefined;
   const runId = opts.runId ?? newRunId();
   const taskSet = opts.taskSet ?? 'default';
   const store = openStore(paths);
@@ -279,7 +286,10 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
       store.expireStaleControls(runId);
       store.pruneEvents({ retentionDays: config.limits.streamRetentionDays, maxStreamRows: config.limits.maxStreamRows });
     }
-    store.createRun({ id: runId, taskSet, mode, pid: process.pid, branch: currentBranch(paths.root), status: 'running' });
+    if(pilot) workspace=activateWorkspace(opts,store);
+    const executionPaths=workspace?.paths ?? paths;
+    store.createRun({ id: runId, taskSet, mode, pid: process.pid, branch: currentBranch(executionPaths.root),
+      workspaceId:workspace?.row.id,status: 'running' });
     if (config.slack.enabled && !goalsDryRun) {
       void notifySlack(config.slack, {
         event: 'runStart',
@@ -292,11 +302,15 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
     const started = Date.now();
     heartbeat = setInterval(() => {
       try { store.heartbeatRun(runId); } catch { /* ignore */ }
+      if(workspace?.budget) {
+        try {workspace.budget.heartbeat();workspace.budget.deadline(1);}
+        catch {control.stopRequested=true;control.active?.kill('force');}
+      }
     }, 1000);
     heartbeat.unref?.();
 
     // Watch monitor: critical-event debounce + hourly holistic SQLite digest.
-    if (config.watch.enabled && !goalsDryRun) {
+    if (config.watch.enabled && !goalsDryRun && !workspace) {
       const watchRunner = async (req: { kind: string; role: string; prompt: string; taskId?: string; timeoutMin?: number }) => {
         const res = await runAgentSession({
           paths,
@@ -374,6 +388,7 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
                 message = 'force stop requested';
                 break;
               case 'accept': {
+                if (workspace) throw new UsageError('Pilot requires a candidate-bound decision');
                 const ids = Array.isArray(row.args?.ids) ? row.args!.ids.filter((x): x is string => typeof x === 'string') : [];
                 for (const id of ids) store.updateTask(id, taskSet, { status: 'accepted', summary: 'accepted by human' });
                 message = `accepted ${ids.join(', ') || '(none)'}`;
@@ -405,7 +420,7 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
     let result;
     try {
       const loopOpts = {
-        paths,
+        paths:executionPaths,
         config,
         store,
         runId,
@@ -416,7 +431,16 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
         control,
         signal: opts.signal,
       };
-      result = mode === 'goals' ? await runGoalLoop(loopOpts) : await runRalphLoop(loopOpts);
+      if(workspace) {
+        const {resumeStop}=await import('../pilot/stop.js');
+        result=resumeStop(workspace,runId);
+        if(!result) {
+          workspace.budget=startBudget(store,workspace.row.id,runId,config,undefined,opts.cli?.maxCostUsd);
+          result=await runGoalLoop(loopOpts);
+          workspace.budget.pause();
+          workspace.budget=undefined;
+        }
+      } else result = mode === 'goals' ? await runGoalLoop(loopOpts) : await runRalphLoop(loopOpts);
     } catch (e) {
       if (e instanceof RunCeilingError) {
         store.updateRun(runId, { status: 'halted', halt_category: 'budget', halt_reason: e.message, ended_at: nowIso(), exit_code: 3 });
@@ -475,6 +499,10 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
     watch?.stop();
     // Drain in-flight watch digests before closing SQLite so critical-event digests are not lost.
     await watch?.drain();
+    if(workspace?.budget) {
+      try {workspace.budget.pause();}
+      catch(e){log.error('Pilot needs reconciliation: '+(e as Error).message);}
+    }
     if (lockAcquired) releaseDaemonLock(paths, runId);
     store.close();
   }
@@ -495,6 +523,7 @@ export interface PreflightOptions {
 
 export function runPreflight(opts: PreflightOptions): void {
   const { paths, config, cli } = opts;
+  if(config.execution.profile==='trusted_local') {pilotPreflight(opts); return;}
   assertStandardExecution(paths, config, opts.taskSet);
   if (!opts.skipGit) {
     if (!gitAvailable()) throw new UsageError('git not found on PATH', 4);
@@ -741,7 +770,8 @@ export async function runCommand(opts: RunCliOptions): Promise<number> {
   if (opts.foreground) {
     return runDaemon({ paths, config, cli: opts.cli, flags: opts.flags, runId, taskSet: opts.taskSet, log, foreground: true });
   }
-  const res = await spawnDaemon({ paths, cliEntry: opts.cliEntry, childArgs: opts.childArgs, runId, log });
+  const res = await spawnDaemon({ paths, cliEntry: opts.cliEntry, childArgs: opts.childArgs, runId, log,
+    ...(config.execution.profile==='trusted_local'?{ackTimeoutMs:30000}:{}) });
   if (opts.wait) {
     return waitForRun(paths, res.runId, { log });
   }

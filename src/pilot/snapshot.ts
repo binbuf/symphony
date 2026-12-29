@@ -22,10 +22,29 @@ export interface CheckScope {
   signal?: AbortSignal;
 }
 
-function trees(w:PilotWorkspace,exclude:string[]) {
+// A clean committed product has immutable input trees. Check the entire private
+// checkout on every reuse. A staged, unstaged or untracked change disables reuse.
+const cleanTrees = new WeakMap<PilotWorkspace,{key:string;assessment:string;candidate:string}>();
+function cleanKey(w:PilotWorkspace,exclude:string[]){
+  const row=w.row;
+  if(!row.current_sha || row.pending_commit) return;
+  const status=git(w.paths.root,['--no-optional-locks','status','--porcelain=v1','-z','--no-renames','--untracked-files=all']);
+  if(status.code || status.stdout.split('\0').some(line=>{
+    const name=line.slice(3);
+    return name && !name.startsWith('.symphony/') && name!=='.stop' &&
+      !w.protectedPaths.some(p=>name===p || name.startsWith(p+'/'));
+  })) return;
+  return JSON.stringify([row.current_sha,exclude,w.protectedPaths]);
+}
+export function trees(w:PilotWorkspace,exclude:string[]) {
+  const key=cleanKey(w,exclude);
+  const prior=cleanTrees.get(w);
+  if(key && prior?.key===key) return {assessment:prior.assessment,candidate:prior.candidate};
   const assessment = worktreeRevision(w.paths.root,exclude)?.tree;
   const candidate = commitTreeRevision(w.paths.root,w.protectedPaths)?.tree;
   if (!assessment || !candidate) throw new Error('Cannot identify check candidate');
+  if(key && cleanKey(w,exclude)===key && git(w.paths.root,['rev-parse','HEAD^{tree}']).stdout===candidate)
+    cleanTrees.set(w,{key,assessment,candidate});
   return {assessment,candidate};
 }
 
@@ -88,17 +107,27 @@ function identity(w:PilotWorkspace) {
 }
 
 export function verifyAttempt(w:PilotWorkspace,id:string) {
+  return verifyAttempts(w,[id]);
+}
+
+export function verifyAttempts(w:PilotWorkspace,ids:string[]) {
   try {
     w.assertCurrent();
+    const current = JSON.stringify(identity(w));
+    const cache = new Map<string,string>();
+    for (const id of ids) {
     const row = w.store.db.prepare("SELECT binding,receipt FROM pilot_attempts WHERE workspace_id=? AND id=? AND status='passed'").get(w.row.id,id);
     if (!row) return false;
     const binding = JSON.parse(String(row.binding));
     const receipt = JSON.parse(String(row.receipt));
-    if (JSON.stringify(identity(w))!==JSON.stringify(binding.identity) ||
-        JSON.stringify(trees(w,binding.exclude))!==JSON.stringify(binding.trees) ||
+    const key = JSON.stringify(binding.exclude);
+    if (!cache.has(key)) cache.set(key,JSON.stringify(trees(w,binding.exclude)));
+    if (current!==JSON.stringify(binding.identity) ||
+        cache.get(key)!==JSON.stringify(binding.trees) ||
         receipt.binding!==digest(String(row.binding)) || !receipt.artifacts.log) return false;
     for(const hash of [...Object.values<string>(binding.inputs ?? {}),...Object.values<string>(receipt.artifacts)]) readBlob(w,hash);
-    return true;
+    }
+    return ids.length>0;
   } catch { return false; }
 }
 
@@ -113,6 +142,7 @@ export async function runCheck(paths:Paths,command:string,timeoutMs:number,scope
   try {
     w.assertCurrent();
     if (paths.root!==w.paths.root || !w.budget) throw new Error('Missing bound check workspace');
+    w.authorized?.();
     if (extraEnv) throw new Error('Unexpected check environment');
     const budget = w.budget;
     if(db.prepare("SELECT 1 FROM pilot_attempts WHERE workspace_id=? AND status='running'").get(w.row.id))

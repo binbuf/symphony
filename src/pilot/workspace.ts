@@ -29,6 +29,7 @@ interface Projection {
 }
 
 export interface PilotWorkspace {
+  authorized?: () => ReturnType<typeof import('../goals/contract.js').loadContract>;
   readonly store: SymphonyStore;
   budget?: import('./budget.js').PilotBudget;
   controller: Paths;

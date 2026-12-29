@@ -188,6 +188,7 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
   let replacementEnv: NodeJS.ProcessEnv | undefined;
   let publicPrompt: string | undefined;
   if (pilot) {
+    pilot.authorized?.();
     if (!budget || budget.runId !== opts.runId || !opts.store || opts.store.getRun(budget.runId)?.workspace_id !== pilot.row.id) {
       throw new UsageError('Pilot session requires an active workspace budget');
     }

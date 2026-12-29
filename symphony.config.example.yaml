@@ -87,7 +87,7 @@ flex:
   # standardVariant: high
 
 execution:
-  profile: standard              # trusted_local is inspection only during Stage 2A
+  profile: standard              # trusted_local requires a ratified goals contract
   mode: roadmap                  # roadmap (default) | goals | auto (fails closed if both ROADMAP.md and GOALS.md exist)
   autoApprove: true              # Applies ONLY to execution sessions; auxiliary sessions are always read-only
   onBlocked: stop                # stop | continue
@@ -221,7 +221,8 @@ paths: {}                        # Optional overrides including `goals: docs/GOA
 taskSets: []                     # Each entry may also set `mode: roadmap | goals | auto`
 
 # To inspect the trusted_local pilot with doctor or run --dry-run, edit the
-# sections above. Select a new set with --set pilot. No execution is enabled.
+# sections above. Select a new set with --set pilot. Execution additionally
+# requires fake provider fixtures, contract check and explicit ratification.
 #   execution.profile = trusted_local
 #   taskSets = [{name: pilot, mode: goals, paths: {docs: docs/pilot}}]
 #   git.checkpointMode = ref

@@ -16,6 +16,7 @@ import type { GoalRow, ReviewPassRow, SymphonyStore, TaskRow } from '../store/in
 import type { Task } from '../tasks.js';
 import { nowIso, squash } from '../util.js';
 import { runCheck } from '../pilot/snapshot.js';
+import { runContractChecks,stageStop,recordAudit,resumeStop } from '../pilot/stop.js';
 import { buildDesignManifest, renderDesignContext } from './design.js';
 import type { GapAnalysisResponse } from './gap.js';
 import { GLOBAL_ACCEPTANCE_SCOPE_ID, loadGoalsDoc, type ParsedGoalsDoc } from './parser.js';
@@ -193,10 +194,12 @@ export async function runStopProtocol(opts: {
   // Recheck the baseline and all enduring profiles on the same candidate.
   let qualifyingDeterministicPasses = 0;
   const verifyLogs: string[] = [];
+  const attempts:string[]=[];
   for (const step of verifyPlan.all) {
     const res = await runCheck(paths, step.command, Math.max(1000, Math.round(step.timeoutMin * 60_000)),
       {exclude:ctx.exclude,scenario:'stop',criterion:step.label,expectedTree:nonProtectedTreeSha});
     if (paths.pilot && res.code===null) return {outcome:'blocked',reason:'Stop check inconclusive: '+res.output,verifyStatus:'fail',passingGatesCount};
+    if(res.attempt) attempts.push(res.attempt);
     if (worktreeRevision(paths.root, ctx.exclude)?.tree !== nonProtectedTreeSha) {
       return { outcome: 'continue', reason: 'candidate drifted during ' + step.label, verifyStatus: 'fail', passingGatesCount };
     }
@@ -254,6 +257,7 @@ export async function runStopProtocol(opts: {
     const criterionById = new Map(spec.criteria.map((c) => [c.id, c]));
     if (paths.pilot && ev.decision.status==='inconclusive') incompleteCheck = true;
     for (const r of ev.results) {
+      for(const e of r.evidence) if(e.attempt && r.status==='pass') attempts.push(e.attempt);
       if (r.status === 'pass') {
         passingGatesCount += 1;
         const crit = criterionById.get(r.criterionId);
@@ -335,6 +339,18 @@ export async function runStopProtocol(opts: {
   }
 
   // ── Gate 3: Durable Final Code Review & Art Pass Coverage ──────────────────
+  if(paths.pilot) {
+    const checks=await runContractChecks(paths.pilot,ctx.exclude,nonProtectedTreeSha);
+    if(checks.failure) {
+      store.addNote({taskSet,category:'blocker',title:'Required behavior unproved',content:checks.failure,
+        tags:['stop_gate','contract'],importance:3});
+      return {outcome:checks.blocked?'blocked':'continue',reason:checks.failure,
+        verifySummary:checks.failure,verifyStatus:'fail',passingGatesCount};
+    }
+    attempts.push(...checks.ids);
+    verifyLogs.push(...checks.lines);
+    passingGatesCount+=checks.ids.length;
+  }
   // Run final automated reviews BEFORE requesting human approvals so any blocking review findings
   // are fixed autonomously first rather than invalidating a human sign-off afterwards.
   const ensurePassCoverage = async (kind: 'code_review' | 'art_pass'): Promise<{ ok: boolean; halt?: { category: string; reason: string }; pass?: ReviewPassRow }> => {
@@ -444,7 +460,7 @@ export async function runStopProtocol(opts: {
   }
 
   // Batch all outstanding human approvals together AFTER automated verification & reviews are clean.
-  if (pendingApprovals.length > 0) {
+  if (pendingApprovals.length > 0 && !paths.pilot) {
     const scopeSummary = pendingApprovals.map((p) => `${p.scopeId}/${p.criterionId}`).join(', ');
     const resumeFlags = formatGoalCliFlags(ctx, { includeMode: true });
     const lines = pendingApprovals.map((p) =>
@@ -498,10 +514,15 @@ export async function runStopProtocol(opts: {
       'Return only JSON {"verdict":"APPROVED|NEEDS_WORK|BLOCKED","feedback":"evidence and remaining gaps"}.',
     ].join('\n\n');
 
+    const prompt=paths.pilot && pendingApprovals.length
+      ? auditPrompt+'\nAssess automated evidence only. Approval remains provisional pending named human decisions: '+
+        pendingApprovals.map(p=>p.scopeId+'/'+p.criterionId).join(', ') : auditPrompt;
+    const target=paths.pilot ? stageStop(paths.pilot,{runId:ctx.runId,assessmentId:opts.assessmentId,tree:nonProtectedTreeSha,
+      candidate:commitTreeSha,goals:goalsDoc.sha256,design:designSha256,pending:pendingApprovals,attempts,prompt}) : undefined;
     const auditRes = await runControl(opts.runner, {
       kind: 'goal_stop_audit',
       role: config.goals.stopAuditRole,
-      prompt: auditPrompt,
+      prompt,
       taskId: 'goal_stop_audit',
       timeoutMin: config.goals.timeoutMin,
     }, text => parseStopAuditVerdict(text).verdict ? undefined : 'Expected one valid stop verdict');
@@ -518,6 +539,14 @@ export async function runStopProtocol(opts: {
     const parsed = parseStopAuditVerdict(auditRes.text);
     stopAuditVerdict = parsed.verdict ?? 'NEEDS_WORK';
     stopAuditFeedback = parsed.feedback;
+    if(paths.pilot && target) {
+      recordAudit(paths.pilot,target,stopAuditVerdict,stopAuditFeedback);
+      if(stopAuditVerdict==='APPROVED'){
+        const result=resumeStop(paths.pilot,ctx.runId)!;
+        return {outcome:result.status==='done'?'approved':'blocked',reason:result.reason!,verifyStatus,
+          passingGatesCount,stopAuditVerdict,stopAuditFeedback,verifySummary:buildVerifySummary(),pendingApprovals};
+      }
+    }
 
     if (stopAuditVerdict === 'NEEDS_WORK') {
       store.addNote({

@@ -92,6 +92,7 @@ export function startSession(o: SessionOpts): Session {
     const launch = resolveSpawn(o.spec.bin, o.spec.args, { env, cwd: o.cwd });
     child = spawn(launch.command, launch.args, {
       cwd: o.cwd,
+      windowsHide:true,
       stdio: ['pipe', 'pipe', 'pipe'],
       detached,
       env,

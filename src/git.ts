@@ -12,6 +12,7 @@ export interface GitResult { code: number; stdout: string; stderr: string }
 
 export function gitWithEnv(root: string, args: string[], env: NodeJS.ProcessEnv, input?: string): GitResult {
   const r = spawnSync('git', ['-C', root, ...args], {
+    windowsHide: true,
     encoding: 'utf8',
     timeout: 120_000,
     env: { ...process.env, ...env },
@@ -26,7 +27,7 @@ export function git(root: string, args: string[]): GitResult {
 }
 
 export function gitAvailable(): boolean {
-  return spawnSync('git', ['--version'], { encoding: 'utf8' }).status === 0;
+  return spawnSync('git', ['--version'], { encoding: 'utf8', windowsHide:true }).status === 0;
 }
 
 export function gitToplevel(root: string): string | undefined {

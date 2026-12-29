@@ -39,6 +39,7 @@ import type { GoalRow, ReviewPassRow, TaskRow } from '../store/index.js';
 import type { Task } from '../tasks.js';
 import { UsageError, atomicWriteSync, ensureDir, nowIso, squash, stamp } from '../util.js';
 import { runCheck } from '../pilot/snapshot.js';
+import { dueAudit, recordAudit, resumeStop } from '../pilot/stop.js';
 import { buildDesignManifest, renderDesignContext, resolveEffectiveProtectedPaths, summarizeGoalChanges } from './design.js';
 import { buildGapAnalysisPrompt, runLiveGapAnalysis } from './gap.js';
 import { loadGoalsDoc, type ParsedGoalsDoc } from './parser.js';
@@ -328,6 +329,23 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
   }
 
   const runner = makeRunner(ctx);
+  if(pilot?.authorized){
+    const due=dueAudit(pilot);
+    if(due){
+      const {runControl}=await import('../control-response.js');
+      const {parseStopAuditVerdict}=await import('./stop.js');
+      const result=await runControl(runner,{kind:'goal_stop_audit',role:ctx.config.goals.stopAuditRole,
+        prompt:due.audit_prompt,taskId:'goal_stop_audit',timeoutMin:ctx.config.goals.timeoutMin},
+        text=>parseStopAuditVerdict(text).verdict ? undefined : 'Expected one valid stop verdict');
+      if(!result.ok) return haltResult(ctx,{category:result.haltCategory ?? 'advisor_unavailable',
+        reason:result.error ?? 'Required audit unavailable'},3,0);
+      const parsed=parseStopAuditVerdict(result.text);
+      recordAudit(pilot,due.digest,parsed.verdict ?? 'BLOCKED',parsed.feedback);
+      if(parsed.verdict==='APPROVED') return resumeStop(pilot,ctx.runId)!;
+      if(parsed.verdict!=='NEEDS_WORK') return {status:'error',exitCode:2,processed:0,reason:parsed.feedback};
+      ctx.store.addNote({taskSet:ctx.taskSet,category:'stop_rejection',title:'Stop audit rejected',content:parsed.feedback,importance:3});
+    }
+  }
   const effectiveMaxCycles = goalsDoc.frontMatter.maxCycles ?? ctx.config.goals.maxCycles;
 
   const currentDesignContextFor = (goalsList: GoalRow[], role: typeof ctx.config.goals.plannerRole) => {
@@ -887,6 +905,8 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         return haltResult(ctx, stopRes.halt!, 3, budgetState.processed);
       }
       if (stopRes.outcome === 'blocked') {
+        if(pilot && stopRes.pendingApprovals?.length && stopRes.stopAuditVerdict==='APPROVED')
+          return {exitCode:0,status:'paused',processed:budgetState.processed,reason:stopRes.reason};
         addEvent(ctx, { type: 'blocked', level: 'error', message: stopRes.reason });
         return { exitCode: 2, status: 'error', processed: budgetState.processed, reason: stopRes.reason };
       }

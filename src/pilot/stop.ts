@@ -1,0 +1,202 @@
+import { acceptanceExcludes,readGateResults } from '../acceptance.js';
+import type { Config,CliOverrides } from '../config.js';
+import { git } from '../git.js';
+import { canonical } from '../goals/contract.js';
+import type { PendingHumanApprovalItem } from '../goals/stop.js';
+import type { RalphRunResult } from '../ralph/executor.js';
+import { UsageError, nowIso } from '../util.js';
+import { adapterCommand, adapterInputs,matchesControl,type AdapterId } from './adapters.js';
+import { usage } from './budget.js';
+import { digest,readBlob,saveBlob } from './evidence.js';
+import { runCheck,verifyAttempts,trees } from './snapshot.js';
+import type { PilotWorkspace } from './workspace.js';
+
+function requireStop(value:unknown,message:string):asserts value {
+  if(!value) throw new UsageError('Pilot stop: '+message,4);
+}
+
+export async function runContractChecks(w:PilotWorkspace,exclude:string[],tree:string){
+  const draft=w.authorized?.();
+  requireStop(draft,'missing ratified contract');
+  const ids:string[]=[];
+  const lines:string[]=[];
+  for(const s of draft.scenarios){
+    if(s.checkId==='human') continue;
+    const criterion=s.checkId as AdapterId;
+    for(const hidden of [false,true]){
+      const scope=s.scopeId+'/'+s.scenarioId+'/'+(hidden?'holdout':'public');
+      const inputs=Object.fromEntries(Object.entries(adapterInputs(criterion,hidden))
+        .map(([name,bytes])=>[name,saveBlob(w,Buffer.from(bytes))]));
+      const result=await runCheck(w.paths,adapterCommand,15000,{exclude,scenario:scope,criterion,inputs,expectedTree:tree});
+      if(!result.attempt || !matchesControl(criterion,result)){
+        const blocked=result.code===null;
+        // Never return raw evaluator text, private paths, rows or logs to the worker.
+        return {ids,lines,failure:scope+(blocked?' inconclusive':' failed')+'. Reproduce with '+s.example+'. Expected '+s.expected,blocked};
+      }
+      ids.push(result.attempt);
+      lines.push(scope+' passed '+criterion);
+    }
+  }
+  requireStop(ids.length,'missing deterministic checks');
+  return {ids,lines};
+}
+
+interface Target {
+  digest:string; snapshot:string; audit_prompt:string; audit:string|null; status:string; assessment_id:number;
+}
+interface RecordInput {
+  runId:string; assessmentId:number; tree:string; candidate:string; goals:string; design:string;
+  pending:PendingHumanApprovalItem[]; attempts:string[]; prompt:string;
+}
+
+function current(w:PilotWorkspace){
+  return w.store.db.prepare("SELECT * FROM pilot_stops WHERE workspace_id=? AND status!='retired'").get(w.row.id) as unknown as Target|undefined;
+}
+
+function snapshot(w:PilotWorkspace,input:RecordInput) {
+  const {store}=w;
+  const row=w.row;
+  const draft=w.authorized?.();
+  requireStop(draft && row.contract_revision,'missing authority');
+  const exclude=acceptanceExcludes(w.paths,w.protectedPaths);
+  requireStop(!row.pending_task && row.current_sha && !row.pending_commit,'unfinished private commit');
+  const revision=trees(w,exclude);
+  requireStop(revision.assessment===input.tree && revision.candidate===input.candidate &&
+    git(w.paths.root,['rev-parse',row.current_sha+'^{tree}']).stdout===input.candidate,'candidate changed');
+  const set=row.task_set;
+  if(row.expires_at) requireStop(Date.parse(row.expires_at)>Date.now(),'workspace calendar expiry reached');
+  requireStop(!row.heartbeat_at || Date.parse(row.heartbeat_at)<=Date.now(),'clock rollback');
+  const assessment=store.db.prepare('SELECT goal_snapshot_json,decision,goals_sha256,design_manifest_sha256 FROM gap_assessments WHERE task_set=? AND id=?')
+    .get(set,input.assessmentId);
+  requireStop(assessment?.decision==='goals_met' && assessment.goals_sha256===input.goals && assessment.design_manifest_sha256===input.design,'invalid assessment');
+  const attempts=store.db.prepare('SELECT id,scenario,criterion,status,binding,receipt FROM pilot_attempts WHERE workspace_id=? ORDER BY rowid').all(row.id);
+  const latest=new Map(attempts.map(a=>[canonical([a.scenario,a.criterion]),a]));
+  for(const s of draft.scenarios){
+    if(s.checkId==='human') continue;
+    for(const variant of ['public','holdout']){
+      const scope=s.scopeId+'/'+s.scenarioId+'/'+variant;
+      const last=latest.get(canonical([scope,s.checkId]));
+      requireStop(last?.status==='passed' && input.attempts.includes(String(last.id)), 'missing or superseded check '+scope);
+      const evidence=JSON.parse(String(last.receipt));
+      requireStop(matchesControl(s.checkId as AdapterId,{code:evidence.exit,output:readBlob(w,evidence.artifacts.log).toString()}),'incorrect check observation');
+    }
+  }
+  requireStop(verifyAttempts(w,input.attempts),'missing, stale or modified evidence');
+  for(const scope of new Set(draft.scenarios.map(s=>s.scopeId))){
+    const results=readGateResults(w.paths,scope,{store,taskSet:set}).filter(r=>r.revision.tree===input.tree &&
+      r.goalsSha256===input.goals && r.designManifestSha256===input.design);
+    const latestGates=new Map(results.map(r=>[r.criterionId+'/'+r.gate,r]));
+    for(const gate of latestGates.values()) for(const file of gate.evidence){
+      if(file.path?.startsWith('sha256:')){
+        requireStop(file.sha256 && file.path==='sha256:'+file.sha256,'invalid evidence link');
+        readBlob(w,file.sha256);
+      }
+    }
+  }
+  const history = ['tasks','review_passes','review_findings','steering','gate_results','goals'].map(table=>
+    digest(canonical(store.db.prepare('SELECT * FROM '+table+' WHERE task_set=? ORDER BY rowid').all(set))));
+  requireStop(!store.db.prepare("SELECT 1 FROM tasks WHERE task_set=? AND mode_scope='goals' AND status NOT IN ('done','accepted','superseded','skipped')").get(set),'pending task');
+  return canonical({version:1,workspace:row.id,commit:row.current_sha,contract:row.contract_revision,set,
+    history,assessment,attempts:digest(canonical(attempts)),input:{...input,prompt:digest(input.prompt)}});
+}
+
+export function stageStop(w:PilotWorkspace,input:RecordInput){
+  return w.store.transaction(()=>{
+    const body=snapshot(w,input);
+    const sha=digest(body);
+    w.store.db.prepare("INSERT INTO pilot_stops(digest,workspace_id,run_id,assessment_id,snapshot,audit_prompt,status,created_at) VALUES(?,?,?,?,?,?,'audit_due',?)")
+      .run(sha,w.row.id,input.runId,input.assessmentId,body,input.prompt,nowIso());
+    return sha;
+  });
+}
+
+function validate(w:PilotWorkspace,target:Target) {
+  const input:RecordInput={...JSON.parse(target.snapshot).input,prompt:target.audit_prompt};
+  requireStop(digest(target.snapshot)===target.digest && snapshot(w,input)===target.snapshot,'stale candidate, evidence, steering or review');
+  return input;
+}
+
+export function recordAudit(w:PilotWorkspace,sha:string,verdict:string,feedback:string){
+  w.store.transaction(()=>{
+    const target=current(w);
+    requireStop(target?.digest===sha && target.status==='audit_due','audit target changed');
+    if(verdict==='APPROVED') validate(w,target);
+    w.store.db.prepare('UPDATE pilot_stops SET status=?,audit=? WHERE digest=?').run(
+      verdict==='APPROVED'?'pending_human':'retired',canonical({verdict,feedback,digest:sha}),sha);
+    w.store.updateGapAssessment(target.assessment_id,{stop_audit_verdict:verdict,stop_audit_feedback:feedback});
+  });
+}
+
+function outstanding(w:PilotWorkspace,target:Target,input:RecordInput){
+  return input.pending.filter(p=>!w.store.db.prepare(
+    'SELECT 1 FROM pilot_decisions WHERE digest=? AND scope=? AND criterion=? AND approver=?')
+    .get(target.digest,p.scopeId,p.criterionId,p.approver ?? ''));
+}
+
+export function pilotDecision(w:PilotWorkspace,sha?:string,scope?:string,criterion?:string,by?:string){
+  w.store.transaction(()=>{
+    const target=current(w);
+    requireStop(target?.status==='pending_human' && sha===target.digest,'supply the current candidate --digest');
+    const input=validate(w,target);
+    const item=outstanding(w,target,input).find(p=>p.scopeId===scope && p.criterionId===criterion);
+    requireStop(item && by && item.approver===by,'unknown, already approved, or incorrect --by identity');
+    w.store.db.prepare('INSERT INTO pilot_decisions VALUES(?,?,?,?,?)').run(sha,item.scopeId,item.criterionId,by,nowIso());
+  });
+}
+
+export function dueAudit(w:PilotWorkspace) {
+  const target=current(w);
+  if(target?.status!=='audit_due') return undefined;
+  validate(w,target);
+  return target;
+}
+
+export function resumeStop(w:PilotWorkspace,runId:string):RalphRunResult|undefined {
+  return w.store.transaction(()=>{
+    const target=current(w);
+    if(!target || target.status==='audit_due') return undefined;
+    const input=validate(w,target);
+    const audit=JSON.parse(target.audit ?? '{}');
+    requireStop(audit.verdict==='APPROVED' && audit.digest===target.digest,'required audit missing');
+    if(target.status==='consumed') return {exitCode:0,status:'done',processed:0,reason:'Previously delivered '+w.row.current_sha};
+    const pending=outstanding(w,target,input);
+    if(pending.length) return {exitCode:0,status:'paused',processed:0,reason:'Pending human decisions. See symphony status --set '+w.row.task_set};
+    w.store.db.prepare("UPDATE pilot_stops SET status='consumed' WHERE digest=?").run(target.digest);
+    w.store.updateRun(runId,{goals_approved_tree_sha:input.tree,goals_sha256:input.goals,design_manifest_sha256:input.design});
+    w.store.addDecision({taskSet:w.row.task_set,kind:'goal_stop',summary:'Delivered private commit '+w.row.current_sha,
+      rationale:'Validated candidate '+target.digest+' and all mandatory decisions'});
+    return {exitCode:0,status:'done',processed:0,reason:'Private branch '+w.row.branch+' at '+w.row.current_sha};
+  });
+}
+
+export function pilotStatus(w:PilotWorkspace,config:Config,cli:CliOverrides){
+  const row=w.row;
+  const used=usage(w.store,row.id);
+  const target=current(w);
+  const flags=['--set '+row.task_set,...(cli.safe?['--safe']:[]),...Object.entries({goals:cli.goalsPath,config:cli.configPath,mode:cli.mode,
+    provider:cli.provider,model:cli.model,variant:cli.variant,budget:cli.budgetUsd,'max-cost':cli.maxCostUsd,
+    'timeout-min':cli.timeoutMin,role:cli.role,'model-provider':cli.modelProvider,'max-tasks':cli.maxTasks,'max-iterations':cli.maxIterations})
+    .filter(([,v])=>v!==undefined).map(([k,v])=>'--'+k+' '+JSON.stringify(v))].join(' ');
+  const lines=['Private branch '+row.branch+' at '+row.current_sha,'Workspace '+row.id+' · '+row.worktree_path,
+    'Contract '+row.contract_revision,'Evidence '+w.layout.evidence,
+    'Remaining sessions '+(config.limits.maxSessionsPerRun-used.sessions)+', active ms '+Math.max(0,config.limits.maxMinutesPerRun*60000-row.active_elapsed_ms)+
+      ', calendar expiry '+(row.expires_at ?? 'none'), 'Usage '+JSON.stringify(used)];
+  if(target){
+    const input=validate(w,target);
+    lines.push('Candidate '+target.digest+' · '+target.status+' · '+input.attempts.length+' checks');
+    for(const id of input.attempts){
+      const check=w.store.db.prepare('SELECT scenario,criterion,receipt FROM pilot_attempts WHERE id=?').get(id)!;
+      const log=JSON.parse(String(check.receipt)).artifacts.log;
+      lines.push('Passed '+check.scenario+' / '+check.criterion+' · log '+log);
+    }
+    if(target.status==='pending_human') for(const p of outstanding(w,target,input)){
+      const scope=p.scopeId==='__goals_global__'?'--global':p.scopeId;
+      lines.push(p.text,'symphony approve '+scope+' '+p.criterionId+' --by '+JSON.stringify(p.approver)+' --digest '+target.digest+' '+flags);
+    }
+  }else{
+    const failures=w.store.db.prepare("SELECT scenario,criterion,status FROM pilot_attempts WHERE workspace_id=? AND status!='passed' ORDER BY rowid DESC LIMIT 8").all(row.id);
+    lines.push('Not yet proved '+JSON.stringify(failures));
+  }
+  if(target?.status!=='consumed') lines.push('Resume with symphony run '+flags);
+  return lines.join('\n');
+}

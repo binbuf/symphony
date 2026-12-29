@@ -1,0 +1,147 @@
+import assert from 'node:assert/strict';
+import { execFileSync,spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir,tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { controlSource } from '../src/pilot/adapters.js';
+import { digest } from '../src/pilot/evidence.js';
+import { resolvePaths } from '../src/paths.js';
+import { openStore } from '../src/store/index.js';
+import { writePilotProject } from './helpers.js';
+
+function fixture(t:TestContext,defect:boolean,sessions=3) {
+  const tmp = (parent:string)=>mkdtempSync(join(realpathSync.native(parent),'symphony-pilot-e2e-'));
+  const root = tmp(tmpdir());
+  const dir = tmp(process.env.SYMPHONY_TEST_DURABLE_PARENT ?? homedir());
+  const fixtures = join(root,'.symphony','fixtures');
+  const paths = resolvePaths(root,{docs:'plan',workspacesDir:dir});
+  writePilotProject(root);
+  const config = readFileSync(paths.rootConfig,'utf8')
+    .replace('maxSessionsPerRun: 9','maxSessionsPerRun: '+sessions)
+    .replace('node --test','node -e "process.exit(0)"'.replaceAll('"','\\"'));
+  writeFileSync(paths.rootConfig,config+'\npaths: {workspacesDir: '+JSON.stringify(dir)+'}\ngoals: {maxConsecutiveStopAttempts: 1}\n');
+  const goal = '# Goals\n## Goals\n### G01 [must] Import transactions\nPersist transactions.\n\n' +
+    '\x60\x60\x60symphony-acceptance\n'+JSON.stringify({version:2,criteria:[
+      {id:'signoff',text:'Check public import example',blocking:true,gates:[{kind:'human',approver:'operator'}]},
+    ]})+'\n\x60\x60\x60\n';
+  writeFileSync(paths.goals,goal);
+  const scenarios = ['import-once','invalid-row','retain-data'].map((id,i)=>({
+    scopeId:'G01',scenarioId:id,source:'Persist transactions.',actor:'operator',setup:'empty state',
+    action:'import twice, try invalid line 4, reopen',example:'12 public rows',expected:'12 distinct, 123750 cents, failed import leaves data unchanged',
+    nearMiss:'duplicate or partial write',platforms:[process.platform],owner:'operator',evidence:'json',
+    criterionIds:i===0?['signoff']:[],checkId:'csv.'+id,
+  }));
+  const companion = join(paths.docs,'GOALS.contract.json');
+  writeFileSync(companion,JSON.stringify({version:1,goalsSha256:digest(goal),scenarios,nonGoals:[],ambiguities:[]}));
+  writeFileSync(join(root,'import.cjs'),controlSource('csv.import-once',defect));
+  const git=(...args:string[])=>execFileSync('git',['-C',root,...args],{encoding:'utf8',windowsHide:true}).trim();
+  git('add','-A');git('commit','-qm','pilot');
+  const base = git('rev-parse','HEAD');
+  mkdirSync(fixtures,{recursive:true});
+  const response=(kind:string,message:object)=>{
+    const text=JSON.stringify(message);
+    writeFileSync(join(fixtures,'default.'+kind+'.jsonl'),[
+      {type:'assistant',message:{content:[{type:'text',text}]}},
+      {type:'result',subtype:'success',result:text,is_error:false,total_cost_usd:0},
+    ].map(x=>JSON.stringify(x)).join('\n')+'\n');
+  };
+  response('gap_analysis',{decision:'goals_met',rationale:'The importer implements the required behavior.',
+    goalStatuses:[{id:'G01',status:'met',evidence:'import.cjs present',remaining:''}],gaps:[],lookahead:[]});
+  response('code_review',{verdict:'clean',summary:'Reviewed the importer',newFindings:[]});
+  response('goal_stop_audit',{verdict:'APPROVED',feedback:'Checks and review passed.'});
+  const cli=(...args:string[])=>{
+    const p=spawnSync(process.execPath,['dist/cli.js',...args,'--set','pilot','--root',root],{
+      env:{...process.env,SYMPHONY_FAKE_FIXTURES:fixtures},encoding:'utf8',windowsHide:true,timeout:240000});
+    assert.ifError(p.error);
+    return {code:p.status,out:p.stdout+'\n'+p.stderr};
+  };
+  t.after(()=>{
+    assert.ok(!existsSync(paths.daemonLock),'Retaining fixture while daemon owns it');
+    for(const path of [root,dir]) if(realpathSync.native(path)===path)rmSync(path,{recursive:true});
+  });
+  const check = cli('contract','check');
+  const hash=check.out.match(/Checked digest ([a-f0-9]{64})/)?.[1];
+  assert.ok(hash,check.out);
+  const before = cli('run','--foreground');
+  assert.notEqual(before.code,0);
+  const ratify=cli('contract','ratify','--digest',hash);
+  assert.equal(ratify.code,0,ratify.out);
+  return {paths,cli,companion,git,base,response};
+}
+
+test('pilot CLI refuses a duplicate importer despite green baseline and clean fake reviewers',t=>{
+  const {paths,cli,git,base}=fixture(t,true);
+  const run=cli('run','--foreground');
+  const store=openStore(paths);
+  try {
+    assert.equal(run.code,2,run.out);
+    assert.ok(store.db.prepare("SELECT 1 FROM pilot_attempts WHERE status='failed' AND criterion='csv.import-once'").get());
+    assert.equal(store.db.prepare("SELECT COUNT(*) n FROM runs WHERE goals_approved_tree_sha IS NOT NULL").get()?.n,0);
+    assert.equal(git('rev-parse','HEAD'),base);
+  }finally{store.close();}
+});
+
+test('pilot resumes an outstanding mandatory audit before planner, gates or human approval',{timeout:240000},t=>{
+  const {paths,cli,response}=fixture(t,false,5);
+  response('goal_stop_audit',{verdict:'AMBIGUOUS'});
+  const initial=cli('run','--foreground');
+  const store=openStore(paths);
+  try{
+    assert.notEqual(initial.code,0,initial.out);
+    const first=store.db.prepare('SELECT status,digest FROM pilot_stops').get();
+    assert.equal(first?.status,'audit_due',initial.out);
+    assert.notEqual(cli('approve','G01','signoff','--by','operator','--digest',String(first?.digest)).code,0);
+    const attempts=()=>store.db.prepare('SELECT COUNT(*) n FROM pilot_attempts').get()?.n;
+    const before=attempts();
+    response('goal_stop_audit',{verdict:'APPROVED',feedback:'All objective checks passed.'});
+    const resumed=cli('run','--foreground');
+    assert.equal(resumed.code,0,resumed.out);
+    assert.equal(store.db.prepare('SELECT status FROM pilot_stops').get()?.status,'pending_human');
+    assert.equal(attempts(),before);
+    const sessions=store.listSessions({taskSet:'pilot'});
+    assert.equal(sessions.filter(s=>s.kind==='gap_analysis').length,1);
+    assert.equal(sessions.filter(s=>s.kind==='goal_stop_audit').length,3);
+    store.db.prepare("INSERT INTO steering (task_set,task_id,note,created_at) VALUES ('pilot','G01','revise','now')").run();
+    assert.notEqual(cli('approve','G01','signoff','--by','operator','--digest',String(first?.digest)).code,0);
+    assert.equal(store.db.prepare('SELECT COUNT(*) n FROM pilot_decisions').get()?.n,0);
+  }finally{store.close();}
+});
+
+test('pilot detached human pause, candidate binding, zero session resume and companion invalidation',{timeout:360000},t=>{
+  const {paths,cli,companion,git,base}=fixture(t,false);
+  const run=cli('run','--wait');
+  const store=openStore(paths);
+  try{
+    const status=cli('status');
+    const diagnostics=()=>[run.out,status.out,JSON.stringify(store.db.prepare('SELECT status,halt_reason FROM runs').all()),
+      JSON.stringify(store.db.prepare('SELECT message FROM events ORDER BY id DESC LIMIT 6').all())].join('\n');
+    const target=status.out.match(/--digest ([a-f0-9]{64})/)?.[1];
+    assert.ok(target,diagnostics());
+    assert.match(status.out,/signoff/);
+    const w=store.getWorkspace('pilot')!;
+    assert.equal(w.active_since,null);
+    const count=()=>store.listSessions({taskSet:'pilot'}).length;
+    assert.equal(count(),3,diagnostics());
+    const approve=(hash:string,who='operator')=>cli('approve','G01','signoff','--by',who,'--digest',hash);
+    assert.notEqual(approve(base).code,0);
+    assert.notEqual(approve(target,'wrong').code,0);
+    const original=readFileSync(companion);
+    writeFileSync(companion,Buffer.concat([original,Buffer.from('\n')]));
+    assert.notEqual(approve(target).code,0);
+    writeFileSync(companion,original);
+    writeFileSync(join(paths.root,'README.md'),'owner edits');
+    const accepted=approve(target);
+    assert.equal(accepted.code,0,accepted.out);
+    assert.notEqual(approve(target).code,0);
+    const done=cli('run','--foreground');
+    assert.equal(done.code,0,done.out);
+    assert.equal(count(),3);
+    assert.equal(store.db.prepare("SELECT COUNT(*) n FROM runs WHERE status='done' AND goals_approved_tree_sha IS NOT NULL").get()?.n,1);
+    assert.equal(git('rev-parse','HEAD'),base);
+    assert.equal(readFileSync(join(paths.root,'README.md'),'utf8'),'owner edits');
+    assert.equal(existsSync(join(w.worktree_path,'.symphony','symphony.db')),false);
+    for(const session of store.listSessions({taskSet:'pilot'})) assert.doesNotMatch(readFileSync(session.prompt_path!,'utf8'),/HOLDOUT-/);
+    assert.doesNotMatch(JSON.stringify(store.db.prepare('SELECT * FROM events').all()),/HOLDOUT-/);
+  }finally{store.close();}
+});

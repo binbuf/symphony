@@ -12,7 +12,7 @@ import { inspectTaskSet } from '../store/index.js';
 import { resolveBinary, UsageError } from '../util.js';
 import { assertPilotSet, inspectRepository, validExpiry } from './identity.js';
 
-export const PILOT_NOTICE = 'trusted_local is inspection only until all Stage 2A gates pass';
+export const PILOT_NOTICE = 'trusted_local is inspection only without a ratified contract. Use contract check --set NAME first.';
 
 export function assertStandardExecution(paths: Paths, config: Config, set = 'default'): void {
   if (config.execution.profile === 'trusted_local') throw new UsageError(PILOT_NOTICE);

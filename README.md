@@ -108,6 +108,19 @@ symphony brief [--mode roadmap|goals]
 Exit codes: `0` done/paused · `1` unexpected error · `2` blocked/failed · `3` halted ·
 `4` usage/preflight · `5` `advise_unconverged`.
 
+## Trusted local goal pilot
+
+This opt-in profile runs dependency-free Node 24 fixtures on a **private Git branch**. It provides operational isolation under the same OS user. Use trusted code only. The pilot accepts the fake provider and runs local commands from the ratified brief. It cannot authorize release, spend on live models, merge, or publish.
+
+Set `execution.profile` to `trusted_local`, create a new named goals set, choose `git.checkpointMode: ref`, and set finite session, active minute, USD and flex limits. Keep lifecycle hooks and Slack disabled. Configure every active role for the fake provider, supply fixtures via `SYMPHONY_FAKE_FIXTURES`, and include a numeric `total_cost_usd` on each result. The fixtures in [the CLI regression](test/pilot-e2e.test.ts) include the configuration, exact companion schema and example command responses.
+
+1. Run `symphony brief --mode goals --set pilot` for the drafting instructions. Keep the version 2 gates in GOALS.md. Put the version 1 GOALS.contract.json in the same directory. Commit the product baseline. Protected planning edits may remain unstaged.
+2. Inspect `symphony doctor --set pilot` and `symphony lint --set pilot`. Run `symphony contract check --set pilot` to exercise known good and deliberately faulty local controls. Review every obligation, rejected example, spending limit and omission. Use `symphony contract ratify --set pilot --digest HASH` only for the exact reviewed contract.
+3. Run `symphony run --set pilot --foreground` or use `--wait` for the detached daemon. Stop verification runs public examples and held-out variations in separate snapshots. Check the product and artifacts via `symphony status --set pilot` after a pause. A zero exit code can indicate a pause.
+4. For a human criterion, inspect the private commit and recorded evidence, then use the exact approval command printed by status. Its digest identifies the candidate, evidence, findings and pending criteria. The local name attributes the decision. It does not authenticate identity. Run the printed resume command. A fully audited candidate can finish with zero remaining sessions. A missing audit consumes remaining allowance and may halt.
+
+Repeat any custom `--config`, `--goals`, provider and budget overrides consistently. A changed contract, protected input, policy or toolchain requires reconciliation. The controller keeps SQLite and logs in the owner checkout. By default durable files live under `~/.symphony/workspaces/<repo-hash>/<workspace-id>/`. Preserve the private branch, frozen inputs, checks and digest-addressed evidence for review. No automatic cleanup or owner-branch update takes place.
+
 ## Always-headless daemon & attach-only TUI
 
 Every run is a detached headless daemon with an atomic single-checkout lock
