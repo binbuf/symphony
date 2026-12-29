@@ -64,6 +64,23 @@ function checkLocalEvidence(base:string,items:{file:string;sha256:string}[]){
   }
 }
 
+// Expected defects in project-produced evidence are actionable. Never soften
+// validation of a bound receipt or turn unexpected controller errors into work.
+export function inspectCaptures(root:string,config:Config,tree:string) {
+  try {
+    return {ok:true as const, captures:standardCaptures(root,config,tree)};
+  } catch (err) {
+    let detail:string;
+    if(err instanceof z.ZodError)detail='Invalid manifest field '+(err.issues[0]?.path.join('.') || 'root');
+    else if(err instanceof SyntaxError)detail='Invalid manifest JSON';
+    else if(err instanceof UsageError)detail=err.message;
+    else if(err instanceof Error && 'code' in err && ['ENOENT','ENOTDIR','EISDIR','EACCES','EPERM','ELOOP'].includes(String(err.code)))
+      detail='Missing or unreadable manifest or evidence file ('+err.code+')';
+    else throw err;
+    return {ok:false as const,detail};
+  }
+}
+
 export function standardCaptures(root:string,config:Config,tree:string){
   const {captureManifest,requiredModalities=[]}=config.goals.artPass;
   if(!captureManifest)return;

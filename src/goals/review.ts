@@ -377,11 +377,13 @@ export async function executeReviewPass(opts: {
     if (parsed.value.newFindings.some((f) => withdrawn.includes(f.findingKey)))
       return 'A withdrawn finding cannot be reintroduced in the same decision';
     for (const key of parsed.value.resolvedFindingKeys) {
+      if(withdrawn.includes(key) && store.isCaptureDefect(key,pass.task_set))
+        return 'A failed capture check requires validated replacement evidence';
       if (
         !withdrawn.includes(key) &&
-        openBefore.some((f) => f.finding_key === key && f.reviewed_tree_sha === pass.reviewed_tree_sha)
+        openBefore.some((f) => f.finding_key === key && !store.canResolveFinding(f,pass))
       )
-        return 'A fix requires a changed candidate. Keep this finding open for independent reconsideration.';
+        return 'A fix requires a changed candidate or, for a capture error, a validated replacement task package. Keep the finding open until then.';
     }
     return reviewConflict(parsed.value, openBefore, minBlocking);
   };

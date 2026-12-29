@@ -413,7 +413,11 @@ goals:
 ```
 
 The final manifest is required at stop. The optional per-task template attaches a matching
-manifest when present. An absent per-task package leaves a source-only review. Omit
+manifest when present. An absent per-task package leaves a source-only review.
+An invalid first package creates a mandatory finding. Submit a corrected package with
+the repair task for independent review. A missing, stale or invalid final package returns
+to planning with a repair note. During recovery, changed evidence on an already bound
+review stops that review. Omit
 `requiredModalities` to bind artifacts to human approval without sending them to the model.
 **Setting required modalities authorizes sending those files and the manifest metadata to
 the configured reviewer and eligible dispute participants.** Keep sensitive data out of them.

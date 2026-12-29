@@ -3,7 +3,7 @@ import { liveProgress } from './monitors/live-progress.js';
 import { requireInputs,verifyDelivery } from './media.js';
 import { redact } from './retention.js';
 import { readFileSync,unlinkSync,writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { childEnvironment } from './pilot/environment.js';
 import { isolatedWorker } from './pilot/worker.js';
 import type { Config, ModelRoleName, SessionSpec } from './config.js';
@@ -223,6 +223,10 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
   const taskIdForFake = opts.fixtureTaskId ?? (opts.taskId ? String(opts.taskId) : opts.kind);
 
   const images:string[]=[];
+  const canonicalPath=(name:string)=>{
+    const absolute=resolve(cwd,name);
+    return process.platform==='win32'?absolute.toLowerCase():absolute;
+  };
   const pendingReads=new Map<string,string>();
   const observed=new Set<string>();
   const fileTool=provider.inputs?.(spec.model,readOnly)?.delivery==='file_tool';
@@ -344,7 +348,10 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
       activity?.agent(ev);
       if(fileTool && images.length){
         if(ev.kind==='tool_use' && ev.name==='read_file' && ev.toolId && ev.input && typeof ev.input==='object'){
-          const path=images.find(file=>Object.values(ev.input as Record<string,unknown>).includes(file));
+          const values=Object.entries(ev.input as Record<string,unknown>)
+            .filter(([key,v])=>/^(path|file_?path|absolute_?path)$/i.test(key) && typeof v==='string')
+            .map(([,v])=>canonicalPath(v as string));
+          const path=values.length===1 && images.find(file=>canonicalPath(file)===values[0]);
           if(path)pendingReads.set(ev.toolId,path);
         }
         if(ev.kind==='tool_result' && ev.toolId){

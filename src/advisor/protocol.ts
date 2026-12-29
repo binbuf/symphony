@@ -252,7 +252,6 @@ export async function deliberate(
           apply = () => {
             approvedHash = a.verdict === 'APPROVED' ? sha : undefined;
             feedback = a.feedback;
-            lastReviewedHash = sha;
             open = blockers;
           };
         }
@@ -266,6 +265,7 @@ export async function deliberate(
       history[history.length - 1].ok = false;
       return;
     }
+    const prevReviewed=lastReviewedHash;
     apply();
     if (hash(draft) !== sha) approvedHash = undefined;
     if(!writing){
@@ -275,7 +275,11 @@ export async function deliberate(
       // A fresh material regression is preserved for human triage, never waived.
       if(!approvedHash && round>=soft && (!prior || !ids.length || seen.has(sha) ||
          ids.length>=prior.length || ids.some(id=>!prior!.includes(id))))impasse=true;
-      if(!approvedHash && round>1 && lastReviewedHash===sha && seen.has(sha) && seen.size>1)impasse=true;
+      // A defense may leave the draft unchanged while retiring objections.
+      const oscillated=seen.has(sha) && prevReviewed!==sha;
+      const stalled=prevReviewed===sha && (!prior || ids.length>=prior.length);
+      if(!approvedHash && (oscillated || stalled))impasse=true;
+      lastReviewedHash=sha;
       seen.add(sha);
       prior=ids;
     }

@@ -2019,6 +2019,22 @@ export class SymphonyStore {
     return { finding: hydrateReviewFinding(row), created: true };
   }
 
+  // A replacement package can change outside Git. Only a bound art review
+  // can close a controller-reported capture defect, even on a new tree.
+  isCaptureDefect(key:string,taskSet:string):boolean {
+    // A later reviewer can reiterate a finding, moving its review_pass_id.
+    const match=/^capture-package-(\d+)$/.exec(key);
+    if(!match)return false;
+    const origin=this.getReviewPass(Number(match[1]));
+    return origin?.task_set===taskSet && origin.review_policy==='review-v1:invalid-task-captures';
+  }
+
+  canResolveFinding(finding:Pick<ReviewFindingRow,'finding_key'|'reviewed_tree_sha'>,pass:ReviewPassRow):boolean {
+    return this.isCaptureDefect(finding.finding_key,pass.task_set)
+      ? pass.pass_kind==='art_pass' && /^review-v1:task-captures:[a-f0-9]{64}$/.test(pass.review_policy??'')
+      : pass.reviewed_tree_sha!==finding.reviewed_tree_sha;
+  }
+
   resolveReviewFinding(
     taskSet: string,
     passKind: ReviewPassKind,
@@ -2040,10 +2056,11 @@ export class SymphonyStore {
         pass.status !== 'running' ||
         pass.task_set !== taskSet ||
         pass.pass_kind !== passKind ||
-        pass.reviewed_tree_sha === finding.reviewed_tree_sha
+        !this.canResolveFinding(hydrateReviewFinding(finding),pass)
       )
         return false;
     }
+    if (status === 'withdrawn' && this.isCaptureDefect(findingKey,taskSet))return false;
     if (status === 'superseded') return false; // no authenticated replacement operation here
     if (status === 'wont_fix') {
       const rank = ['low', 'medium', 'high', 'critical'];

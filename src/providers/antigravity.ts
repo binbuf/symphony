@@ -45,6 +45,25 @@ export class AntigravityParser implements LineParser {
       return out;
     }
 
+    // agy stream-json wraps the final response and emits tool lifecycle updates.
+    // A failed read can still have a SUCCESS conversation result.
+    if (type === 'result' && ev.event === 'result' && isRecord(ev.result) && 'status' in ev.result) {
+      return [...out,...this.parseObject({...ev.result, type:'result', ok:ev.result.status==='SUCCESS' && ev.result.ok!==false})];
+    }
+    if (type === 'step_update' && isRecord(ev.step_update)) {
+      const step = ev.step_update;
+      const conversation = str(step.conversation_id) ?? this.sessionId;
+      if (step.step_type !== 'tool' || !conversation || !Number.isSafeInteger(step.step_index)) return out;
+      const toolId = conversation + '/' + String(step.step_index);
+      const info = isRecord(step.tool_info) ? step.tool_info : {};
+      const name = str(step.tool_name) ?? str(info.name) ?? 'tool';
+      if (step.state === 'ACTIVE') {
+        out.push({kind:'tool_use',toolId,name,input:info.parameters,hint:hintFromInput(info.parameters)});
+      } else if (['DONE','ERROR','CANCELLED','FAILED'].includes(String(step.state))) {
+        out.push({kind:'tool_result',toolId,text:'',isError:step.state!=='DONE' || !!step.error || !!info.error});
+      }
+      return out;
+    }
     if(Array.isArray(msg?.content)){
       for(const part of msg.content)if(isRecord(part) && ['tool_use','tool_result','text'].includes(String(part.type)))
         out.push(...this.parseObject(part));

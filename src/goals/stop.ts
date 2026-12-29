@@ -1,4 +1,4 @@
-import {standardCaptures} from '../captures.js';
+import {inspectCaptures} from '../captures.js';
 import {adjudicate,consume,actionable,requestClaims} from '../advisor/adjudication.js';
 import {document,observations,requirements} from '../advisor/evidence.js';
 import {dueAudit} from '../pilot/stop.js';
@@ -99,6 +99,21 @@ function stopReviewPolicies(config: Config, media?: ReturnType<typeof captureInp
   };
 }
 
+export function recordPendingStop(store:SymphonyStore,taskSet:string,assessment:number,handoff:string,
+    verdict:'APPROVED'|'SKIPPED_BY_CONFIG',feedback:string,captureHash?:string,decisionId?:string,revalidate?:()=>void){
+  store.transaction(()=>{
+    revalidate?.();
+    consume(store,decisionId);
+    store.retireNotes(taskSet,'pending-approval');
+    store.addNote({modeScope:'goals',taskSet,category:'handoff',evidenceRef:'pending-approval',
+      title:'Pending human approvals',content:handoff,tags:['pending_human','stop_gate'],importance:3});
+    const saved=store.db.prepare(`UPDATE gap_assessments SET verify_status='pending_human',stop_audit_verdict=?,
+      stop_audit_feedback=?,progress_vector_json=json_set(coalesce(progress_vector_json,'{}'),'$.captureHash',?)
+      WHERE id=? AND task_set=?`).run(verdict,feedback,captureHash??null,assessment,taskSet);
+    if(!saved.changes)throw Error('Missing assessment for human approval');
+  });
+}
+
 // Both the inline gate and recovery of an audit_due stop enter here.
 export async function decideStop(
   ctx: SharedRunCtx,
@@ -150,9 +165,11 @@ export async function decideStop(
   function reviewPolicies() {
     if (!policies) {
       const due = w && config.goals.artPass.requiredModalities?.length ? dueAudit(w) : undefined;
+      const saved=!w && store.db.prepare("SELECT json_extract(progress_vector_json,'$.stopSnapshot.captureHash') AS hash FROM gap_assessments WHERE id=? AND task_set=?").get(assessment,set);
       policies = stopReviewPolicies(
         config,
-        w && due ? captureInputs(w, JSON.parse(due.snapshot).input.attempts) : undefined,
+        w && due ? captureInputs(w, JSON.parse(due.snapshot).input.attempts) :
+          saved && saved.hash ? {captureHash:String(saved.hash),delivery:[],measures:[]} : undefined,
       );
     }
     return policies;
@@ -383,7 +400,20 @@ export async function runStopProtocol(opts: {
   // one complete approval checklist instead of N stop-start interruptions.
   const runVerifyFn = (cmd: string, timeoutMs: number, env?: Record<string, string>) =>
     runCheck(paths,cmd,timeoutMs,{signal:ctx.signal,exclude:ctx.exclude,scenario:'stop',criterion:'acceptance',expectedTree:nonProtectedTreeSha},env);
-  const captures=standardCaptures(paths.root,config,nonProtectedTreeSha);
+  const captureFailure=(detail:string):StopProtocolResult=>{
+    const reason='Generate or refresh '+config.goals.artPass.captureManifest+' and its evidence for tree '+nonProtectedTreeSha+'. '+detail;
+    store.transaction(()=>{
+      store.retireNotes(taskSet,'stop-captures','invalidated');
+      store.addNote({modeScope:'goals',taskSet,runId:ctx.runId,category:'blocker',kind:'blocker',
+        title:'Final capture package needs repair',content:reason,tags:['stop_gate','captures'],
+        evidenceRef:'stop-captures',candidate:nonProtectedTreeSha,importance:3});
+    });
+    return {outcome:'continue',reason,verifyStatus:'fail',verifySummary:reason,passingGatesCount};
+  };
+  const inspection=inspectCaptures(paths.root,config,nonProtectedTreeSha);
+  if(!inspection.ok)return captureFailure(inspection.detail);
+  const captures=inspection.captures;
+  if(captures)store.retireNotes(taskSet,'stop-captures');
   const gateSummaries: string[] = [];
   const pendingApprovals: PendingHumanApprovalItem[] = [];
 
@@ -632,6 +662,15 @@ export async function runStopProtocol(opts: {
   let decisionId:string|undefined,revalidate:(()=>void)|undefined;
   let stopAuditFeedback = 'goals.requireAdvisorStopApproval is false (explicit single-key stop)';
 
+  let handoff:string|undefined;
+  if(pendingApprovals.length && !paths.pilot){
+    const scopeSummary = pendingApprovals.map((p) => `${p.scopeId}/${p.criterionId}`).join(', ');
+    const resumeFlags = formatGoalCliFlags(ctx, { includeMode: true });
+    const lines = pendingApprovals.map((p) =>
+      `- ${p.scopeId}/${p.criterionId}: ${p.text} (${p.detail}) -> run \`${p.command}\``,
+    );
+    handoff = (captures ? `Capture manifest ${captures.captureHash} · ${config.goals.artPass.captureManifest}\n` : '') + `waiting for ${pendingApprovals.length} human approval${pendingApprovals.length === 1 ? '' : 's'} (${scopeSummary}) at tree ${nonProtectedTreeSha.slice(0, 12)}:\n${lines.join('\n')}\nThen resume with \`symphony run${resumeFlags}\`.`;
+  }
   if (config.goals.requireAdvisorStopApproval) {
     const reviewSummary = covered
       .map((r) => `- ${r.pass_kind}/${r.review_scope ?? 'legacy'}: ${r.status}/${r.verdict ?? '-'} (new=${r.findings_new}, blocking=${r.blocking_open_count}) — ${r.summary ?? ''}`)
@@ -667,7 +706,12 @@ export async function runStopProtocol(opts: {
         pendingApprovals.map(p=>p.scopeId+'/'+p.criterionId).join(', ') : auditPrompt;
     const target=paths.pilot ? stageStop(paths.pilot,{runId:ctx.runId,assessmentId:opts.assessmentId,tree:nonProtectedTreeSha,
       candidate:commitTreeSha,goals:goalsDoc.sha256,design:designSha256,pending:pendingApprovals,attempts,prompt}) : undefined;
-    store.updateGapAssessment(opts.assessmentId,{verify_status:verifyStatus});
+    // Recovery needs to distinguish a provisional verdict from final approval
+    // even if the process exits just after the Advisor records its answer.
+    if(paths.pilot)store.updateGapAssessment(opts.assessmentId,{verify_status:verifyStatus});
+    else store.db.prepare(`UPDATE gap_assessments SET verify_status=?,
+      progress_vector_json=json_set(coalesce(progress_vector_json,'{}'),'$.stopSnapshot',json(?))
+      WHERE id=? AND task_set=?`).run(verifyStatus,JSON.stringify({handoff,captureHash:captures?.captureHash}),opts.assessmentId,taskSet);
     const audit=await decideStop(ctx, opts.runner, opts.assessmentId, prompt, target, policies);
     const auditRes=audit.result;
     if (!auditRes.ok) {
@@ -724,7 +768,12 @@ export async function runStopProtocol(opts: {
   const finalNonProtected = worktreeRevision(paths.root, ctx.exclude)?.tree;
   const finalGoals = loadGoalsDoc(paths.goals, { maxBytes: config.goals.maxGoalsBytes });
   const finalManifest = buildDesignManifest(paths, config, finalGoals);
-  if (standardCaptures(paths.root,config,nonProtectedTreeSha)?.captureHash!==captures?.captureHash || finalNonProtected !== nonProtectedTreeSha || finalGoals.sha256 !== goalsDoc.sha256 || finalManifest.sha256 !== designSha256) {
+  const checked=inspectCaptures(paths.root,config,nonProtectedTreeSha);
+  if(!checked.ok || checked.captures?.captureHash!==captures?.captureHash){
+    if(decisionId)store.db.prepare("UPDATE advisor_disputes SET phase='invalid' WHERE id=? AND phase='ready'").run(decisionId);
+    return captureFailure(checked.ok?'Capture package changed during review.':checked.detail);
+  }
+  if (finalNonProtected !== nonProtectedTreeSha || finalGoals.sha256 !== goalsDoc.sha256 || finalManifest.sha256 !== designSha256) {
     return {
       outcome: 'continue',
       reason: 'Repository tree or planning docs drifted during stop audit; invalidating GOALS_MET approval',
@@ -736,27 +785,12 @@ export async function runStopProtocol(opts: {
   }
 
   // Batch all outstanding human approvals together AFTER automated verification & reviews are clean.
-  if (pendingApprovals.length > 0 && !paths.pilot) {
-    const scopeSummary = pendingApprovals.map((p) => `${p.scopeId}/${p.criterionId}`).join(', ');
-    const resumeFlags = formatGoalCliFlags(ctx, { includeMode: true });
-    const lines = pendingApprovals.map((p) =>
-      `- ${p.scopeId}/${p.criterionId}: ${p.text} (${p.detail}) -> run \`${p.command}\``,
-    );
-    const msg = (captures ? `Capture manifest ${captures.captureHash} · ${config.goals.artPass.captureManifest}\n` : '') + `waiting for ${pendingApprovals.length} human approval${pendingApprovals.length === 1 ? '' : 's'} (${scopeSummary}) at tree ${nonProtectedTreeSha.slice(0, 12)}:\n${lines.join('\n')}\nThen resume with \`symphony run${resumeFlags}\`.`;
-    revalidate?.();
-    consume(store,decisionId);
-    store.retireNotes(taskSet,'pending-approval');
-    store.addNote({modeScope:'goals',
-      taskSet,
-      category: 'handoff',evidenceRef:'pending-approval',
-      title: `Pending human approvals (${pendingApprovals.length})`,
-      content: msg,
-      tags: ['pending_human', 'stop_gate'],
-      importance: 3,
-    });
+  if (handoff) {
+    recordPendingStop(store,taskSet,opts.assessmentId,handoff,stopAuditVerdict,stopAuditFeedback,
+      captures?.captureHash,decisionId,revalidate);
     return {
       outcome: 'blocked',
-      reason: msg,
+      reason: handoff,
       verifyStatus, stopAuditVerdict, stopAuditFeedback,
       verifySummary: buildVerifySummary(),
       passingGatesCount,

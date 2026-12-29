@@ -1,7 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync,writeFileSync,existsSync} from 'node:fs';
-import {join} from 'node:path';
+import {join,relative} from 'node:path';
+import {recordPendingStop} from '../src/goals/stop.js';
 import {tempDir} from './helpers.js';
 import {DEFAULTS} from '../src/config.js';
 import {openMemoryStore} from '../src/store/index.js';
@@ -143,6 +144,62 @@ test('pre-review carries only the approved plan and resumes exact exchanges with
   }
 });
 
+test('pending stop rolls back the decision, assessment and previous handoff on persistence failure',t=>{
+  const store=openMemoryStore();t.after(()=>store.close());
+  store.createRun({id:'run',pid:1});
+  const row=store.recordGapAssessment({runId:'run',assessmentNum:1,tasksExecuted:0,goalsSha256:'g',designManifestSha256:'d',
+    decision:'goals_met',rationale:'test',goalSnapshot:[],gaps:[],progressVector:{version:1}});
+  store.addNote({taskSet:'default',modeScope:'goals',category:'handoff',evidenceRef:'pending-approval',title:'prior',content:'prior'});
+  store.db.prepare(`INSERT INTO advisor_disputes(id,task_set,gate,subject,binding,original,phase,rebuttals)
+    VALUES ('a','default','goal_stop_audit',?,'test','{}','ready',0)`).run(String(row.id));
+  store.db.exec(`CREATE TEMP TRIGGER fault BEFORE UPDATE OF verify_status ON gap_assessments
+    BEGIN SELECT RAISE(ABORT,'simulated interruption'); END`);
+  const save=()=>recordPendingStop(store,'default',row.id,'new handoff','APPROVED','reviewed','digest','a');
+  const phase=()=>store.db.prepare("SELECT phase FROM advisor_disputes WHERE id='a'").get()!.phase;
+  assert.throws(save,/simulated interruption/);
+  assert.equal(phase(),'ready');
+  assert.equal(store.listGapAssessments()[0].verify_status,null);
+  assert.deepEqual(store.listNotes({modeScope:'goals'}).map(n=>n.content),['prior']);
+  store.db.exec('DROP TRIGGER fault');
+  save();
+  assert.equal(phase(),'applied');
+  const saved=store.listGapAssessments()[0];
+  assert.equal(saved.verify_status,'pending_human');
+  assert.equal(saved.stop_audit_verdict,'APPROVED');
+  assert.equal(JSON.parse(saved.progress_vector_json!).captureHash,'digest');
+  assert.deepEqual(store.listNotes({modeScope:'goals'}).map(n=>n.content),['new handoff']);
+});
+
+test('unchanged defenses can retire objections, but a stalled reply or A-B-A draft cannot spin',async()=>{
+  for(const scenario of ['withdraw','repeat','oscillate']){
+    const config=structuredClone(DEFAULTS);
+    config.advisor.preSoftLimit=4;
+    let draft='A',round=0,open:string[]=[];
+    const result=await deliberate({config,context:'review',taskId:'one',planner:true,pre:true,input:draft,maxRounds:6,
+      runSession:async req=>{
+        const evidenceRefs=[document('current',draft).ref];
+        if(req.kind==='author_review'){
+          const confirm=round===2 && scenario!=='oscillate';
+          draft=round===1?'B':confirm?'B':round===2?'A':'C';
+          return {ok:true,text:JSON.stringify({version:1,...(confirm?{draftCommitment:'CONFIRM',draftSha256:hash(draft)}:
+            {draftCommitment:'REVISE',draft}),findingResponses:open.map(findingId=>({findingId,position:confirm?'DISPUTE':'ACCEPT',
+              reason:'checked',evidenceRefs}))})};
+        }
+        round++;
+        const next=round===4?[]:round===3 && scenario==='withdraw'?['a']:['a','b'];
+        const response={version:1,draftSha256:hash(draft),verdict:next.length?'NEEDS_CHANGES':'APPROVED',feedback:'checked',
+          findings:next.map(findingId=>({findingId,blocking:true,reason:'review'})),
+          dispositions:open.map(findingId=>({findingId,action:next.includes(findingId)?'upheld':round===3?'withdrawn':'resolved',
+            reason:'checked',evidenceRefs}))};
+        open=next;
+        return {ok:true,text:JSON.stringify(response)};
+      }});
+    assert.equal(result.error,undefined);
+    assert.equal(result.converged,scenario==='withdraw');
+    assert.equal(round,scenario==='withdraw'?4:3);
+  }
+});
+
 test('provider adapters stage exact images, require successful file reads, and clean up',async t=>{
   const paths=resolvePaths(tempDir());
   const config=structuredClone(DEFAULTS);
@@ -151,18 +208,24 @@ test('provider adapters stage exact images, require successful file reads, and c
     byteLength:bytes.length,sha256:digest(bytes)}];
   for(const p of [codexProvider,antigravityProvider]){
     const build=p.buildCommand.bind(p);
-    let file='',read=true;
+    let file='',read='normal';
     config.models.advisor={provider:p.name,model:'test-reviewer'};
     t.mock.method(p,'buildCommand',(o:BuildCommandOpts)=>{
       const result=build(o);
       file=o.imageFiles![0];
       assert.ok(existsSync(file));
+      const path=read==='relative'?relative(o.cwd,file).replaceAll('\\','/'):
+        read==='slashes'?file.replaceAll('\\','/').replace(/^[A-Z]:/,d=>d.toLowerCase()):file;
+      const step={conversation_id:'test',step_type:'tool',step_index:2,tool_name:'read_file',
+        tool_info:{name:'read_file',parameters:{Path:path}}};
       const events=p===codexProvider?[
         {type:'item.completed',item:{type:'agent_message',text:'inspected'}},{type:'turn.completed',usage:{}}
       ]:[
-        ...(read?[{type:'tool_use',name:'read_file',input:{path:file},id:'read1'},
-          {type:'tool_result',tool_use_id:'read1',content:'image',is_error:false}]:[]),
-        {type:'result',result:'inspected',ok:true}];
+        ...(read==='normal'?[{type:'tool_use',name:'read_file',input:{path:file},id:'read1'},
+          {type:'tool_result',tool_use_id:'read1',content:'image',is_error:false}]:read==='missing'?[]:[
+          {event:'step_update',step_update:{...step,state:'ACTIVE'}},
+          {event:'step_update',step_update:{...step,state:read==='error'?'ERROR':'DONE',step_index:read==='other'?3:2}}]),
+        {event:'result',result:{status:'SUCCESS',response:'inspected'}}];
       return {...result,bin:process.execPath,args:['-e',
         'require("node:fs").readFileSync(process.argv[1]);JSON.parse(process.argv[2]).forEach(row=>console.log(JSON.stringify(row)))',
         file,JSON.stringify(events)],stdinPayload:undefined};
@@ -172,9 +235,12 @@ test('provider adapters stage exact images, require successful file reads, and c
     assert.ok(ok.outcome.result.ok,ok.outcome.stderrTail);
     assert.equal(existsSync(file),false);
     if(p===antigravityProvider){
-      read=false;
-      assert.equal((await run()).outcome.result.ok,false);
-      assert.equal(existsSync(file),false);
+      for(read of ['relative','slashes','missing','error','other']){
+        const result=(await run()).outcome.result;
+        assert.equal(result.ok,['relative','slashes'].includes(read),read);
+        if(result.ok)assert.equal(result.text,'inspected');
+        assert.equal(existsSync(file),false);
+      }
     }
   }
 });

@@ -405,6 +405,97 @@ test('full multi-cycle goals run: Gap -> D01 -> CodeReview finding -> D02 fix ->
   }
 });
 
+test('recovered provisional audit never grants a pending human approval',async t=>{
+  const dir=tempDir('symphony-stop-recovery-');
+  const spec={version:2,criteria:[{id:'signoff',text:'Owner checked the import',gates:[{kind:'human'}]}]};
+  writeGoalsRepo(dir,{codeReviewCadence:'off',artPassCadence:'off',
+    goalsMd:'# Goals\n\n## Goals\n\n### G01 [must] Import\nOnly import is required.\n\n```symphony-acceptance\n'+JSON.stringify(spec)+'\n```\n'});
+  const paths=resolvePaths(dir),{config}=loadConfig(paths),store=openStore(paths);
+  t.after(()=>store.close());
+  config.models.advisor={provider:'fake',model:'reviewer'};
+  const evidenceRefs=[{kind:'document',id:'goals',sha256:loadGoalsDoc(paths.goals).sha256}];
+  writeFakeFixture(dir,'gap_1.gap_analysis.jsonl',JSON.stringify({decision:'goals_met',rationale:'Import works',
+    goalStatuses:[{id:'G01',status:'met',evidence:'tests',remaining:''}],gaps:[],lookahead:[]}));
+  writeFakeFixture(dir,'goal_stop_audit.goal_stop_audit.jsonl',JSON.stringify({verdict:'NEEDS_WORK',feedback:'No export',
+    findings:[{findingId:'export',blocking:true,reason:'No export'}]}));
+  writeFakeFixture(dir,'adjudication-goal_stop_audit.author_review.jsonl',JSON.stringify({version:1,
+    findingResponses:[{findingId:'export',position:'DISPUTE',reason:'Only import required',evidenceRefs}]}));
+  writeFakeFixture(dir,'adjudication-goal_stop_audit.goal_stop_audit.jsonl',JSON.stringify({version:1,
+    decision:{verdict:'APPROVED',feedback:'Only import required'},
+    dispositions:[{findingId:'export',action:'withdrawn',reason:'Rechecked scope',evidenceRefs}]}));
+  const run=async(runId:string)=>{
+    store.createRun({id:runId,pid:process.pid,mode:'goals',status:'running'});
+    return runGoalLoop({paths,config,store,runId,taskSet:'default',log:makeSilentLogger().log});
+  };
+  store.db.exec(`CREATE TEMP TRIGGER fault BEFORE UPDATE OF verify_status ON gap_assessments
+    WHEN NEW.verify_status='pending_human' BEGIN SELECT RAISE(ABORT,'simulated interruption'); END`);
+  await assert.rejects(run('interrupted'),/simulated interruption/);
+  assert.equal(store.db.prepare('SELECT phase FROM advisor_disputes').get()?.phase,'ready');
+  store.db.exec('DROP TRIGGER fault');
+  const result=await run('resume');
+  assert.equal(result.status,'paused',result.reason);
+  assert.match(result.reason??'',/G01\/signoff/);
+  assert.equal(store.getRun('resume')?.goals_approved_tree_sha,null);
+  assert.equal(store.listGapAssessments()[0].verify_status,'pending_human');
+  assert.equal(store.listSessions({runId:'resume'}).length,0);
+});
+
+test('invalid final evidence goes back to planning without an audit or approval',async t=>{
+  for(const stale of [false,true]){
+    const dir=tempDir('symphony-final-package-');
+    writeGoalsRepo(dir,{goalsMd:'# Goals\n\n## Goals\n\n### G01 [must] Package\nDeliver evidence.\n'});
+    const paths=resolvePaths(dir),{config}=loadConfig(paths),store=openStore(paths);
+    t.after(()=>store.close());
+    config.goals.artPass.captureManifest='.symphony/final.json';
+    if(stale)writeFileSync(join(dir,'.symphony/final.json'),JSON.stringify({version:1,revision:'a'.repeat(40),
+      settings:{zoom:1},measurements:{ms:1},artifacts:[{file:'a.png',artifactId:'a',sha256:'a'.repeat(64),modality:'image',mimeType:'image/png'}]}));
+    writeFakeFixture(dir,'gap_1.gap_analysis.jsonl',JSON.stringify({decision:'goals_met',rationale:'Ready',
+      goalStatuses:[{id:'G01',status:'met',evidence:'tests',remaining:''}],gaps:[],lookahead:[]}));
+    writeFakeFixture(dir,'gap_2.gap_analysis.jsonl',JSON.stringify({decision:'blocked',rationale:'Missing evidence',
+      goalStatuses:[{id:'G01',status:'blocked',evidence:'missing package',remaining:'refresh'}],
+      gaps:[],lookahead:[],blockScope:'global',blockReason:'Need capture hardware',resumeInstructions:'Connect it'}));
+    const runId='check';
+    store.createRun({id:runId,pid:process.pid,mode:'goals',status:'running'});
+    const result=await runGoalLoop({paths,config,store,runId,taskSet:'default',log:makeSilentLogger().log});
+    assert.match(result.reason??'',/Need capture hardware/);
+    assert.equal(store.listGapAssessments().length,2);
+    assert.equal(store.listGapAssessments()[1].verify_status,'fail');
+    assert.ok(store.listNotes().some(n=>n.content.includes('final.json') && n.content.includes(stale?'Stale':'ENOENT')));
+    assert.equal(store.listSessions().some(s=>s.kind==='goal_stop_audit'),false);
+    assert.equal(store.getRun(runId)?.goals_approved_tree_sha,null);
+  }
+});
+
+test('malformed initial task package creates a blocker, while bound recovery fails closed',async t=>{
+  const dir=tempDir('symphony-task-package-');
+  writeGoalsRepo(dir,{goalsMd:'# Goals\n\n## Goals\n\n### G01 [must] Package\nDeliver evidence.\n'});
+  const paths=resolvePaths(dir),{config}=loadConfig(paths),store=openStore(paths);
+  t.after(()=>store.close());
+  config.goals.artPass.taskCaptureManifest='.symphony/{task}.json';
+  writeFileSync(join(dir,'.symphony/D01.json'),'{');
+  const doc=loadGoalsDoc(paths.goals),design=buildDesignManifest(paths,config,doc);
+  const tree=worktreeRevision(dir,[...resolveProtectedPaths(paths,config,doc),'.symphony'])!.tree;
+  const runId='package';
+  store.createRun({id:runId,pid:process.pid,mode:'goals',status:'running'});
+  const props={runId,cycleNum:1,triggerReason:'every_task',passKind:'art_pass' as const,sourceTaskId:'D01',
+    reviewedTreeSha:tree,goalsSha256:doc.sha256,designManifestSha256:design.sha256};
+  const initial=store.createReviewPass(props);
+  writeFakeFixture(dir,'gap_1.gap_analysis.jsonl',JSON.stringify({decision:'blocked',rationale:'Missing evidence',
+    goalStatuses:[{id:'G01',status:'blocked',evidence:'missing package',remaining:'refresh'}],
+    gaps:[],lookahead:[],blockScope:'global',blockReason:'Need capture hardware',resumeInstructions:'Connect it'}));
+  const run=()=>runGoalLoop({paths,config,store,runId,taskSet:'default',log:makeSilentLogger().log});
+  const result=await run();
+  assert.match(result.reason??'',/Need capture hardware/);
+  assert.equal(store.getReviewPass(initial.id)?.status,'failed');
+  const defect=store.listReviewFindings()[0];
+  assert.equal(defect.classification,'mandatory_defect');
+  assert.equal(store.canResolveFinding(defect,{...initial,reviewed_tree_sha:'other'}),false);
+  const bound=store.createReviewPass({...props,reviewPolicy:'review-v1:task-captures:'+'0'.repeat(64)});
+  assert.equal(store.canResolveFinding(defect,bound),true);
+  await assert.rejects(run,SyntaxError);
+  assert.equal(store.getReviewPass(bound.id)?.status,'pending');
+});
+
 test('calibration pauses before planning and resumes after explicit approval across runs',async t=>{
   const dir=tempDir('symphony-calibration-');
   writeGoalsRepo(dir,{

@@ -1,6 +1,6 @@
 import {calibrated,requestCalibration} from './calibration.js';
 import {existsSync} from 'node:fs';
-import {standardCaptures} from '../captures.js';
+import {inspectCaptures,standardCaptures} from '../captures.js';
 import {itemDelta,readVerifiedItems,reviewedDelivery} from './progress.js';
 import {liveProgress} from '../monitors/live-progress.js';
 import {captureInputs} from '../media.js';
@@ -55,7 +55,7 @@ import { undispatched,discardSelection,steeringRevision,gateLedger, inputRevisio
 import { actionKeys,buildGapAnalysisPrompt, runLiveGapAnalysis } from './gap.js';
 import { loadGoalsDoc, type ParsedGoalsDoc } from './parser.js';
 import { enqueuePostTaskReviewsInTx, executeReviewPass, openBlockingFindings } from './review.js';
-import { decideStop, formatGoalCliFlags, runStopProtocol } from './stop.js';
+import { decideStop, formatGoalCliFlags, recordPendingStop, runStopProtocol } from './stop.js';
 import { resolveGoalVerifyPlan } from './verify.js';
 
 export const GLOBAL_STEERING_KEY = '__global__';
@@ -388,6 +388,26 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         );
       if (audit.verdict === 'APPROVED') {
         if (pilot) return resumeStop(pilot, ctx.runId)!;
+        const row=ctx.store.db.prepare('SELECT progress_vector_json FROM gap_assessments WHERE id=? AND task_set=?')
+          .get(assessment,ctx.taskSet);
+        const snapshot=JSON.parse(String(row?.progress_vector_json??'{}')).stopSnapshot;
+        // Earlier versions didn't persist the distinction between provisional and final.
+        // Re-evaluate those stops if a human gate could still be outstanding.
+        const legacyHuman=!snapshot && [goalsDoc.globalAcceptance,...goalsDoc.goals.map(g=>g.acceptance)]
+          .some(spec=>spec?.criteria.some(c=>c.gates.some(g=>g.kind==='human')));
+        const checked=inspectCaptures(ctx.paths.root,ctx.config,audit.tree!);
+        if(!row || legacyHuman || !checked.ok || checked.captures?.captureHash!==snapshot?.captureHash){
+          if(audit.result.decision)ctx.store.db.prepare("UPDATE advisor_disputes SET phase='invalid' WHERE id=? AND phase='ready'").run(audit.result.decision);
+          return {exitCode:0,status:'paused',processed:0,reason:'Stop evidence could not be confirmed during recovery. Resume for a fresh assessment.'};
+        }
+        if(snapshot?.handoff){
+          recordPendingStop(ctx.store,ctx.taskSet,assessment,snapshot.handoff,'APPROVED',audit.feedback??'',
+            snapshot.captureHash,audit.result.decision,()=>{
+              audit.result.revalidate?.();
+              if(!audit.current?.())throw new StaleDecision('Stop evidence changed before resume');
+            });
+          return {exitCode:0,status:'paused',processed:0,reason:snapshot.handoff};
+        }
         ctx.store.transaction(() => {
           audit.result.revalidate?.();
           if (!audit.current?.()) throw new StaleDecision('Stop evidence changed before resume');
@@ -563,11 +583,35 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
       const role = pass.pass_kind === 'art_pass' ? ctx.config.goals.artPass.role : ctx.config.goals.codeReview.role;
       let media:ReturnType<typeof captureInputs>|undefined;
       const taskManifest=ctx.config.goals.artPass.taskCaptureManifest;
+      if(pass.review_policy?.includes(':task-captures:') && !taskManifest)
+        throw new UsageError('Cannot resume a bound task review without the original manifest template',4);
       if(!pilot && pass.source_task_id && pass.pass_kind==='art_pass' && taskManifest){
         const captureManifest=taskManifest.replaceAll('{task}',pass.source_task_id);
         if(existsSync(join(ctx.paths.root,captureManifest))||pass.review_policy?.includes(':task-captures:')){
-          const captures=standardCaptures(ctx.paths.root,{...ctx.config,goals:{...ctx.config.goals,
-            artPass:{...ctx.config.goals.artPass,captureManifest}}},liveNonProtected)!;
+          const config={...ctx.config,goals:{...ctx.config.goals,artPass:{...ctx.config.goals.artPass,captureManifest}}};
+          // A previously bound receipt is immutable, including during recovery.
+          const inspection=pass.review_policy
+            ? {ok:true as const,captures:standardCaptures(ctx.paths.root,config,liveNonProtected)}
+            : inspectCaptures(ctx.paths.root,config,liveNonProtected);
+          if(!inspection.ok){
+            const key='capture-package-'+pass.id;
+            const title='Invalid review evidence for '+pass.source_task_id;
+            const detail=captureManifest+' — '+inspection.detail;
+            const recommendation='Regenerate the capture package for the repair task and its exact tree. Submit it for independent art review.';
+            ctx.store.transaction(()=>{
+              ctx.store.updateReviewPass(pass.id,{status:'failed',verdict:'needs_work',summary:detail,
+                review_policy:'review-v1:invalid-task-captures',blocking_open_count:1,findings_new:1,completed_at:nowIso()});
+              ctx.store.upsertReviewFinding({runId:ctx.runId,taskSet:ctx.taskSet,reviewPassId:pass.id,
+                cycleNum:pass.cycle_num,sourceTaskId:pass.source_task_id,passKind:'art_pass',
+                reviewedTreeSha:pass.reviewed_tree_sha,findingKey:key,classification:'mandatory_defect',
+                severity:'high',category:'capture_manifest',title,detail,files:[captureManifest],recommendation});
+              ctx.store.addNote({taskSet:ctx.taskSet,taskId:pass.source_task_id,runId:ctx.runId,modeScope:'goals',
+                category:'art_pass',kind:'blocker',evidenceRef:'art_pass/'+key,title,content:detail+' '+recommendation,importance:3});
+            });
+            addEvent(ctx,{type:'art_pass',taskId:pass.source_task_id,level:'warning',message:title+' — '+detail});
+            continue;
+          }
+          const captures=inspection.captures!;
           const policy='review-v1:task-captures:'+captures.captureHash;
           if(pass.review_policy && pass.review_policy!==policy)throw new UsageError('Changed task captures',4);
           ctx.store.updateReviewPass(pass.id,{review_policy:policy});
@@ -1257,8 +1301,13 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
       if (stopRes.verifySummary) {
         latestVerifySummary = `After stop verification (assessment #${assessmentNum}, status=${stopRes.verifyStatus}):\n${stopRes.verifySummary}`;
       }
+      // The standard pending transition has already committed atomically.
+      // A halted dispute must retain the recovery snapshot written before the audit.
+      if(!pilot && stopRes.outcome==='blocked' && stopRes.pendingApprovals?.length)
+        return {exitCode:0,status:'paused',processed:budgetState.processed,reason:stopRes.reason};
       ctx.store.updateGapAssessment(assessmentRowId, {
-        verify_status: stopRes.ownerReview || stopRes.pendingApprovals?.length ? "pending_human" : stopRes.verifyStatus,progress_vector_json:JSON.stringify(progress),
+        verify_status: stopRes.ownerReview || stopRes.pendingApprovals?.length ? "pending_human" : stopRes.verifyStatus,
+        ...(stopRes.outcome==='halted'?{}:{progress_vector_json:JSON.stringify(progress)}),
         ...(stopRes.stopAuditVerdict ? { stop_audit_verdict: stopRes.stopAuditVerdict } : {}),
         ...(stopRes.stopAuditFeedback ? { stop_audit_feedback: stopRes.stopAuditFeedback } : {}),
       });
