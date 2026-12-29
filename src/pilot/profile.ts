@@ -79,7 +79,7 @@ export function pilotChecks(paths: Paths, config: Config, mode: string, set = ''
   return [...checks, ...routeChecks(paths, config, cli)];
 }
 
-function routeChecks(paths: Paths, config: Config, cli: CliOverrides): Check[] {
+export function routeChecks(paths: Paths, config: Config, cli: CliOverrides): Check[] {
   const checks: Check[] = [];
   const fail = (detail: string) => checks.push({ name: 'route', level: 'fail', detail });
   const ok = (name: string, detail: string) => checks.push({ name, level: 'ok', detail });

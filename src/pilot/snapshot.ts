@@ -29,7 +29,7 @@ function trees(w:PilotWorkspace,exclude:string[]) {
   return {assessment,candidate};
 }
 
-function toolchain() {
+export function toolchain() {
   return digest(JSON.stringify([process.platform,process.arch,process.version,digest(readFileSync(process.execPath))]));
 }
 

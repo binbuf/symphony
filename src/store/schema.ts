@@ -486,6 +486,22 @@ CREATE INDEX pilot_attempt_scope ON pilot_attempts(workspace_id, scenario, crite
 CREATE TRIGGER pilot_attempt_final BEFORE UPDATE ON pilot_attempts WHEN OLD.status!='running'
 BEGIN SELECT RAISE(ABORT,'completed attempts are immutable'); END;
 ` },
+  { version:12, name:'pilot-contracts', sql:`
+CREATE TABLE pilot_contracts (
+  digest TEXT PRIMARY KEY NOT NULL,
+  task_set TEXT NOT NULL,
+  manifest TEXT NOT NULL,
+  checked_at TEXT NOT NULL
+);
+CREATE TABLE pilot_ratifications (
+  digest TEXT NOT NULL REFERENCES pilot_contracts(digest),
+  task_set TEXT NOT NULL,
+  ratified_at TEXT NOT NULL,
+  PRIMARY KEY(task_set,digest)
+);
+CREATE TRIGGER pilot_contract_frozen BEFORE UPDATE ON pilot_contracts
+BEGIN SELECT RAISE(ABORT,'checked contracts are immutable'); END;
+` },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

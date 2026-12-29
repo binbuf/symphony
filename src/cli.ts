@@ -42,6 +42,8 @@ Usage
   symphony doctor [--mode M]           preflight: Node>=24 FTS5, git, providers, catalog, read-only, verify
     trusted_local (inspection only)   doctor or run --dry-run --set NAME, no provider calls
   symphony lint [--mode M]             check the docs package layout (ROADMAP or GOALS) and acceptance contracts
+  symphony contract check --set NAME   calibrate the local pilot checks and show the digest
+  symphony contract ratify --set NAME --digest HASH   authorize the checked contract
   symphony memory search "<query>"     search SQLite knowledge notes + decisions (FTS5)
   symphony memory notes [--task T05] [--path src/]
   symphony memory decisions [--pivots]
@@ -76,6 +78,7 @@ export const VERSION: string = (() => {
 })();
 
 const COMMANDS = new Set([
+  'contract',
   'run', 'start', 'attach', 'stop', 'status', 'goals', 'logs', 'doctor', 'lint', 'init', 'accept', 'approve',
   'attention', 'steer', 'reset', 'clear-halt', 'brief', 'memory', 'advise', 'migrate', 'help', '__daemon',
 ]);
@@ -141,6 +144,7 @@ export async function main(argv: string[]): Promise<number> {
       config: { type: 'string' },
       mode: { type: 'string' },
       goals: { type: 'string' },
+      digest: { type: 'string' },
       baseline: { type: 'string' },
       replan: { type: 'boolean' },
       global: { type: 'boolean' },
@@ -252,10 +256,11 @@ export async function main(argv: string[]): Promise<number> {
     try { cfg = loadConfig(base, cli).config; } catch { /* scaffolding can proceed with defaults */ }
     const paths = resolvePaths(v.root, effectiveOverrides(cfg, v.set, base.config, v.goals));
     const log = createLogger(undefined);
-    const targetMode = v.mode === 'goals' ? 'goals' : v.mode === 'roadmap' ? 'roadmap' : (cfg.execution.mode === 'goals' ? 'goals' : 'roadmap');
+    const targetMode = v.mode === 'goals' ? 'goals' : v.mode === 'roadmap' ? 'roadmap'
+      : (cfg.execution.mode === 'goals' || cfg.execution.profile==='trusted_local' ? 'goals' : 'roadmap');
     return cmd === 'init'
       ? initCommand(paths, log, { design: cfg.context.designDocs, mode: targetMode })
-      : briefCommand(paths, log, { design: cfg.context.designDocs, mode: targetMode });
+      : briefCommand(paths, log, { design: cfg.context.designDocs, mode: targetMode, pilot:cfg.execution.profile==='trusted_local' });
   }
 
   const base = resolvePaths(v.root);
@@ -263,6 +268,13 @@ export async function main(argv: string[]): Promise<number> {
   const { config, warnings: cfgWarnings, fileExists: cfgExists, configPath } = loaded;
   const paths = resolvePaths(v.root, effectiveOverrides(config, v.set, base.config, v.goals));
   const pilot = config.execution.profile === 'trusted_local';
+  if (cmd==='contract') {
+    if(positionals.length!==2 || resolveExecutionMode(paths,config,{cli,taskSet:v.set})!=='goals')
+      throw new UsageError('Use contract check or contract ratify in goals mode',4);
+    const {contractCommand} = await import('./goals/contract.js');
+    return contractCommand({paths,config,cli,taskSet:v.set ?? '',configPath},positionals[1],v.digest,
+      line=>process.stdout.write(line+'\n'));
+  }
   if (pilot && cmd === 'run' && v['dry-run']) cmd = 'doctor';
   // Legacy status, goals and memory readers also open a writable store and migrate it.
   if (pilot && !['doctor', 'lint', 'stop'].includes(cmd)) throw new UsageError(PILOT_NOTICE);
@@ -320,6 +332,11 @@ export async function main(argv: string[]): Promise<number> {
       provider: config.models.workhorse && 'provider' in config.models.workhorse ? config.models.workhorse.provider : undefined,
     });
     formatLint(report).forEach((l) => log.plain(l));
+    if(pilot) {
+      const {loadContract} = await import('./goals/contract.js');
+      try { loadContract(paths,config); }
+      catch(e) {log.plain((e as Error).message);return 2;}
+    }
     return report.ok ? 0 : 2;
   }
   if (cmd === 'doctor') {

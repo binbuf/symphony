@@ -25,4 +25,4 @@ You are the architecture & goals lead for "{projectName}". Turn the idea above i
 
 3. **`{adr}/`** numbered ADRs (`0001-...md`) for expensive-to-change decisions (runtime/stack, persistence, auth, testing strategy).
 
-4. Ensure `.gitignore` lists `.symphony/`.
+4. Ensure `.gitignore` lists `.symphony/`.{pilotContract}

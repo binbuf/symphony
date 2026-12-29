@@ -751,10 +751,11 @@ export function clearHaltCommand(paths: Paths, log: Logger): number {
   });
 }
 
-export function briefCommand(paths: Paths, log: Logger, opts: { design?: boolean; mode?: 'roadmap' | 'goals' } = {}): number {
+export function briefCommand(paths: Paths, log: Logger, opts: { design?: boolean; mode?: 'roadmap' | 'goals'; pilot?:boolean } = {}): number {
   const design = opts.design !== false;
   if (opts.mode === 'goals') {
     log.plain(renderPrompt('brief-goals.md', {
+      pilotContract: opts.pilot ? renderPrompt('brief-contract.md',{}) : '',
       projectName: basename(paths.root),
       docs: rel(paths.root, paths.docs),
       goals: rel(paths.root, paths.goals),

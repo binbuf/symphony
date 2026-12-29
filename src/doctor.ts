@@ -14,6 +14,7 @@ import { checkSqliteCapabilities } from './store/index.js';
 import { isPathLike, resolveBinary } from './util.js';
 import { slackProblem } from './slack.js';
 import { assertStandardExecution, pilotChecks } from './pilot/profile.js';
+import { companionPath, loadContract } from './goals/contract.js';
 
 export interface Check { name: string; level: 'ok' | 'warn' | 'fail'; detail: string }
 
@@ -109,7 +110,14 @@ export function runDoctor(i: DoctorInput): Check[] {
   else if (i.taskCount === 0) add('roadmap', 'warn', 'ROADMAP.md has no task bullets yet');
   else add('roadmap', 'ok', `${i.taskCount ?? '?'} task${i.taskCount === 1 ? '' : 's'}`);
 
-  if (pilot) checks.push(...pilotChecks(paths, config, mode, i.taskSet, i.cli));
+  if (pilot) {
+    checks.push(...pilotChecks(paths, config, mode, i.taskSet, i.cli));
+    if (!existsSync(companionPath(paths))) add('contract','warn','Missing GOALS.contract.json. Execution requires a ratified contract.');
+    else try {
+      const draft = loadContract(paths,config);
+      add('contract','ok',draft.scenarios.length+' mapped scenarios. Calibration and ratification are separate.');
+    } catch(e) {add('contract','fail',(e as Error).message);}
+  }
   else checks.push(...providerChecks(i, mode));
   return finishChecks(i, mode, checks);
 }
