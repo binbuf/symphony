@@ -10,7 +10,7 @@ import { resolvePaths } from '../src/paths.js';
 import { openStore } from '../src/store/index.js';
 import { writePilotProject } from './helpers.js';
 
-function fixture(t:TestContext,defect:boolean,sessions=3,media=false,partial=false,mixed=false) {
+function fixture(t:TestContext,defect:boolean,sessions=3,media=false,partial=false,mixed=false,dispute=false) {
   const tmp = (parent:string)=>mkdtempSync(join(realpathSync.native(parent),'symphony-pilot-e2e-'));
   const root = tmp(tmpdir());
   const dir = tmp(process.env.SYMPHONY_TEST_DURABLE_PARENT ?? homedir());
@@ -18,6 +18,7 @@ function fixture(t:TestContext,defect:boolean,sessions=3,media=false,partial=fal
   const paths = resolvePaths(root,{docs:'plan',workspacesDir:dir});
   writePilotProject(root);
   const config = readFileSync(paths.rootConfig,'utf8')
+    .replace('advisor: {role: workhorse}',dispute?'advisor: {provider: fake, model: independent}':'advisor: {role: workhorse}')
     .replace('taskSets: [','taskSets: [{name: second, mode: goals, paths: {docs: plan}}, ')
     .replace('maxSessionsPerRun: 9','maxSessionsPerRun: '+sessions)
     .replace('node --test','node -e "process.exit(0)"'.replaceAll('"','\\"'));
@@ -243,4 +244,69 @@ test('partial receipt retains digest and operator rejection retires the package 
     assert.equal(db.db.prepare('SELECT 1 FROM runs WHERE goals_approved_tree_sha IS NOT NULL').get(),undefined);
     assert.match(JSON.parse(String(row.snapshot)).pendingCriteriaHash,/^[a-f0-9]{64}$/);
   }finally{db.close();}
+});
+
+test('rebuttal restores a pilot approval without bypassing operator signoff', { timeout: 240000 }, (t) => {
+  const { paths, cli, response, approval } = fixture(t, false, 7, false, false, false, true);
+  const evidenceRefs = [{ kind: 'document', id: 'goals', sha256: digest(readFileSync(paths.goals, 'utf8')) }];
+  response('goal_stop_audit', {
+    verdict: 'NEEDS_WORK',
+    feedback: 'Missing export',
+    findings: [{ findingId: 'export', blocking: true, reason: 'No CSV export' }],
+  });
+  response('author_review', {
+    version: 1,
+    findingResponses: [
+      { findingId: 'export', position: 'DISPUTE', reason: 'Only import is required', evidenceRefs },
+    ],
+  });
+  const final = JSON.stringify({
+    version: 1,
+    decision: approval,
+    dispositions: [
+      {
+        findingId: 'export',
+        action: 'withdrawn',
+        reason: 'Read the import requirement, export is out of scope',
+        evidenceRefs,
+      },
+    ],
+  });
+  writeFileSync(
+    join(paths.root, '.symphony', 'fixtures', 'adjudication-goal_stop_audit.goal_stop_audit.jsonl'),
+    JSON.stringify({ type: 'result', subtype: 'success', result: final, is_error: false, total_cost_usd: 0 }) +
+      '\n',
+  );
+  const store = openStore(paths);
+  try {
+    store.db.exec(
+      "CREATE TRIGGER delay_approval BEFORE UPDATE OF status ON pilot_stops WHEN NEW.status='pending_human' BEGIN SELECT RAISE(ABORT,'simulated interruption'); END",
+    );
+    const interrupted = cli('run', '--foreground');
+    assert.notEqual(interrupted.code, 0, interrupted.out);
+    assert.equal(store.db.prepare('SELECT status FROM pilot_stops').get()?.status, 'audit_due', interrupted.out);
+    assert.equal(store.db.prepare('SELECT phase FROM advisor_disputes').get()?.phase, 'ready', interrupted.out);
+    const previous = store.listSessions().length;
+    store.db.exec('DROP TRIGGER delay_approval');
+    const r = cli('run', '--foreground');
+    assert.equal(r.code, 0, r.out);
+    assert.equal(store.listSessions().length, previous);
+    assert.equal(store.db.prepare('SELECT status FROM pilot_stops').get()?.status, 'pending_human', r.out);
+    assert.equal(store.db.prepare('SELECT phase FROM advisor_disputes').get()?.phase, 'applied');
+    assert.equal(
+      store.db
+        .prepare(
+          "SELECT COUNT(*) n FROM advisor_turns t JOIN sessions s ON s.id=t.session_id WHERE s.read_only=1 AND t.state='completed'",
+        )
+        .get()?.n,
+      2,
+    );
+    assert.equal(
+      store.db.prepare('SELECT disposition FROM advisor_finding_events').get()?.disposition,
+      'withdrawn',
+    );
+    assert.equal(store.listNotes({ taskSet: 'pilot', category: 'stop_rejection' }).length, 0);
+  } finally {
+    store.close();
+  }
 });

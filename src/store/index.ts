@@ -5,7 +5,7 @@ import { dirname } from 'node:path';
 import { assertPilotSet, workspaceLayout, type WorkspaceIdentity } from '../pilot/identity.js';
 import type { Paths } from '../paths.js';
 import { UsageError, nowIso } from '../util.js';
-import { LATEST_SCHEMA_VERSION, MIGRATIONS } from './schema.js';
+import { ADVISOR_TASK_EPOCHS, LATEST_SCHEMA_VERSION, MIGRATIONS } from './schema.js';
 
 export * from './schema.js';
 
@@ -394,6 +394,7 @@ export type ReviewScope = 'task_diff' | 'holistic';
 
 export interface ReviewPassRow {
   review_scope: ReviewScope | null;
+  review_policy:string|null;
   id: number;
   run_id: string;
   task_set: string;
@@ -436,7 +437,7 @@ export interface ReviewFindingRow {
   files_json: string;
   files: string[];
   recommendation: string;
-  status: 'open' | 'resolved' | 'wont_fix' | 'superseded';
+  status: 'open' | 'resolved' | 'withdrawn' | 'wont_fix' | 'superseded';
   resolved_by_task_id: string | null;
   created_at: string;
   updated_at: string;
@@ -671,6 +672,7 @@ function hydrateReviewPass(row: Row): ReviewPassRow {
     pass_kind: (row.pass_kind === 'art_pass' ? 'art_pass' : 'code_review'),
     trigger_reason: String(row.trigger_reason ?? ''),
     source_task_id: row.source_task_id === null || row.source_task_id === undefined ? null : String(row.source_task_id),
+    review_policy: typeof row.review_policy==='string'?row.review_policy:null,
     review_scope: row.review_scope === 'holistic' || row.review_scope === 'task_diff' ? row.review_scope : null,
     base_sha: row.base_sha === null || row.base_sha === undefined ? null : String(row.base_sha),
     reviewed_tree_sha: String(row.reviewed_tree_sha ?? ''),
@@ -799,6 +801,11 @@ export class SymphonyStore {
       current = Number(row?.v ?? 0);
       const user = this.db.prepare('PRAGMA user_version').get() as Row | undefined;
       if (current === 0 && user && Number(user.user_version ?? 0) > 0) current = Number(user.user_version);
+    }
+    // The first uncommitted v18 preview lacked reset generations. Upgrade those review
+    // databases in place without recreating decisions or touching pilot snapshot rows.
+    if (current === 18 && !this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='advisor_task_epochs'").get()) {
+      this.transaction(() => this.db.exec(ADVISOR_TASK_EPOCHS));
     }
     if (current >= LATEST_SCHEMA_VERSION && hasTable) return;
     for (const m of MIGRATIONS) {
@@ -1715,6 +1722,7 @@ export class SymphonyStore {
 
   resetGoalState(taskSet = 'default'): void {
     this.transaction(() => {
+      this.db.prepare("UPDATE advisor_disputes SET phase='invalid' WHERE task_set=? AND phase IN ('active','ready')").run(taskSet);
       this.db.prepare('DELETE FROM review_findings WHERE task_set = ?').run(taskSet);
       this.db.prepare('DELETE FROM review_passes WHERE task_set = ?').run(taskSet);
       this.db.prepare('DELETE FROM gap_assessments WHERE task_set = ?').run(taskSet);
@@ -1924,24 +1932,64 @@ export class SymphonyStore {
     detail: string;
     files?: string[];
     recommendation: string;
-    status?: 'open' | 'resolved' | 'wont_fix' | 'superseded';
+    status?: 'open' | 'resolved' | 'withdrawn' | 'wont_fix' | 'superseded';
   }): { finding: ReviewFindingRow; created: boolean } {
     const now = nowIso();
     const taskSet = input.taskSet ?? 'default';
-    const existing = this.db.prepare('SELECT * FROM review_findings WHERE task_set = ? AND pass_kind = ? AND finding_key = ?')
+    const existing = this.db
+      .prepare('SELECT * FROM review_findings WHERE task_set = ? AND pass_kind = ? AND finding_key = ?')
       .get(taskSet, input.passKind, input.findingKey) as Row | undefined;
+    if (input.status && input.status !== 'open')
+      throw new Error('Close findings through validated transitions only');
+    const ranks = ['low', 'medium', 'high', 'critical'];
+    if (existing?.status === 'open' && ranks.indexOf(input.severity) < ranks.indexOf(String(existing.severity)))
+      throw new Error('Close or independently withdraw a finding before lowering its severity');
     if (existing) {
-      this.db.prepare(`UPDATE review_findings SET
+      this.db
+        .prepare(
+          `UPDATE review_findings SET
         run_id = ?, review_pass_id = ?, cycle_num = ?, session_id = ?, reviewed_tree_sha = ?, source_task_id = ?,
         severity = ?, category = ?, title = ?, detail = ?, files_json = ?, recommendation = ?,
-        status = ?, updated_at = ?
-        WHERE id = ?`).run(
+        status = ?, resolved_by_task_id = NULL, updated_at = ?
+        WHERE id = ?`,
+        )
+        .run(
+          input.runId,
+          input.reviewPassId,
+          input.cycleNum,
+          input.sessionId ?? null,
+          input.reviewedTreeSha,
+          input.sourceTaskId ?? null,
+          input.severity,
+          input.category,
+          input.title,
+          input.detail,
+          JSON.stringify(input.files ?? []),
+          input.recommendation,
+          input.status ?? 'open',
+          now,
+          Number(existing.id),
+        );
+      const row = this.db.prepare('SELECT * FROM review_findings WHERE id = ?').get(Number(existing.id)) as Row;
+      return { finding: hydrateReviewFinding(row), created: false };
+    }
+    const res = this.db
+      .prepare(
+        `INSERT INTO review_findings
+      (run_id, review_pass_id, task_set, cycle_num, pass_kind, session_id, reviewed_tree_sha, source_task_id,
+       finding_key, severity, category, title, detail, files_json, recommendation, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
         input.runId,
         input.reviewPassId,
+        taskSet,
         input.cycleNum,
+        input.passKind,
         input.sessionId ?? null,
         input.reviewedTreeSha,
         input.sourceTaskId ?? null,
+        input.findingKey,
         input.severity,
         input.category,
         input.title,
@@ -1950,48 +1998,65 @@ export class SymphonyStore {
         input.recommendation,
         input.status ?? 'open',
         now,
-        Number(existing.id),
+        now,
       );
-      const row = this.db.prepare('SELECT * FROM review_findings WHERE id = ?').get(Number(existing.id)) as Row;
-      return { finding: hydrateReviewFinding(row), created: false };
-    }
-    const res = this.db.prepare(`INSERT INTO review_findings
-      (run_id, review_pass_id, task_set, cycle_num, pass_kind, session_id, reviewed_tree_sha, source_task_id,
-       finding_key, severity, category, title, detail, files_json, recommendation, status, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-      input.runId,
-      input.reviewPassId,
-      taskSet,
-      input.cycleNum,
-      input.passKind,
-      input.sessionId ?? null,
-      input.reviewedTreeSha,
-      input.sourceTaskId ?? null,
-      input.findingKey,
-      input.severity,
-      input.category,
-      input.title,
-      input.detail,
-      JSON.stringify(input.files ?? []),
-      input.recommendation,
-      input.status ?? 'open',
-      now,
-      now,
-    );
-    const row = this.db.prepare('SELECT * FROM review_findings WHERE id = ?').get(Number(res.lastInsertRowid)) as Row;
+    const row = this.db
+      .prepare('SELECT * FROM review_findings WHERE id = ?')
+      .get(Number(res.lastInsertRowid)) as Row;
     return { finding: hydrateReviewFinding(row), created: true };
   }
 
-  resolveReviewFinding(taskSet: string, passKind: ReviewPassKind, findingKey: string, resolvedByTaskId?: string | null, status: 'resolved' | 'wont_fix' | 'superseded' = 'resolved'): boolean {
-    const res = this.db.prepare(`UPDATE review_findings SET status = ?, resolved_by_task_id = ?, updated_at = ?
-      WHERE task_set = ? AND pass_kind = ? AND finding_key = ? AND status = 'open'`).run(
-      status,
-      resolvedByTaskId ?? null,
-      nowIso(),
-      taskSet,
-      passKind,
-      findingKey,
-    );
+  resolveReviewFinding(
+    taskSet: string,
+    passKind: ReviewPassKind,
+    findingKey: string,
+    resolvedByTaskId?: string | null,
+    status: 'resolved' | 'withdrawn' | 'wont_fix' | 'superseded' = 'resolved',
+    proof?: { decision?: string; threshold?: string; passId?: number },
+  ): boolean {
+    const finding = this.db
+      .prepare(
+        "SELECT * FROM review_findings WHERE task_set=? AND pass_kind=? AND finding_key=? AND status='open'",
+      )
+      .get(taskSet, passKind, findingKey);
+    if (!finding) return false;
+    if (status === 'resolved') {
+      const pass = proof?.passId ? this.getReviewPass(proof.passId) : undefined;
+      if (
+        !pass ||
+        pass.status !== 'running' ||
+        pass.task_set !== taskSet ||
+        pass.pass_kind !== passKind ||
+        pass.reviewed_tree_sha === finding.reviewed_tree_sha
+      )
+        return false;
+    }
+    if (status === 'superseded') return false; // no authenticated replacement operation here
+    if (status === 'wont_fix') {
+      const rank = ['low', 'medium', 'high', 'critical'];
+      if (
+        !proof?.threshold ||
+        rank.indexOf(String(finding.severity)) < 0 ||
+        rank.indexOf(String(finding.severity)) >= rank.indexOf(proof.threshold)
+      )
+        return false;
+    }
+    if (
+      status === 'withdrawn' &&
+      !this.db
+        .prepare(
+          `SELECT 1 FROM advisor_disputes d JOIN advisor_finding_events f ON d.id=f.dispute
+        WHERE d.id=? AND d.task_set=? AND d.gate=? AND d.subject=? AND d.phase='ready' AND f.finding_key=? AND f.disposition='withdrawn'`,
+        )
+        .get(proof?.decision ?? null, taskSet, passKind, String(proof?.passId), findingKey)
+    )
+      return false;
+    const res = this.db
+      .prepare(
+        `UPDATE review_findings SET status = ?, resolved_by_task_id = ?, updated_at = ?
+      WHERE task_set = ? AND pass_kind = ? AND finding_key = ? AND status = 'open'`,
+      )
+      .run(status, status === 'resolved' ? resolvedByTaskId ?? null : null, nowIso(), taskSet, passKind, findingKey);
     return Number(res.changes ?? 0) > 0;
   }
 
@@ -2003,7 +2068,7 @@ export class SymphonyStore {
       ORDER BY id`).all(taskSet, kind, ...severities) as Row[]).map(hydrateReviewFinding);
   }
 
-  listReviewFindings(opts: { taskSet?: string; passKind?: ReviewPassKind; status?: 'open' | 'resolved' | 'wont_fix' | 'superseded'; limit?: number } = {}): ReviewFindingRow[] {
+  listReviewFindings(opts: { taskSet?: string; passKind?: ReviewPassKind; status?: 'open' | 'resolved' | 'withdrawn' | 'wont_fix' | 'superseded'; limit?: number } = {}): ReviewFindingRow[] {
     const where: string[] = [];
     const args: SqlValue[] = [];
     if (opts.taskSet) { where.push('task_set = ?'); args.push(opts.taskSet); }

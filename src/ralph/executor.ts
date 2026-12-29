@@ -1,3 +1,6 @@
+import {actionable,adjudicate,consume,pending,requestClaims,StaleDecision} from '../advisor/adjudication.js';
+import {pivot as pivotSchema} from './boundary.js';
+import { document, observations, sourceEvidence } from '../advisor/evidence.js';
 import { runControl, verdictOf } from '../control-response.js';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
@@ -297,10 +300,11 @@ export function makeRunner(ctx: SharedRunCtx, opts: { retry?: boolean } = {}): A
           : t.id === req.taskId || t.parent_id === req.taskId).map(t => t.id));
       const sameProducer = ctx.store.listSessions({ taskSet: ctx.taskSet }).some(s =>
         !!s.task_id && contributors.has(s.task_id) && ['execution', 'nudge', 'verify_repair'].includes(s.kind)
-        && s.provider === reviewer.providerName && (!s.model || !reviewer.model || s.model === reviewer.model));
+        && s.provider.trim().toLowerCase() === reviewer.providerName.trim().toLowerCase()
+        && (!s.model?.trim() || !reviewer.model?.trim() || s.model.trim().toLowerCase() === reviewer.model.trim().toLowerCase()));
       if (sameProducer) return { ok: false, text: '', error: 'Art unassessed: choose an independent reviewer model', haltCategory: 'review_unavailable' };
     }
-    const attempts = opts.retry === false ? 1 : Math.max(1, ctx.config.retry.maxAttempts);
+    const attempts = req.singleAttempt || opts.retry === false ? 1 : Math.max(1, ctx.config.retry.maxAttempts);
     let lastError = '';
     for (let attempt = 1; attempt <= attempts; attempt++) {
       let res;
@@ -312,10 +316,10 @@ export function makeRunner(ctx: SharedRunCtx, opts: { retry?: boolean } = {}): A
           runId: ctx.runId,
           taskSet: ctx.taskSet,
           taskId: req.taskId ?? null,
-          fixtureTaskId: req.taskId ?? req.kind,
+          fixtureTaskId: req.singleAttempt?'adjudication-'+(req.taskId??req.kind):req.taskId??req.kind,
           kind: req.kind,
           role: req.role,
-          prompt: req.prompt,attachments:req.attachments,
+          prompt: req.prompt,attachments:req.attachments,onRegistered:req.onRegistered,
           readOnly: true,
           timeoutMin: req.timeoutMin,
           cli: ctx.cli,
@@ -329,7 +333,7 @@ export function makeRunner(ctx: SharedRunCtx, opts: { retry?: boolean } = {}): A
         throw e;
       }
       if (res.outcome.result.ok) {
-        return { ok: true, sessionId:res.id, text: res.outcome.result.text || res.outcome.allText, costUsd: res.outcome.costUsd };
+        return { ok: true, fixture:res.provider.name==='fake', sessionId:res.id, text: res.outcome.result.text || res.outcome.allText, costUsd: res.outcome.costUsd };
       }
       const classified = classifyFailure(outcomeEvidence(res.outcome), ctx.config.halt.onCategories);
       lastError = `${classified.category}: ${classified.message}`;
@@ -509,15 +513,20 @@ export function checkRunCeilings(ctx: SharedRunCtx, taskId?: string): RalphHalt 
   return undefined;
 }
 
-/** Check whether any protected human-authored document drifted mid-task. */
-export function checkProtectedDrift(ctx: SharedRunCtx, taskId: string): { drifted: boolean; files: string[]; checkpointRef?: string } {
+// Freshness checks also run under SQLite transactions. Keep checkpointing and status changes outside them.
+function protectedChanges(ctx: SharedRunCtx, taskId: string) {
   ctx.paths.pilot?.assertCurrent();
   const row = ctx.store.getTask(taskId, ctx.taskSet);
   const pre = parsePersistedSnapshot(row?.pre_protected_snapshot_json);
   const effectiveProtected = unionProtectedPaths(ctx.protectedPaths, pre);
-  if (!effectiveProtected.length || !pre) return { drifted: false, files: [] };
-  const now = snapshotProtectedDocs(ctx.paths.root, effectiveProtected);
-  const files = diffProtectedSnapshots(pre, now);
+  const files = effectiveProtected.length && pre
+    ? diffProtectedSnapshots(pre, snapshotProtectedDocs(ctx.paths.root, effectiveProtected))
+    : [];
+  return { files, effectiveProtected };
+}
+
+export function checkProtectedDrift(ctx: SharedRunCtx, taskId: string): { drifted: boolean; files: string[]; checkpointRef?: string } {
+  const { files, effectiveProtected } = protectedChanges(ctx, taskId);
   if (!files.length) return { drifted: false, files: [] };
   const cp = createCheckpoint(ctx.paths.root, taskId, 'protected-drift', { preserveHeadFor: effectiveProtected, workspaceId: ctx.paths.pilot?.row.id });
   const detail = `protected_docs_modified: ${files.join(', ')} changed during ${taskId}; refused to commit or revert protected docs${cp ? ` (non-protected code preserved at ${cp.ref})` : ''}. Run \`symphony run --replan\` to keep doc edits and replan, or revert doc edits and retry.`;
@@ -1050,7 +1059,7 @@ async function verifyAndGate(
     };
   }
 
-  // Roadmap mode: existing behavior preserved 100%.
+  // Keep the successful roadmap verification tied to its reviewed candidate.
   const verifySpec = resolveVerify(ctx.config, task, ctx.paths.root);
   const runVerifyFn = (cmd: string, timeoutMs: number, env?: Record<string, string>) =>
     runCheck(ctx.paths,cmd,timeoutMs,{exclude:ctx.exclude,scenario:item.id,criterion:'acceptance'},env);
@@ -1102,6 +1111,9 @@ async function verifyAndGate(
       ok = verifyOk;
     }
   }
+  const verifiedTree=verifySpec&&ok?worktreeRevision(ctx.paths.root,ctx.exclude)?.tree:null;
+  ctx.store.updateTask(task.id,ctx.taskSet,{verification_state:!verifySpec?'unverified':verifiedTree?'passed':'failed',
+    verified_tree_sha:verifiedTree??null});
   return { ok, blocked, verifyOk, verifySummary: verifySummaries.join('; '), gateSummary, ...(reason ? { reason } : {}) };
 }
 
@@ -1166,7 +1178,176 @@ function resolveEffectivePreReviewMode(config: Config, modeScope: ModeScope, ove
 
 // ── Shared single-task Ralph + Advisor execution engine ───────────────────────
 
+async function decidePivot(
+  ctx: SharedRunCtx,
+  task: Task,
+  body: string,
+  proposal: PivotProposal,
+  eligible: boolean,
+): Promise<{ outcome?: TaskOutcome; created: number }> {
+  const { store, taskSet: set, config } = ctx;
+  const options = {
+    allowNonPendingParent: true,
+    parentTaskId: task.id,
+    maxSubtaskDepth: config.limits.maxSubtaskDepth,
+    maxSubtasksPerTask: config.ralph.maxSubtasksPerTask,
+    modeScope: ctx.modeScope,
+    allowCrossTaskPivot: ctx.modeScope === 'roadmap',
+  };
+  const validate = (value: PivotProposal) => {
+    if (!config.ralph.allowPivot || (!config.ralph.allowSubtasks && value.subtasks?.length))
+      return 'Pivot disabled';
+    const check = validatePivotProposal(store, set, value, options);
+    return check.ok ? undefined : check.reason ?? check.issues.join('; ');
+  };
+  let reason = validate(proposal),
+    decision: string | undefined,
+    revalidate: (() => void) | undefined;
+  const original = proposal;
+  const graph = () => store.listTasks(set).map((t) => [t.id, t.sort_order, store.getTaskDependencies(set, t.id)]);
+  const saved = pending(store, set, 'pivot', task.id);
+  if (saved && (reason || !config.advisor.enabled || !config.ralph.consultAdvisorOnPivot))
+    return {
+      created: 0,
+      outcome: {
+        kind: 'halted',
+        halt: { category: 'review_unavailable', reason: 'Pending pivot scope or policy changed' },
+      },
+    };
+  if (!reason && config.advisor.enabled && config.ralph.consultAdvisorOnPivot) {
+    const runner = makeRunner(ctx);
+    const request = {
+      kind: 'advisor_post' as const,
+      role: config.advisor.advisorRole,
+      taskId: task.id,
+      timeoutMin: config.advisor.timeoutMin,
+      prompt: [
+        'You are the Advisor validating a proposed Ralph pivot (read-only).',
+        ctx.goal,
+        body,
+        JSON.stringify(proposal),
+        JSON.stringify(graph()),
+        requestClaims,
+        'Only pending tasks may be changed and the DAG must remain acyclic. Return only JSON {"verdict":"APPROVED|NEEDS_CHANGES","feedback":"..."}',
+      ].join('\n'),
+    };
+    const check = (text: string) =>
+      verdictOf(text, ['APPROVED', 'NEEDS_CHANGES']) ? undefined : 'Expected one pivot verdict';
+    const res = await adjudicate(
+      {
+        store,
+        set,
+        config,
+        mode: ctx.modeScope,
+        gate: 'pivot',
+        subject: task.id,
+        cli: ctx.cli,
+        env: ctx.env,
+        originalProposal: proposal,
+        binding: () => ({
+          options,
+          proposal: original,
+          tree: worktreeRevision(ctx.paths.root, ctx.exclude)?.tree,
+          graph: graph(),
+          goal: ctx.goal,
+        }),
+        manifest: () => [document('task', body), document('dependencies', JSON.stringify(graph()))],
+        current: () => !protectedChanges(ctx, task.id).files.length,
+        claims: (text) => (eligible ? actionable(text, ['NEEDS_CHANGES']) : []),
+        validate: check,
+        amendment: (value) => {
+          const parsed = pivotSchema.parse(value);
+          const error = validate(parsed);
+          if (error) throw Error(error);
+          return parsed;
+        },
+      },
+      runner,
+      request,
+      () => runControl(runner, request, check),
+    );
+    if (!res.ok && checkProtectedDrift(ctx, task.id).drifted)
+      return { created: 0, outcome: protectedBlock(ctx, task.id) };
+    if (!res.ok)
+      return {
+        created: 0,
+        outcome: {
+          kind: 'halted',
+          halt: {
+            category: res.haltCategory ?? 'advisor_unavailable',
+            reason: res.error ?? 'Pivot unavailable',
+            taskId: task.id,
+          },
+        },
+      };
+    decision = res.decision;
+    revalidate = res.revalidate;
+    const verdict = verdictOf(res.text, ['APPROVED', 'NEEDS_CHANGES'])!;
+    if (verdict.verdict !== 'APPROVED') reason = verdict.feedback || 'Advisor rejected pivot';
+    else if (res.amendment) proposal = pivotSchema.parse(res.amendment);
+  }
+  const result = store.transaction((): { created: number; outcome?: TaskOutcome } => {
+    revalidate?.();
+    consume(store, decision);
+    if (!reason) {
+      const applied = applyPivotProposal(store, set, proposal, options);
+      if (applied.ok) {
+        addEvent(ctx, {
+          taskId: task.id,
+          type: 'pivot',
+          message: 'Ralph pivot applied: ' + JSON.stringify(applied.applied),
+        });
+        return { created: applied.applied?.subtasks.length ?? 0 };
+      }
+      reason = applied.reason ?? 'invalid pivot';
+    }
+    const summary = 'Unresolved Ralph End pivot: ' + reason;
+    store.updateTask(task.id, set, { status: 'blocked', summary });
+    store.addDecision({
+      taskId: task.id,
+      taskSet: set,
+      kind: 'pivot',
+      summary,
+      rationale: JSON.stringify({ proposal, reason }),
+    });
+    addEvent(ctx, {
+      taskId: task.id,
+      type: 'pivot',
+      level: 'warning',
+      message: 'Ralph pivot rejected safely: ' + reason,
+    });
+    return { created: 0, outcome: { kind: 'blocked', summary } };
+  });
+  if (!result.outcome)
+    await slackNotify(
+      ctx,
+      'ralphPivot',
+      'Ralph pivot applied on ' + task.id,
+      [proposal.summary ?? 'pending-task pivot'],
+      task.id,
+    );
+  return result;
+}
+
+function protectedBlock(ctx: SharedRunCtx, id: string): TaskOutcome {
+  return {
+    kind: 'blocked',
+    protectedDrift: true,
+    summary: ctx.store.getTask(id, ctx.taskSet)?.summary ?? 'Protected documents changed',
+  };
+}
+
 export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions = {}): Promise<TaskOutcome> {
+  try {
+    return await executeTask(ctx, task, opts);
+  } catch (e) {
+    if (!(e instanceof StaleDecision)) throw e;
+    if (checkProtectedDrift(ctx, task.id).drifted) return protectedBlock(ctx, task.id);
+    return { kind: 'halted', halt: { category: 'review_unavailable', reason: e.message, taskId: task.id } };
+  }
+}
+
+async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions): Promise<TaskOutcome> {
   ctx.paths.pilot?.assertCurrent();
   let row = ctx.store.getTask(task.id, ctx.taskSet)!;
   if (row.status === 'done' || row.status === 'accepted') return { kind: 'done' };
@@ -1174,6 +1355,21 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
     return { kind: row.status === 'blocked' ? 'blocked' : 'failed', summary: row.summary ?? undefined };
   }
 
+  let unfinishedPost = pending(ctx.store, ctx.taskSet, 'advisor_post', task.id);
+  if (
+    unfinishedPost &&
+    (!ctx.config.advisor.enabled ||
+      !ctx.config.advisor.postReview ||
+      row.status !== 'reviewing' ||
+      pendingSubtasks(ctx, task.id).length)
+  )
+    return {
+      kind: 'halted',
+      halt: {
+        category: 'review_unavailable',
+        reason: 'Pending post-review requires reconciliation ' + unfinishedPost.id,
+      },
+    };
   const resumeReview = row.status === 'reviewing' && !pendingSubtasks(ctx, task.id).length;
   const baseSha = row.base_sha ?? headSha(ctx.paths.root) ?? EMPTY_TREE_SHA;
   const wasHeld = row.status === 'blocked' || row.status === 'failed';
@@ -1187,19 +1383,49 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
     return { kind: 'blocked', summary };
   }
   const expectedBranch = ownershipBranch ?? nowBranch;
-  const preTaskRef = resumeReview
-    ? row.pre_task_ref
-    : createCheckpoint(ctx.paths.root, task.id, 'pre', {
-      workspaceId: ctx.paths.pilot?.row.id,
-      captureIndex: true,
-      ...(ctx.protectedPaths.length ? { preserveHeadFor: ctx.protectedPaths } : {}),
-    })?.ref;
-  if (!preTaskRef) return { kind: 'halted', halt: { category: 'git', reason: 'Could not establish a safe recovery baseline', taskId: task.id } };
+  const unfinishedPivot = pending(ctx.store, ctx.taskSet, 'pivot', task.id);
+  let subtasksCreated = 0;
+  if (unfinishedPivot) {
+    if (
+      !row.pre_task_ref ||
+      (ctx.protectedPaths.length && !parsePersistedSnapshot(row.pre_protected_snapshot_json))
+    ) {
+      return {
+        kind: 'halted',
+        halt: { category: 'git', reason: 'Missing original pivot recovery baseline', taskId: task.id },
+      };
+    }
+    if (checkProtectedDrift(ctx, task.id).drifted) return protectedBlock(ctx, task.id);
+    const change = await decidePivot(
+      ctx,
+      task,
+      taskBody(ctx, task),
+      JSON.parse(unfinishedPivot.original).proposal,
+      true,
+    );
+    if (change.outcome) return change.outcome;
+    subtasksCreated = change.created;
+  }
+  const preTaskRef =
+    resumeReview || unfinishedPivot
+      ? row.pre_task_ref
+      : createCheckpoint(ctx.paths.root, task.id, 'pre', {
+          workspaceId: ctx.paths.pilot?.row.id,
+          captureIndex: true,
+          ...(ctx.protectedPaths.length ? { preserveHeadFor: ctx.protectedPaths } : {}),
+        })?.ref;
+  if (!preTaskRef)
+    return {
+      kind: 'halted',
+      halt: { category: 'git', reason: 'Could not establish a safe recovery baseline', taskId: task.id },
+    };
 
-  const persistedProtected = ctx.protectedPaths.length
-    ? (resumeReview && row.pre_protected_snapshot_json
+  const persistedProtected = unfinishedPivot
+    ? row.pre_protected_snapshot_json
+    : ctx.protectedPaths.length
+    ? resumeReview && row.pre_protected_snapshot_json
       ? row.pre_protected_snapshot_json
-      : JSON.stringify(snapshotProtectedDocs(ctx.paths.root, ctx.protectedPaths)))
+      : JSON.stringify(snapshotProtectedDocs(ctx.paths.root, ctx.protectedPaths))
     : null;
 
   if (resumeReview) {
@@ -1249,6 +1475,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
       ...(ctx.config.context.repoMap ? { repoMap: buildRepoMap(ctx.paths.root) } : {}),
     });
     const pre: PreReviewResult = await runAdvisorPreReview({
+          manifest:[document('task',body),...sourceEvidence(ctx.paths.root,baseSha,body.match(/[\w./-]+\.[a-zA-Z0-9]{1,8}/g)??[])],
       config: ctx.config,
       runSession: runner,
       taskId: task.id,
@@ -1302,7 +1529,6 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
     }
     sessionCount++;
   };
-  let subtasksCreated = 0;
   let readyForReview = false;
   let canAdvance = false;
   let lastVerifySummary = '';
@@ -1442,6 +1668,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
       const parentPlan = freshTaskRow.implementation_plan ?? undefined;
       if (preMode !== 'off' && ctx.config.advisor.granularity === 'subtask' && item.id !== task.id && !item.implementation_plan) {
         const pre = await runAdvisorPreReview({
+          manifest:[document('task',body),...sourceEvidence(ctx.paths.root,baseSha,body.match(/[\w./-]+\.[a-zA-Z0-9]{1,8}/g)??[])],
           config: ctx.config,
           runSession: runner,
           taskId: item.id,
@@ -1742,57 +1969,9 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
         });
       }
       if (finished.pivot) {
-        let appliedPivot = false;
-        if (!ctx.config.ralph.allowPivot || (!ctx.config.ralph.allowSubtasks && finished.pivot.subtasks?.length)) {
-          addEvent(ctx, { taskId: item.id, type: 'pivot', level: 'warning', message: 'Ralph pivot rejected: allowPivot=false' });
-        } else {
-          const pivotOpts = {
-            allowNonPendingParent: true,
-            parentTaskId: task.id,
-            maxSubtaskDepth: ctx.config.limits.maxSubtaskDepth,
-            maxSubtasksPerTask: ctx.config.ralph.maxSubtasksPerTask,
-            modeScope: ctx.modeScope,
-            allowCrossTaskPivot: ctx.modeScope === 'roadmap',
-          };
-          const validation = validatePivotProposal(ctx.store, ctx.taskSet, finished.pivot, pivotOpts);
-          if (!validation.ok) {
-            addEvent(ctx, { taskId: item.id, type: 'pivot', level: 'warning', message: `Ralph pivot rejected safely: ${validation.reason ?? validation.issues.join('; ')}` });
-          } else {
-            let approvedPivot = true;
-            if (ctx.config.advisor.enabled && ctx.config.ralph.consultAdvisorOnPivot) {
-              const pivotPrompt = [
-                'You are the Advisor validating a proposed Ralph pivot (read-only).',
-                `Holistic goal:\n${ctx.goal}`,
-                `Task specification:\n${body}`,
-                `Pivot proposal:\n${JSON.stringify(finished.pivot)}`,
-                'Only pending tasks may be changed and the DAG must remain acyclic. Return only JSON {"verdict":"APPROVED|NEEDS_CHANGES","feedback":"..."}.',
-              ].join('\n\n');
-              const adv = await runControl(runner, { kind: 'advisor_post', role: ctx.config.advisor.advisorRole, prompt: pivotPrompt, taskId: task.id, timeoutMin: ctx.config.advisor.timeoutMin },
-                text => verdictOf(text, ['APPROVED', 'NEEDS_CHANGES']) ? undefined : 'Expected one pivot verdict');
-              if (!adv.ok) return { kind: 'halted', halt: { category: adv.haltCategory ?? 'advisor_unavailable', reason: `Advisor pivot validation unavailable: ${adv.error ?? 'session failed'}`, taskId: task.id } };
-              approvedPivot = verdictOf(adv.text, ['APPROVED', 'NEEDS_CHANGES'])?.verdict === 'APPROVED';
-            }
-            if (approvedPivot) {
-              const applied = applyPivotProposal(ctx.store, ctx.taskSet, finished.pivot, pivotOpts);
-              if (applied.ok) {
-                appliedPivot = true;
-                subtasksCreated += applied.applied?.subtasks.length ?? 0;
-                addEvent(ctx, { taskId: item.id, type: 'pivot', message: `Ralph pivot applied${applied.applied?.subtasks.length ? `: created ${applied.applied.subtasks.join(', ')}` : ''}` });
-                await slackNotify(ctx, 'ralphPivot', `Ralph pivot applied on ${task.id}`, [finished.pivot.summary ?? 'pending-task pivot'], task.id);
-              } else {
-                addEvent(ctx, { taskId: item.id, type: 'pivot', level: 'warning', message: `Ralph pivot rejected safely: ${applied.reason ?? 'validation failed'}` });
-              }
-            } else {
-              addEvent(ctx, { taskId: item.id, type: 'pivot', level: 'warning', message: 'Ralph pivot rejected by Advisor' });
-            }
-          }
-        }
-        if (!appliedPivot) {
-          const summary = 'Unresolved Ralph End pivot: ' + (finished.pivot.summary ?? JSON.stringify(finished.pivot));
-          ctx.store.updateTask(task.id, ctx.taskSet, { status: 'blocked', summary });
-          ctx.store.addDecision({ taskId: task.id, taskSet: ctx.taskSet, kind: 'pivot', summary, rationale: JSON.stringify(finished.pivot) });
-          return { kind: 'blocked', summary };
-        }
+        const change = await decidePivot(ctx, task, body, finished.pivot, verified?.ok === true);
+        if (change.outcome) return change.outcome;
+        subtasksCreated += change.created;
       }
 
       const itemDone = effectiveStatus === 'done';
@@ -1864,7 +2043,19 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
       return { kind: 'blocked', summary: `protected_docs_modified: ${driftBeforeReview.files.join(', ')}`, protectedDrift: true };
     }
 
-    if (resumeReview || !canAdvance) {
+    if (
+      unfinishedPost &&
+      resumeReview &&
+      row.verification_state === 'passed' &&
+      row.verified_tree_sha === worktreeRevision(ctx.paths.root, ctx.exclude)?.tree
+    ) {
+      canAdvance = true;
+    } else if (unfinishedPost && resumeReview) {
+      return {
+        kind: 'halted',
+        halt: { category: 'review_unavailable', reason: 'Stale post-review ' + unfinishedPost.id },
+      };
+    } else if (resumeReview || !canAdvance) {
       const current = ctx.store.getTask(task.id, ctx.taskSet)!;
       ctx.store.updateTask(task.id, ctx.taskSet, { status: 'verifying' });
       let verified;
@@ -1934,78 +2125,206 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
         diff: evidence.diff,
         candidateTree: candidate.tree,
         baseSha,
+        challenge: {
+          store: ctx.store,
+          config: ctx.config,
+          set: ctx.taskSet,
+          subject: task.id,
+          mode: ctx.modeScope,
+          gate: 'advisor_post',
+          cli: ctx.cli,
+          env: ctx.env,
+          binding: () => ({
+            baseSha,
+            tree: candidate.tree,
+            body,
+            plan: current.implementation_plan,
+            mode: ctx.modeScope,
+            workspace: ctx.paths.pilot?.row.id,
+            verification: ctx.store.getTask(task.id, ctx.taskSet)?.verification_state,
+            verified: ctx.store.getTask(task.id, ctx.taskSet)?.verified_tree_sha,
+            policy: ctx.config.verify,
+            goals: current.planning_goals_sha256,
+            design: current.planning_design_sha256,
+          }),
+          ineligible: current.verification_state !== 'passed',
+          current: () =>
+            !protectedChanges(ctx, task.id).files.length &&
+            (ctx.protectedPaths.length
+              ? commitTreeRevision(ctx.paths.root, ctx.protectedPaths)
+              : worktreeRevision(ctx.paths.root)
+            )?.tree === candidate.tree,
+          manifest: () => [
+            document('task', body),
+            document('diff', evidence.diff),
+            ...observations({
+              store: ctx.store,
+              set: ctx.taskSet,
+              tree: current.verified_tree_sha ?? candidate.tree,
+              scopes: [task.id, ...current.goalIds],
+              goals: current.planning_goals_sha256 ?? undefined,
+              design: current.planning_design_sha256 ?? undefined,
+              pilot: ctx.paths.pilot,
+            }),
+          ],
+          claims: (text) => actionable(text, ['NEEDS_CHANGES', 'PIVOT_NEEDED']),
+          validate: (text) =>
+            verdictOf(text, ['APPROVED', 'NEEDS_CHANGES', 'PIVOT_NEEDED', 'BLOCKED'])
+              ? undefined
+              : 'Invalid post review',
+        },
         gateEvidence: [lastVerifySummary, lastGateSummary].filter(Boolean).join('\n'),
       });
       if (!post.ok) {
-        ctx.store.updateTask(task.id, ctx.taskSet, { status: 'reviewing' });
-        return { kind: 'halted', halt: { category: post.haltCategory ?? 'advisor_unavailable', reason: `Advisor post-review unavailable: ${post.error ?? 'session failed'}`, taskId: task.id } };
+        if (checkProtectedDrift(ctx, task.id).drifted) return protectedBlock(ctx, task.id);
+        return {
+          kind: 'halted',
+          halt: {
+            category: post.haltCategory ?? 'advisor_unavailable',
+            reason: `Advisor post-review unavailable: ${post.error ?? 'session failed'}`,
+            taskId: task.id,
+          },
+        };
       }
-      addEvent(ctx, { taskId: task.id, type: 'advisor', message: `Advisor post-review ${post.verdict ?? 'NO_VERDICT'}: ${squash(post.feedback, 240)}` });
-      await slackNotify(ctx, 'advisorReview', `Advisor post-review ${post.verdict ?? 'NO_VERDICT'}: ${task.id}`, [post.feedback], task.id);
+      addEvent(ctx, {
+        taskId: task.id,
+        type: 'advisor',
+        message: `Advisor post-review ${post.verdict ?? 'NO_VERDICT'}: ${squash(post.feedback, 240)}`,
+      });
+      await slackNotify(
+        ctx,
+        'advisorReview',
+        `Advisor post-review ${post.verdict ?? 'NO_VERDICT'}: ${task.id}`,
+        [post.feedback],
+        task.id,
+      );
       if (post.verdict === 'APPROVED') {
-        ctx.store.updateTask(task.id, ctx.taskSet, { approved_tree_sha: candidate.tree });
-        ctx.store.addDecision({
-          taskSet: ctx.taskSet,
-          taskId: task.id,
-          kind: 'advisor_verdict',
-          summary: `Post-review APPROVED at tree ${candidate.tree.slice(0, 12)}`,
-          rationale: squash(post.feedback, 500),
-          affectedTasks: [task.id],
+        ctx.store.transaction(() => {
+          post.revalidate?.();
+          consume(ctx.store, post.decision);
+          ctx.store.updateTask(task.id, ctx.taskSet, { approved_tree_sha: candidate.tree });
+          ctx.store.addDecision({
+            taskSet: ctx.taskSet,
+            taskId: task.id,
+            kind: 'advisor_verdict',
+            summary: `Post-review APPROVED at tree ${candidate.tree.slice(0, 12)}`,
+            rationale: squash(post.feedback, 500),
+            affectedTasks: [task.id],
+          });
         });
-        const verifiedTree = verifyApprovedTree(ctx.store, ctx.paths, ctx.config, task.id, ctx.taskSet, ctx.protectedPaths);
+        const verifiedTree = verifyApprovedTree(
+          ctx.store,
+          ctx.paths,
+          ctx.config,
+          task.id,
+          ctx.taskSet,
+          ctx.protectedPaths,
+        );
         if (!verifiedTree.ok) {
-          ctx.store.updateTask(task.id, ctx.taskSet, { status: 'blocked', summary: 'Advisor approval invalidated: candidate tree drifted before final commit' });
-          addEvent(ctx, { taskId: task.id, type: 'blocked', level: 'error', message: `task ${task.id} blocked: approved tree drifted before final commit` });
+          ctx.store.updateTask(task.id, ctx.taskSet, {
+            status: 'blocked',
+            summary: 'Advisor approval invalidated: candidate tree drifted before final commit',
+          });
+          addEvent(ctx, {
+            taskId: task.id,
+            type: 'blocked',
+            level: 'error',
+            message: `task ${task.id} blocked: approved tree drifted before final commit`,
+          });
           return { kind: 'blocked', summary: 'approved tree drifted' };
         }
         break;
       } else if (post.verdict === 'NEEDS_CHANGES' || post.verdict === 'PIVOT_NEEDED') {
-        const rejections = (ctx.store.getTask(task.id, ctx.taskSet)?.post_rejections ?? 0) + 1;
-        ctx.store.updateTask(task.id, ctx.taskSet, { post_rejections: rejections });
-        if (post.verdict === 'PIVOT_NEEDED') {
-          ctx.store.addDecision({
-            taskSet: ctx.taskSet,
-            taskId: task.id,
-            kind: 'pivot',
-            summary: 'Advisor post-review requested PIVOT_NEEDED',
-            rationale: JSON.stringify({reason:post.feedback,rollback:row.pre_task_ref,priorPlan:row.implementation_plan,
-              prerequisites:ctx.store.getTaskDependencies(ctx.taskSet,task.id),candidate:ctx.store.getTask(task.id,ctx.taskSet)?.verified_tree_sha}),
-            affectedTasks: [task.id],
-          });
-          const summary='Strategy rejected. '+post.feedback;
-          ctx.store.updateTask(task.id,ctx.taskSet,{status:'blocked',summary});
-          return {kind:ctx.modeScope==='goals'?'pivot':'blocked',summary};
-        }
-        if (rejections <= ctx.config.advisor.maxPostRejections && subtasksCreated < ctx.config.ralph.maxSubtasksPerTask) {
-          const rem = createBoundarySubtasks(ctx, task.id, [{ title: `Remediation (post-review ${rejections}): ${squash(post.feedback, 100)}`, role: 'escalation' }]);
-          if (rem.length) {
-            subtasksCreated += rem.length;
-            const remediationPlan = `Advisor post-review ${post.verdict} (rejection ${rejections}) remediation feedback:\n${post.feedback}`;
-            for (const id of rem) {
-              ctx.store.updateTask(id, ctx.taskSet, { implementation_plan: remediationPlan });
-              ctx.store.addNote({
-                taskSet: ctx.taskSet,
-                taskId: id,
-                category: 'remediation',
-                title: `Advisor post-review remediation for ${task.id}`,
-                content: post.feedback,
-                scopePaths: [],
-                tags: ['advisor', 'post-review'],
-                importance: 3,
-              });
-            }
-            ctx.store.updateTask(task.id, ctx.taskSet, { status: 'running' });
-            canAdvance = false;
-            addEvent(ctx, { taskId: task.id, type: 'status', message: `Advisor post-review NEEDS_CHANGES: queued remediation subtask ${rem.join(', ')}` });
-            continue;
+        const rejected = ctx.store.transaction((): TaskOutcome | undefined => {
+          post.revalidate?.();
+          consume(ctx.store, post.decision);
+          const rejections = (ctx.store.getTask(task.id, ctx.taskSet)?.post_rejections ?? 0) + 1;
+          ctx.store.updateTask(task.id, ctx.taskSet, { post_rejections: rejections });
+          if (post.verdict === 'PIVOT_NEEDED') {
+            ctx.store.addDecision({
+              taskSet: ctx.taskSet,
+              taskId: task.id,
+              kind: 'pivot',
+              summary: 'Advisor post-review requested PIVOT_NEEDED',
+              rationale: JSON.stringify({
+                reason: post.feedback,
+                rollback: row.pre_task_ref,
+                priorPlan: row.implementation_plan,
+                prerequisites: ctx.store.getTaskDependencies(ctx.taskSet, task.id),
+                candidate: ctx.store.getTask(task.id, ctx.taskSet)?.verified_tree_sha,
+              }),
+              affectedTasks: [task.id],
+            });
+            const summary = 'Strategy rejected. ' + post.feedback;
+            ctx.store.updateTask(task.id, ctx.taskSet, { status: 'blocked', summary });
+            return { kind: ctx.modeScope === 'goals' ? 'pivot' : 'blocked', summary };
           }
-        }
-        ctx.store.updateTask(task.id, ctx.taskSet, { status: 'blocked', summary: `Advisor post-review ${post.verdict}: ${squash(post.feedback, 300)}` });
-        addEvent(ctx, { taskId: task.id, type: 'blocked', level: 'error', message: `task ${task.id} blocked after post-review rejections (${rejections})` });
-        return { kind: 'blocked', summary: post.feedback };
+          if (
+            rejections <= ctx.config.advisor.maxPostRejections &&
+            subtasksCreated < ctx.config.ralph.maxSubtasksPerTask
+          ) {
+            const rem = createBoundarySubtasks(ctx, task.id, [
+              {
+                title: `Remediation (post-review ${rejections}): ${squash(post.feedback, 100)}`,
+                role: 'escalation',
+              },
+            ]);
+            if (rem.length) {
+              subtasksCreated += rem.length;
+              const remediationPlan = `Advisor post-review ${post.verdict} (rejection ${rejections}) remediation feedback:\n${post.feedback}`;
+              for (const id of rem) {
+                ctx.store.updateTask(id, ctx.taskSet, { implementation_plan: remediationPlan });
+                ctx.store.addNote({
+                  taskSet: ctx.taskSet,
+                  taskId: id,
+                  category: 'remediation',
+                  title: `Advisor post-review remediation for ${task.id}`,
+                  content: post.feedback,
+                  scopePaths: [],
+                  tags: ['advisor', 'post-review'],
+                  importance: 3,
+                });
+              }
+              ctx.store.updateTask(task.id, ctx.taskSet, { status: 'running' });
+              canAdvance = false;
+              addEvent(ctx, {
+                taskId: task.id,
+                type: 'status',
+                message: `Advisor post-review NEEDS_CHANGES: queued remediation subtask ${rem.join(', ')}`,
+              });
+              return undefined;
+            }
+          }
+          ctx.store.updateTask(task.id, ctx.taskSet, {
+            status: 'blocked',
+            summary: `Advisor post-review ${post.verdict}: ${squash(post.feedback, 300)}`,
+          });
+          addEvent(ctx, {
+            taskId: task.id,
+            type: 'blocked',
+            level: 'error',
+            message: `task ${task.id} blocked after post-review rejections (${rejections})`,
+          });
+          return { kind: 'blocked', summary: post.feedback };
+        });
+        unfinishedPost = undefined;
+        if (rejected) return rejected;
+        continue;
       } else {
-        ctx.store.updateTask(task.id, ctx.taskSet, { status: 'blocked', summary: `Advisor post-review ${post.verdict ?? 'BLOCKED'}: ${squash(post.feedback, 300)}` });
-        addEvent(ctx, { taskId: task.id, type: 'blocked', level: 'error', message: `task ${task.id} blocked by Advisor post-review` });
+        ctx.store.transaction(() => {
+          post.revalidate?.();
+          consume(ctx.store, post.decision);
+          ctx.store.updateTask(task.id, ctx.taskSet, {
+            status: 'blocked',
+            summary: `Advisor post-review ${post.verdict ?? 'BLOCKED'}: ${squash(post.feedback, 300)}`,
+          });
+          addEvent(ctx, {
+            taskId: task.id,
+            type: 'blocked',
+            level: 'error',
+            message: `task ${task.id} blocked by Advisor post-review`,
+          });
+        });
         return { kind: 'blocked', summary: post.feedback };
       }
     }

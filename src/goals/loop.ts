@@ -1,3 +1,7 @@
+import {captureInputs} from '../media.js';
+import {verifyAttempts} from '../pilot/snapshot.js';
+import {digest} from '../pilot/evidence.js';
+import {consume,pending as pendingDispute,StaleDecision} from '../advisor/adjudication.js';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { acceptanceExcludes } from '../acceptance.js';
@@ -39,13 +43,13 @@ import type { GoalRow, ReviewPassRow, TaskRow } from '../store/index.js';
 import type { Task } from '../tasks.js';
 import { UsageError, atomicWriteSync, ensureDir, nowIso, squash, stamp } from '../util.js';
 import { runCheck } from '../pilot/snapshot.js';
-import { dueAudit, recordAudit, resumeStop } from '../pilot/stop.js';
+import { dueAudit, resumeStop } from '../pilot/stop.js';
 import { buildDesignManifest, renderDesignContext, resolveEffectiveProtectedPaths, summarizeGoalChanges } from './design.js';
 import { undispatched,discardSelection,steeringRevision,gateLedger, inputRevision, planningPolicy, readHandoff, saveHandoff, taskInput, type Ledger, type TaskHandoff } from './continuity.js';
 import { actionKeys,buildGapAnalysisPrompt, runLiveGapAnalysis } from './gap.js';
 import { loadGoalsDoc, type ParsedGoalsDoc } from './parser.js';
 import { enqueuePostTaskReviewsInTx, executeReviewPass, openBlockingFindings } from './review.js';
-import { formatGoalCliFlags, runStopProtocol } from './stop.js';
+import { decideStop, formatGoalCliFlags, runStopProtocol } from './stop.js';
 import { resolveGoalVerifyPlan } from './verify.js';
 
 export const GLOBAL_STEERING_KEY = '__global__';
@@ -350,23 +354,57 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
   }
 
   const runner = makeRunner(ctx);
-  if(pilot?.authorized){
-    const due=dueAudit(pilot);
-    if(due){
-      const {runControl}=await import('../control-response.js');
-      const {parsePilotAudit}=await import('../pilot/audit.js');
-      const refs=pilot.authorized().scenarios.map(s=>s.scopeId+'/'+s.scenarioId);
-      const result=await runControl(runner,{kind:'goal_stop_audit',role:ctx.config.goals.stopAuditRole,
-        prompt:due.audit_prompt,taskId:'goal_stop_audit',timeoutMin:ctx.config.goals.timeoutMin},
-        text=>parsePilotAudit(text,refs)?.verdict ? undefined : 'Expected one valid stop verdict');
-      if(!result.ok) return haltResult(ctx,{category:result.haltCategory ?? 'advisor_unavailable',
-        reason:result.error ?? 'Required audit unavailable'},3,0);
-      const parsed=parsePilotAudit(result.text,refs)!;
-      recordAudit(pilot,due.digest,parsed.verdict ?? 'BLOCKED',parsed.feedback);
-      if(parsed.verdict==='APPROVED') return resumeStop(pilot,ctx.runId)!;
-      if(parsed.verdict!=='NEEDS_WORK') return {status:'error',exitCode:2,processed:0,reason:parsed.feedback};
-      ctx.store.addNote({modeScope:'goals',runId:ctx.runId,taskSet:ctx.taskSet,category:'stop_rejection',title:'Stop audit rejected',content:parsed.feedback,importance:3});
+  const due = pilot?.authorized ? dueAudit(pilot) : undefined;
+  const dispute = pendingDispute(ctx.store, ctx.taskSet, 'goal_stop_audit');
+  let recoveredRejection: number | undefined;
+  try {
+    if (due || dispute) {
+      if (!ctx.config.goals.requireAdvisorStopApproval || (pilot && !due) || flags.replan || flags.dryRun)
+        throw new UsageError('Pending stop audit requires unchanged approval policy and normal resume', 4);
+      const saved = dispute && JSON.parse(dispute.original);
+      const assessment = due?.assessment_id ?? Number(dispute?.subject);
+      const audit = await decideStop(ctx, runner, assessment, due?.audit_prompt ?? saved.prompt, due?.digest);
+      if (!audit.result.ok)
+        return haltResult(
+          ctx,
+          {
+            category: audit.result.haltCategory ?? 'advisor_unavailable',
+            reason: audit.result.error ?? 'Required audit unavailable',
+          },
+          3,
+          0,
+        );
+      if (audit.verdict === 'APPROVED') {
+        if (pilot) return resumeStop(pilot, ctx.runId)!;
+        ctx.store.transaction(() => {
+          audit.result.revalidate?.();
+          if (!audit.current?.()) throw new StaleDecision('Stop evidence changed before resume');
+          consume(ctx.store, audit.result.decision);
+          ctx.store.updateGapAssessment(assessment, {
+            stop_audit_verdict: 'APPROVED',
+            stop_audit_feedback: audit.feedback,
+          });
+          ctx.store.updateRun(ctx.runId, {
+            goals_approved_tree_sha: audit.tree,
+            goals_sha256: goalsDoc.sha256,
+            design_manifest_sha256: manifest.sha256,
+          });
+          ctx.store.addDecision({
+            taskSet: ctx.taskSet,
+            kind: 'goal_stop',
+            summary: 'GOALS_MET confirmed after review recovery',
+            rationale: audit.feedback ?? '',
+          });
+        });
+        return { exitCode: 0, status: 'done', processed: 0, reason: 'Resumed approval on ' + audit.tree };
+      }
+      if (audit.verdict !== 'NEEDS_WORK')
+        return { status: 'error', exitCode: 2, processed: 0, reason: audit.feedback };
+      recoveredRejection = assessment;
     }
+  } catch (e) {
+    if (!(e instanceof StaleDecision)) throw e;
+    return haltResult(ctx, { category: 'review_unavailable', reason: e.message }, 3, 0);
   }
   const effectiveMaxCycles = goalsDoc.frontMatter.maxCycles ?? ctx.config.goals.maxCycles;
 
@@ -494,7 +532,11 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     for (const pass of pending) {
       if (!liveNonProtected || pass.reviewed_tree_sha !== liveNonProtected ||
           pass.goals_sha256 !== goalsDoc.sha256 || pass.design_manifest_sha256 !== manifest.sha256) {
-        ctx.store.updateReviewPass(pass.id, { status: 'superseded', summary: 'candidate or requirements changed before pending review executed' });
+        ctx.store.transaction(()=>{
+          ctx.store.db.prepare("UPDATE advisor_disputes SET phase='invalid' WHERE task_set=? AND gate=? AND subject=? AND phase IN ('active','ready')")
+            .run(ctx.taskSet,pass.pass_kind,String(pass.id));
+          ctx.store.updateReviewPass(pass.id, { status: 'superseded', summary: 'candidate or requirements changed before pending review executed' });
+        });
         continue;
       }
       const reviewCeiling = checkRunCeilings(ctx, pass.source_task_id ?? undefined);
@@ -503,7 +545,20 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         return haltResult(ctx, reviewCeiling, 3, budgetState.processed);
       }
       const role = pass.pass_kind === 'art_pass' ? ctx.config.goals.artPass.role : ctx.config.goals.codeReview.role;
-      const ran = await executeReviewPass({
+      let media:ReturnType<typeof captureInputs>|undefined;
+      if(pass.pass_kind==='art_pass'&&pass.review_policy?.includes(':media-v1:')){
+        if(!pilot?.authorized)throw new UsageError('Missing workspace for pending media review',4);
+        const attempts=pilot.authorized().scenarios.filter(s=>s.checkId==='ui.confirmation').map(s=>{
+          const row=ctx.store.db.prepare("SELECT id FROM pilot_attempts WHERE workspace_id=? AND scenario=? AND criterion='ui.confirmation' ORDER BY rowid DESC LIMIT 1")
+            .get(pilot.row.id,s.scopeId+'/'+s.scenarioId+'/public');
+          return String(row?.id);
+        });
+        if(!verifyAttempts(pilot,attempts))throw new UsageError('Cannot resume review with stale captures',4);
+        media=captureInputs(pilot,attempts);
+        if(!pass.review_policy.endsWith(':media-v1:'+digest(JSON.stringify(media.delivery.map(a=>[a.artifactId,a.sha256])))))
+          throw new UsageError('Media receipt changed before review recovery',4);
+      }
+      const ran = await executeReviewPass({ctx,media,
         root: ctx.paths.root,
         store: ctx.store,
         config: ctx.config,
@@ -756,9 +811,9 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
   // ── Convergence tracking state ──────────────────────────────────────────────
   let assessmentNum = 0;
   let tasksExecuted = budgetState.processed;
-  let consecutiveStopAttempts = 0;
-  let totalStopAttempts = 0;
-  let stopRejections = 0;
+  let consecutiveStopAttempts = recoveredRejection?1:0;
+  let totalStopAttempts = consecutiveStopAttempts;
+  let stopRejections = consecutiveStopAttempts;
   const visitedTrees=new Set<string>();
   const visitedProgressStates=new Set<string>();
   let comparison='';
@@ -797,9 +852,9 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         const progress:ProgressVector|null=JSON.parse(a.progress_vector_json ?? 'null');
         if(progress?.version!==1 || progress.policy!==initialPolicy)break;
         if(a.selected_task_id)priorStop=false;
-        if(priorStop && a.decision==='goals_met' && a.stop_audit_verdict!=='APPROVED' && !a.stop_audit_verdict?.includes('SKIPPED')){
+        if(a.id!==recoveredRejection && priorStop && a.decision==='goals_met' && a.stop_audit_verdict!=='APPROVED' && !a.stop_audit_verdict?.includes('SKIPPED')){
           const oldRun=ctx.store.getRun(a.run_id);
-          if(oldRun?.status==='running'||oldRun?.status==='error'||oldRun?.status==='starting'){
+          if(oldRun?.status==='running'||oldRun?.status==='error'||oldRun?.status==='halted'||oldRun?.status==='starting'){
             consecutiveStopAttempts++;
             totalStopAttempts++;
             if(a.stop_audit_verdict==='NEEDS_WORK')stopRejections++;
@@ -813,6 +868,14 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         visitedProgressStates.add(progressStateKey(progress));
         if(a.tree_sha)visitedTrees.add(a.tree_sha);
       }
+    }
+    if(recoveredRejection){
+      recoveredRejection=undefined;
+      const limits=ctx.config.goals;
+      if(limits.maxStopRejections>0&&stopRejections>limits.maxStopRejections||
+         limits.maxConsecutiveStopAttempts>0&&consecutiveStopAttempts>=limits.maxConsecutiveStopAttempts||
+         limits.maxStopAttemptsPerRun>0&&totalStopAttempts>=limits.maxStopAttemptsPerRun)
+        return {exitCode:2,status:'error',processed:budgetState.processed,reason:'Stop limit reached after recovered audit rejection'};
     }
     const planTree=worktreeRevision(ctx.paths.root,ctx.exclude)?.tree;
     if(!planTree)throw new UsageError('Cannot snapshot planning inputs',4);
@@ -1081,21 +1144,29 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
       if((ctx.config.goals.maxStopAttemptsPerRun>0 && totalStopAttempts>=ctx.config.goals.maxStopAttemptsPerRun)
         ||(ctx.config.goals.maxConsecutiveStopAttempts>0 && consecutiveStopAttempts>=ctx.config.goals.maxConsecutiveStopAttempts))
         return {exitCode:2,status:'error',processed:budgetState.processed,reason:'Recovered stop attempt limit. New evidence required.'};
-      const stopRes = await runStopProtocol({
-        ctx,
-        runner,
-        assessmentId: assessmentRowId,
-        cycleNum: Math.max(1, tasksExecuted),
-        tasksExecuted,
-        maxCycles: effectiveMaxCycles,
-        goalsDoc,
-        designSha256: manifest.sha256,
-        designContext: currentDesignContext(ctx.config.goals.stopAuditRole),
-        activeGoals,
-        assessment: decision,
-        goalSetBaseSha: goalSetState.base_sha,
-        completedTasks: ctx.store.listTasks(ctx.taskSet, { modeScope: 'goals' }).filter((t) => !t.parent_id && ['done', 'accepted'].includes(t.status)),
-      });
+      let stopRes;
+      try {
+        stopRes = await runStopProtocol({
+          ctx,
+          runner,
+          assessmentId: assessmentRowId,
+          cycleNum: Math.max(1, tasksExecuted),
+          tasksExecuted,
+          maxCycles: effectiveMaxCycles,
+          goalsDoc,
+          designSha256: manifest.sha256,
+          designContext: currentDesignContext(ctx.config.goals.stopAuditRole),
+          activeGoals,
+          assessment: decision,
+          goalSetBaseSha: goalSetState.base_sha,
+          completedTasks: ctx.store
+            .listTasks(ctx.taskSet, { modeScope: 'goals' })
+            .filter((t) => !t.parent_id && ['done', 'accepted'].includes(t.status)),
+        });
+      } catch (e) {
+        if (!(e instanceof StaleDecision)) throw e;
+        return haltResult(ctx, { category: 'review_unavailable', reason: e.message }, 3, budgetState.processed);
+      }
       progress.ledger=gateLedger(ctx.store,ctx.taskSet,goalsDoc,manifest.sha256,currentTree,ledger.baseline);
       progress.passingGatesCount=progress.ledger.verified.length;
       if (stopRes.verifySummary) {

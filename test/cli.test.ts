@@ -251,3 +251,36 @@ timeoutCheck: { enabled: false }
   assert.equal(r.code, 4);
   assert.match(r.out, /read-only/);
 });
+
+test('advise CLI rejects aliases and keeps confirmed bytes and exhausted output intact', async () => {
+  const dir = tempDir('advise-bytes-');
+  writeFakeConfig(dir);
+  const { sha256 } = await import('../src/advisor/index.js');
+  const input = 'Original\r\n> VERDICT: CHANGES  ';
+  writeFileSync(join(dir, 'input.md'), input);
+  const draftSha256 = sha256(input);
+  writeFakeFixture(
+    dir,
+    'advise.advise_cli.advisor.jsonl',
+    JSON.stringify({
+      version: 1,
+      verdict: 'APPROVED',
+      draftSha256,
+      feedback: 'ok',
+      findings: [],
+      dispositions: [],
+    }),
+  );
+  writeFakeFixture(
+    dir,
+    'advise.advise_cli.author.jsonl',
+    JSON.stringify({ version: 1, draftCommitment: 'CONFIRM', draftSha256, findingResponses: [] }),
+  );
+  const args = ['advise', 'input.md', '--root', dir, '--out', 'out.md'];
+  assert.equal((await capture(() => main(args))).code, 0);
+  assert.equal(readFileSync(join(dir, 'out.md'), 'utf8'), input);
+  await assert.rejects(() => main([...args, '--transcript', './out.md']), { exitCode: 4 });
+  writeFakeFixture(dir, 'advise.advise_cli.author.jsonl', 'AUTHOR_STATUS: SATISFIED');
+  assert.equal((await capture(() => main(args))).code, 3);
+  assert.equal(readFileSync(join(dir, 'out.md'), 'utf8'), input);
+});

@@ -48,6 +48,7 @@ ralph:
     maxRepeats: 2
 
 advisor:
+  adjudication: { enabled: true, maxRebuttals: 1 } # bounded read-only execution challenges
   enabled: true
   authorRole: author
   advisorRole: advisor

@@ -207,6 +207,28 @@ written (atomically, with an in-place backup). If `--max-rounds` is exhausted wi
 `--out` is left untouched, the latest draft + open disagreements are written to
 `.symphony/runs/advise-<stamp>/unresolved-draft.md`, and Symphony exits `5`.
 
+For a file, the Advisor reviews first and the Author must explicitly confirm the full digest or
+provide a changed draft. A query always starts with an Author draft. A model failure or a second
+invalid response halts with exit 3. A transcript must be separate from both documents.
+Approval covers the exact UTF-8 text written, including line endings.
+
+### Disputed findings during execution
+
+`advisor.adjudication.enabled` defaults to true. `maxRebuttals` accepts 0 or 1 and defaults to 1.
+Set either the switch to false or the cap to 0 to disable new execution challenges. Existing
+review switches, design iteration limits and mandatory acceptance rules still apply.
+A structured blocker can trigger one read-only Author assessment and one reconsideration by
+the original reviewer. Both turns share the existing budgets. Each invalid response permits one
+format correction. Approved work and ordinary nonblocking feedback cost no extra turns.
+The Author and reviewing role need distinct effective provider/model routes for a challenge.
+If those routes coincide, the original gate result stands. Check `symphony doctor` for the main pair.
+
+Disputes are stored in SQLite. Restart with the original policy, evidence and workspace.
+An uncertain launch halts for inspection instead of spending another turn. A withdrawal needs
+an independent countercheck on the current evidence. It is recorded separately from a fix
+and cannot suppress a later regression. Deterministic failures and named human decisions
+remain binding. See [offline evaluation](docs/evaluation.md) for the local controls.
+
 ## Goal-Driven Execution Mode (`execution.mode: goals`)
 
 When you want Symphony to plan and iterate directly from design docs and high-level goals rather than
@@ -305,11 +327,12 @@ Use `npm run evaluate --silent -- replay` in this source checkout for the frozen
 pruned by `limits.streamRetentionDays` / `limits.maxStreamRows`; milestone events are retained.
 `PRAGMA wal_checkpoint(TRUNCATE)` runs on clean daemon exit.
 
-SQLite schema version 17 groups records by purpose.
+SQLite schema version 18 groups records by purpose.
 
 - Execution uses `runs`, `tasks`, `task_dependencies`, `sessions`, `events`, `control_queue`, and `roadmap_imports`.
 - Planning and memory use `goal_set_state`, `goals`, `gap_assessments`, `goal_handoffs`, `knowledge_notes`, `decisions`, and `steering`.
 - Reviews and acceptance use `review_passes`, `review_findings`, `media_inspections`, `gate_results`, and `approvals`.
+- Advisor deliberation uses `advisor_disputes` for decisions, `advisor_turns` for reserved calls and replies, `advisor_finding_events` for immutable history, and `advisor_task_epochs` to distinguish reused task IDs.
 - Pilots use `workspaces`, `pilot_reservations`, `pilot_attempts`, `pilot_contracts`, `pilot_ratifications`, `pilot_stops`, `pilot_decisions`, and `operator_decisions`.
 - Schema history and search use `schema_migrations`, `knowledge_fts`, and `decisions_fts`.
 

@@ -163,7 +163,7 @@ test('advise same-draft convergence requires mutual SATISFIED on the exact draft
     if (req.role === 'advisor') return { ok: true, text: calls <= 2 ? 'More detail please\nADVISOR_STATUS: REVISE' : 'Approved\nADVISOR_STATUS: SATISFIED' };
     return { ok: true, text: `Draft v${Math.ceil(calls / 2)}\nAUTHOR_STATUS: SATISFIED` };
   };
-  const res = await runAdviseConvergence({ config: DEFAULTS, runSession: runner, advise: { inputText: 'orig', inputLabel: 'x', maxRounds: 5 } });
+  const res = await runAdviseConvergence({ config: DEFAULTS, runSession: runner, advise: { fixtures:true, inputText: 'orig', inputLabel: 'x', maxRounds: 5 } });
   assert.equal(res.converged, true);
   assert.equal(res.rounds, 2);
   assert.equal(res.draft, 'Draft v1');
@@ -179,7 +179,7 @@ test('advise same-draft convergence requires mutual SATISFIED on the exact draft
     // Author keeps producing a new draft hash each round.
     return { ok: true, text: `Draft hash ${n}\nAUTHOR_STATUS: SATISFIED` };
   };
-  const res2 = await runAdviseConvergence({ config: DEFAULTS, runSession: changing, advise: { inputText: 'orig', inputLabel: 'x', maxRounds: 3 } });
+  const res2 = await runAdviseConvergence({ config: DEFAULTS, runSession: changing, advise: { fixtures:true, inputText: 'orig', inputLabel: 'x', maxRounds: 3 } });
   assert.equal(res2.converged, false);
 });
 
@@ -188,6 +188,7 @@ test('advisor pre-review exhaustion reports exhausted and unavailable sessions f
     ok: true, text: kind === 'author_review' ? 'Draft\nAUTHOR_STATUS: SATISFIED' : 'Needs work\nVERDICT: NEEDS_CHANGES',
   });
   const res = await runAdvisorPreReview({
+    fixtures:true,
     config: { ...DEFAULTS, advisor: { ...DEFAULTS.advisor, maxPreRounds: 2 } },
     runSession: runner,
     taskId: 'T01',
@@ -200,6 +201,7 @@ test('advisor pre-review exhaustion reports exhausted and unavailable sessions f
   assert.equal(res.rounds, 2);
 
   const failed = await runAdvisorPreReview({
+    fixtures:true,
     config: DEFAULTS,
     runSession: async () => ({ ok: false, text: '', error: 'auth failed' }),
     taskId: 'T01', taskSpec: 'spec', contextPack: 'ctx', goal: 'goal',
@@ -230,6 +232,7 @@ test('advisor pre-review requires mutual SATISFIED + APPROVED on same draft hash
     return { ok: true, text: 'Looks solid.\nVERDICT: APPROVED' };
   };
   const res = await runAdvisorPreReview({
+    fixtures:true,
     config: { ...DEFAULTS, advisor: { ...DEFAULTS.advisor, maxPreRounds: 3 } },
     runSession: mutualRunner,
     taskId: 'D01',
@@ -249,6 +252,7 @@ test('advisor pre-review requires mutual SATISFIED + APPROVED on same draft hash
 
   // 2. If Author stays REVISE until maxPreRounds, pre-review stays unapproved (exhausted) even if Advisor says APPROVED.
   const neverSatisfied = await runAdvisorPreReview({
+    fixtures:true,
     config: { ...DEFAULTS, advisor: { ...DEFAULTS.advisor, maxPreRounds: 2 } },
     runSession: async (req) => ({
       ok: true,
@@ -269,6 +273,7 @@ test('advisor pre-review requires mutual SATISFIED + APPROVED on same draft hash
   const promptsSeen: string[] = [];
   let bareAuthorCalls = 0;
   const bareSatisfied = await runAdvisorPreReview({
+    fixtures:true,
     config: { ...DEFAULTS, advisor: { ...DEFAULTS.advisor, maxPreRounds: 2 } },
     runSession: async (req) => {
       if (req.kind === 'author_review') {
@@ -286,21 +291,22 @@ test('advisor pre-review requires mutual SATISFIED + APPROVED on same draft hash
     goal: 'goal',
     mode: 'full',
   });
-  assert.equal(promptsSeen.length, 2);
-  assert.match(promptsSeen[1], /Current draft plan \(sha256 [a-f0-9]{12}\):\nDraft v1 complete plan/, 'Round 2 Author prompt must include the complete current draft');
+  assert.equal(promptsSeen.length, 3);
+  assert.match(promptsSeen[1], /Current draft plan \(sha256 [a-f0-9]{64}\):\nDraft v1 complete plan/, 'Round 2 Author prompt must include the complete current draft');
   assert.equal(bareSatisfied.approved, false, 'bare AUTHOR_STATUS: SATISFIED without draft body or matching CONFIRM_DRAFT_SHA must NOT establish alignment');
   assert.equal(bareSatisfied.exhausted, true);
 
   // 4. Explicit CONFIRM_DRAFT_SHA matching the displayed current draft establishes alignment cleanly without losing plan text.
   let confirmCalls = 0;
   const confirmed = await runAdvisorPreReview({
+    fixtures:true,
     config: { ...DEFAULTS, advisor: { ...DEFAULTS.advisor, maxPreRounds: 2 } },
     runSession: async (req) => {
       if (req.kind === 'author_review') {
         confirmCalls += 1;
         if (confirmCalls === 1) return { ok: true, text: 'Draft v1 complete plan\nAUTHOR_STATUS: REVISE' };
-        const m = /Current draft plan \(sha256 ([a-f0-9]{12})\):/.exec(req.prompt);
-        assert.ok(m, 'Round 2 Author prompt must expose current draft sha prefix');
+        const m = /Current draft plan \(sha256 ([a-f0-9]{64})\):/.exec(req.prompt);
+        assert.ok(m, 'Round 2 Author prompt must expose complete draft digest');
         return { ok: true, text: `CONFIRM_DRAFT_SHA: ${m[1]}\nAUTHOR_STATUS: SATISFIED` };
       }
       return { ok: true, text: 'Approved.\nVERDICT: APPROVED' };
@@ -349,7 +355,7 @@ test('advise convergence preserves HTTP status and next action prose in drafts a
   const draft = '# Response\nHTTP status: 200\nNext action: keep monitoring';
   const critique = 'Check HTTP status: 200 and next action: monitor';
   const result = await runAdviseConvergence({
-    config: DEFAULTS, advise: { inputText: 'original', inputLabel: 'doc', maxRounds: 2 },
+    config: DEFAULTS, advise: { fixtures:true, inputText: 'original', inputLabel: 'doc', maxRounds: 2 },
     runSession: async req => {
       if (req.role === 'advisor') return { ok: true, text: critique + '\n   ADVISOR_STATUS: SATISFIED' };
       assert.ok(req.prompt.includes(critique));

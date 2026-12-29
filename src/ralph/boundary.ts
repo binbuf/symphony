@@ -35,7 +35,7 @@ const child = z.strictObject({
 const change = z.strictObject({
   task_id: id.optional(), taskId: id.optional(), depends_on: ids.optional(), dependsOn: ids.optional(),
 }).refine(x => !!x.taskId !== !!x.task_id && !!x.dependsOn !== !!x.depends_on);
-const pivot = z.strictObject({
+export const pivot = z.strictObject({
   subtasks: z.array(child).optional(), reorder: ids.optional(), affected_tasks: ids.optional(), affectedTasks: ids.optional(),
   dependencies: z.union([z.array(change), z.record(id, ids)]).optional(), summary: id.optional(), rationale: id.optional(),
 }).refine(x => !(x.affectedTasks && x.affected_tasks), 'Specify affected tasks once')

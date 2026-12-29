@@ -184,3 +184,17 @@ test('OpenCode catalog parses provider/model variants and validates confirmed wo
   assert.equal(r[0].ok, true);
   assert.equal(r[0].model, 'deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1214');
 });
+
+test('advisor challenge cap accepts only zero or one, disabled persists', () => {
+  const p = resolvePaths(tempDir('advisor-cap-'));
+  for (const bad of ['2', '-1', '1.5', 'true', '"1"']) {
+    writeFileSync(p.rootConfig, 'advisor: {adjudication: {maxRebuttals: ' + bad + '}}');
+    assert.throws(() => loadConfig(p), /maxRebuttals/);
+  }
+  writeFileSync(p.rootConfig, 'advisor: {adjudication: {typo: true}}');
+  assert.throws(() => loadConfig(p), /typo/);
+  writeFileSync(p.rootConfig, 'advisor: {adjudication: {enabled: false, maxRebuttals: 0}}');
+  const cfg = loadConfig(p).config;
+  writeFileSync(p.rootConfig, configToYaml(cfg));
+  assert.deepEqual(loadConfig(p).config.advisor.adjudication, { enabled: false, maxRebuttals: 0 });
+});

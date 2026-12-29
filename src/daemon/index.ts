@@ -68,7 +68,8 @@ export async function reconcileOrphans(
   // Durable claims survive either failure, even when the run is already terminal.
   const claims = new Set(store.db.prepare(`
     SELECT active_run AS id FROM workspaces WHERE active_run IS NOT NULL
-    UNION SELECT run_id FROM pilot_attempts WHERE status='running'`).all().map(r=>String(r.id)));
+    UNION SELECT run_id FROM pilot_attempts WHERE status='running'
+    UNION SELECT run_id FROM review_passes WHERE status='running'`).all().map(r=>String(r.id)));
   for (const id of claims) ids.add(id);
   if (recoveredRunId) ids.add(recoveredRunId);
   for (const id of ids) {
@@ -150,6 +151,13 @@ export async function reconcileOrphans(
       if (!['running', 'advising', 'verifying'].includes(t.status)) continue;
       if (paths.pilot && !t.parent_id && !t.pre_task_ref?.startsWith(checkpointPrefix(id, paths.pilot.row.id))) {
         throw new UsageError('Missing or foreign pilot checkpoint for ' + id);
+      }
+      // Read-only pivot review has no writable session to roll back. Preserve its frozen candidate.
+      const pendingPivot=store.db.prepare("SELECT 1 FROM advisor_disputes WHERE task_set=? AND gate='pivot' AND subject=? AND phase IN ('active','ready')").get(run.task_set,t.parent_id??id);
+      if(pendingPivot){
+        store.updateTask(id,run.task_set,{status:'pending',summary:'Resume the pending pivot review before dispatch'});
+        out.tasksReset++;
+        continue;
       }
       if (deferToReplan) {
         // Explicit `--replan` routes protected-drift worktree recovery through runGoalLoop Step 0a's

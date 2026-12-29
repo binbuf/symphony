@@ -139,3 +139,21 @@ test('evaluation CLI emits parseable JSON and forbids a missing trial approval',
   assert.equal(JSON.parse(cli('briefs').stdout).length,12);
   assert.notEqual(cli('plan','package.json').status,0);
 });
+
+test('deliberation preserves blockers and withdraws unsupported claims with bounded extra launches', async () => {
+  const { deliberation } = await import('../src/eval/deliberation.js');
+  const result = await deliberation();
+  assert.equal(result.cases.length, 14);
+  assert.deepEqual(result.failures, []);
+  assert.equal(result.unsupportedWithdrawals, 0);
+  assert.equal(result.excessLaunches, 0);
+  assert.deepEqual(
+    result.cases.filter((c) => c.mediaDeliveries).map((c) => [c.name, c.mediaDeliveries]),
+    [
+      ['visual defect', 2],
+      ['audio defect', 2],
+    ],
+  );
+  assert.ok(result.upheld >= 3);
+  assert.ok(result.withdrawn >= 4);
+});

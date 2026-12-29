@@ -1,3 +1,4 @@
+import {findings,unique} from './advisor/findings.js';
 import { z } from 'zod';
 import type { AdvisorSessionRunner, AdvisorSessionResult } from './advisor/index.js';
 
@@ -39,8 +40,13 @@ export const version = z.literal(1).optional();
 export function verdictOf<const T extends readonly [string, ...string[]]>(text: string, choices: T) {
   const legacy = legacyLine(text, 'VERDICT');
   const value = legacy ? { verdict: legacy.value, feedback: legacy.body } : controlJson(text);
-  const result = z.strictObject({ version, verdict: z.enum(choices), feedback: z.string().default('') }).safeParse(value);
-  return result.success ? result.data : undefined;
+  const result = z.strictObject({ version, verdict: z.enum(choices), findings:findings.optional(), feedback: z.string().default('') }).safeParse(value);
+  if(!result.success)return;
+  if(result.data.findings){
+    try{unique(result.data.findings)}catch{return}
+    if(result.data.verdict==='APPROVED'&&result.data.findings.some(f=>f.blocking))return;
+  }
+  return result.data;
 }
 
 /** A consistent rejection is valid. Only invalid decisions receive one read-only correction. */

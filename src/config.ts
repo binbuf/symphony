@@ -43,6 +43,7 @@ export interface RalphConfig {
 }
 
 export interface AdvisorConfig {
+  adjudication: { enabled:boolean; maxRebuttals:0|1 };
   enabled: boolean;
   authorRole: ModelRoleName;
   advisorRole: ModelRoleName;
@@ -308,6 +309,7 @@ export const DEFAULTS: Config = {
     stallDetection: { enabled: true, maxRepeats: 2 },
   },
   advisor: {
+    adjudication: { enabled:true, maxRebuttals:1 },
     enabled: true,
     authorRole: 'author',
     advisorRole: 'advisor',
@@ -533,6 +535,7 @@ const ralphSchema = z.strictObject({
 }).prefault({});
 
 const advisorSchema = z.strictObject({
+  adjudication:z.strictObject({enabled:z.boolean().optional(),maxRebuttals:z.union([z.literal(0),z.literal(1)]).optional()}).optional(),
   enabled: z.boolean().optional(),
   authorRole: roleEnum.optional(),
   advisorRole: roleEnum.optional(),
@@ -1203,6 +1206,7 @@ export function configToYaml(config: Config): string {
     `    maxRepeats: ${config.ralph.stallDetection.maxRepeats}`,
     `advisor:`,
     `  enabled: ${config.advisor.enabled}`,
+    `  adjudication: { enabled: ${config.advisor.adjudication.enabled}, maxRebuttals: ${config.advisor.adjudication.maxRebuttals} }`,
     `  authorRole: ${config.advisor.authorRole}`,
     `  advisorRole: ${config.advisor.advisorRole}`,
     `  preReview: ${config.advisor.preReview}`,

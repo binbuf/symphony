@@ -58,7 +58,9 @@ export function buildContextPack(opts: ContextPackOptions): string {
   // 2. Immediate handoff + timeout_diagnosis / verify failures
   const allNotes = store.listNotes({ taskSet,modeScope, limit: 200 });
   const handoff = latest('handoff',1,opts.taskId)[0] ?? latest('handoff')[0];
-  const pinned=new Set([...mandatory.map(n=>n.id),handoff?.id]);
+  const prior = latest('adjudication', 2);
+  const pinned = new Set([...mandatory, ...prior].map(n => n.id));
+  if (handoff) pinned.add(handoff.id);
   const handoffLines: string[] = [];
   if (handoff) handoffLines.push(`Latest handoff (${handoff.task_id ?? 'project'}): ${squash(handoff.content, 1200)}`);
   sections.push(['## 2. Immediate handoff & failure diagnoses', handoffLines.length ? handoffLines.join('\n') : '_No handoff recorded yet._'].join('\n'));
@@ -85,6 +87,9 @@ export function buildContextPack(opts: ContextPackOptions): string {
     .slice(0, maxNotes)
     .map(({ note }) => `- [${note.category}${note.importance === 3 ? '!' : ''}]${note.task_id ? ` ${note.task_id}:` : ''} ${note.title} — ${squash(note.content, 400)}${note.scopePaths.length ? ` (scope: ${note.scopePaths.join(', ')})` : ''}`);
   sections.push(['## 3. Targeted learned notes', targeted.length ? targeted.join('\n') : '_No relevant notes recorded yet._'].join('\n'));
+
+  if(prior.length)sections.push('## 4. Prior reviews (advisory only, recheck current evidence)\n'+
+    prior.map(n=>squash(n.title+' '+n.content,320)).join('\n'));
 
   // 5. Repository map (when context.repoMap is enabled)
   if (opts.repoMap) sections.push(`## 5. Repository map\n${opts.repoMap}`);

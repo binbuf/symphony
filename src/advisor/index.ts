@@ -1,3 +1,5 @@
+import {adjudicate,requestClaims,type Challenge} from './adjudication.js';
+import {deliberate} from './protocol.js';
 import { z } from 'zod';
 import { controlJson, legacyLine, runControl, verdictOf, version } from '../control-response.js';
 import { createHash } from 'node:crypto';
@@ -18,16 +20,10 @@ export function sha256(text: string): string {
 }
 
 const status = z.enum(['SATISFIED', 'REVISE']);
-function authorDecision(text: string) {
-  const legacy = legacyLine(text, 'AUTHOR_STATUS');
-  const parsed = z.strictObject({ version, status, draft: z.string() }).safeParse(
-    legacy ? { status: legacy.value, draft: legacy.body } : controlJson(text));
-  return parsed.success ? parsed.data : undefined;
-}
-
-export function parseAuthorOutput(text: string): { draft: string; status: AuthorStatus; reply: string } {
-  const decision = authorDecision(text);
-  return { draft: cleanDraft(decision?.draft ?? ''), status: decision?.status ?? 'REVISE', reply: '' };
+// Legacy fixture helpers. Live drafting uses the versioned protocol in deliberate().
+export function parseAuthorOutput(text:string):{draft:string;status:AuthorStatus}{
+  const line=legacyLine(text,'AUTHOR_STATUS');
+  return {draft:line?.body??'',status:line?.body&&line.value==='SATISFIED'?'SATISFIED':'REVISE'};
 }
 
 export function parseAdvisorOutput(text: string): { status: AdvisorStatus; feedback: string } {
@@ -42,12 +38,6 @@ export function parseReviewVerdict(text: string): { verdict: ReviewVerdict | und
   return { verdict: decision?.verdict, feedback: decision?.feedback || text.trim() };
 }
 
-function cleanDraft(text: string): string {
-  let draft = text.trim();
-  const fence = /^```(?:markdown|md)?\r?\n([\s\S]*?)\r?\n```$/i.exec(draft);
-  if (fence) draft = fence[1].trim();
-  return draft;
-}
 
 /**
  * Fail-closed check for every active auxiliary role: if its provider cannot enforce read-only flags
@@ -105,6 +95,7 @@ export function assertAuxiliaryReadOnly(config: Config, extraRoles: ModelRoleNam
 }
 
 export interface AdvisorSessionResult {
+  fixture?:boolean;
   sessionId?: string;
   ok: boolean;
   text: string;
@@ -114,6 +105,8 @@ export interface AdvisorSessionResult {
 }
 
 export type AdvisorSessionRunner = (req: {
+  onRegistered?:(sessionId:string)=>void;
+  singleAttempt?:boolean;
   attachments?:import('../providers/types.js').DeliveredAttachment[];
   kind: SessionKind;
   role: ModelRoleName;
@@ -133,21 +126,6 @@ export interface PreReviewResult {
   history: Array<{ round: number; role: 'author' | 'advisor'; prompt: string; response: string; ok: boolean }>;
 }
 
-/** Parse optional explicit `CONFIRM_DRAFT_SHA: <hex-prefix>` line from Author output. */
-function parseConfirmDraftSha(text: string): string | undefined {
-  const matches = [...text.matchAll(/^\s*CONFIRM_DRAFT_SHA\s*:\s*([a-f0-9]{8,64})\b\s*$/gim)];
-  const last = matches[matches.length - 1];
-  return last ? last[1].toLowerCase() : undefined;
-}
-
-/**
- * Author drafts, Advisor critiques, bounded by maxPreRounds.
- * Supports `advisor_only` skipping Round 1 Author when an initialDraft is supplied.
- * Alignment requires mutual satisfaction (`authorStatus === 'SATISFIED'` AND Advisor `VERDICT: APPROVED`)
- * on the exact same draft hash (`sha256(plan)`). Every subsequent Author round always receives the
- * complete current draft and must either reproduce/revise it substantively or explicitly cite
- * `CONFIRM_DRAFT_SHA: <prefix>` matching that draft before mutual alignment can be established.
- */
 export async function runAdvisorPreReview(opts: {
   config: Config;
   runSession: AdvisorSessionRunner;
@@ -159,152 +137,47 @@ export async function runAdvisorPreReview(opts: {
   initialDraft?: string;
   evaluateTaskSelection?: boolean;
   selectionContext?: string;
+  fixtures?: boolean;
+  manifest?: import('./evidence.js').Observation[];
 }): Promise<PreReviewResult> {
-  const { config } = opts;
-  const maxRounds = Math.max(1, config.advisor.maxPreRounds);
-  const history: PreReviewResult['history'] = [];
-  let plan = opts.initialDraft?.trim() ?? '';
-  let planSha = sha256(plan);
-  let authorStatus: AuthorStatus = opts.mode === 'advisor_only' && plan ? 'SATISFIED' : 'REVISE';
-  let advisorFeedback = '';
-  let advisorApprovedSha: string | undefined;
-  let approved = false;
-  let rounds = 0;
-
-  for (let round = 1; round <= maxRounds; round++) {
-    rounds = round;
-    const skipAuthor = round === 1 && opts.mode === 'advisor_only' && Boolean(plan);
-    if (!skipAuthor) {
-      const advisorNote = advisorApprovedSha === planSha && authorStatus === 'REVISE'
-        ? `The Advisor approved your previous draft (sha256 ${planSha.slice(0, 12)}), but you marked AUTHOR_STATUS: REVISE.\nReview the complete current draft below. Either return a complete revised plan, OR confirm the exact draft below unchanged by repeating it in full (or writing \`CONFIRM_DRAFT_SHA: ${planSha.slice(0, 12)}\`) with JSON status SATISFIED.\nAdvisor notes:\n${advisorFeedback}`
-        : (advisorFeedback ? `Advisor feedback from the previous round:\n${advisorFeedback}` : 'This is the first drafting round.');
-      const authorPrompt = [
-        `You are the Author reviewing the design for task ${opts.taskId}.`,
-        `Holistic project goal:\n${opts.goal}`,
-        `Task specification:\n${opts.taskSpec}`,
-        opts.selectionContext ? `Task selection rationale:\n${opts.selectionContext}` : '',
-        plan ? `Current draft plan (sha256 ${planSha.slice(0, 12)}):\n${plan}` : '',
-        `Structured context pack:\n${opts.contextPack}`,
-        advisorNote,
-        'Map each change to a criterion, prerequisite, check and rollback. State what must survive and the cheapest observation that would disprove the plan.',
-        plan
-          ? `Return the complete, implementation-ready plan (or confirm the exact current draft unchanged with \`CONFIRM_DRAFT_SHA: ${planSha.slice(0, 12)}\`). Do not modify files.`
-          : 'Draft a concrete, implementation-ready plan against the live codebase and memory. Do not modify files.',
-        'Return only JSON {"status":"SATISFIED|REVISE","draft":"full draft or CONFIRM_DRAFT_SHA line"}.',
-      ].filter(Boolean).join('\n\n');
-      const authorRes = await runControl(opts.runSession, {
-        kind: 'author_review',
-        role: config.advisor.authorRole,
-        prompt: authorPrompt,
-        taskId: opts.taskId,
-        timeoutMin: config.advisor.timeoutMin,
-      }, text => authorDecision(text) ? undefined : 'Invalid author_review response');
-      history.push({ round, role: 'author', prompt: authorPrompt, response: authorRes.text, ok: authorRes.ok });
-      if (!authorRes.ok) {
-        return {
-          approved: false,
-          exhausted: true,
-          rounds,
-          plan,
-          authorStatus: 'REVISE',
-          advisorFeedback: authorRes.error ?? 'Author session unavailable',
-          ...(authorRes.haltCategory ? { haltCategory: authorRes.haltCategory } : {}),
-          history,
-        };
-      }
-      const parsedAuthor = parseAuthorOutput(authorRes.text);
-      const confirmSha = parseConfirmDraftSha(parsedAuthor.draft);
-      if (confirmSha && /^CONFIRM_DRAFT_SHA:\s*[a-f0-9]{8,64}$/i.test(parsedAuthor.draft)) parsedAuthor.draft = '';
-      const explicitConfirm = Boolean(plan && confirmSha && planSha.startsWith(confirmSha) && !parsedAuthor.draft);
-
-      if (explicitConfirm) {
-        authorStatus = parsedAuthor.status;
-        if (authorStatus === 'SATISFIED' && advisorApprovedSha === planSha) {
-          approved = true;
-          break;
-        }
-      } else if (parsedAuthor.draft) {
-        const nextSha = sha256(parsedAuthor.draft);
-        if (nextSha !== planSha) {
-          // Any substantive draft revision invalidates prior Advisor sign-off on the old hash.
-          advisorApprovedSha = undefined;
-        }
-        plan = parsedAuthor.draft;
-        planSha = nextSha;
-        authorStatus = parsedAuthor.status;
-        // If Author reproduced the exact draft hash the Advisor already approved and marked SATISFIED, we are aligned.
-        if (authorStatus === 'SATISFIED' && advisorApprovedSha === planSha) {
-          approved = true;
-          break;
-        }
-      } else {
-        // Bare `AUTHOR_STATUS: SATISFIED` with no draft body and no matching `CONFIRM_DRAFT_SHA`
-        // cannot silently confirm an unconfirmed prior draft.
-        authorStatus = 'REVISE';
-        advisorApprovedSha = undefined;
-        advisorFeedback = 'Your previous response omitted the plan draft and did not include a matching CONFIRM_DRAFT_SHA. Return the complete plan (or CONFIRM_DRAFT_SHA matching the current draft) before marking AUTHOR_STATUS: SATISFIED.';
-        continue;
-      }
-    }
-
-    const selectionRubric = opts.evaluateTaskSelection
-      ? 'Critique BOTH (1) task selection — whether this is the highest-value next action for the active goals, why independent alternatives were deferred, and whether dependencies/scope are sound — AND (2) implementation completeness, correctness against the live codebase, risks, and testability. Do not modify files.'
-      : 'Critique the plan for completeness, correctness against the live codebase, risks and testability. Do not modify files.';
-    const advisorPrompt = [
-      `You are the Advisor performing a strict read-only pre-execution review for task ${opts.taskId}.`,
-      `Holistic project goal:\n${opts.goal}`,
-      `Task specification:\n${opts.taskSpec}`,
-      opts.selectionContext ? `Task selection rationale:\n${opts.selectionContext}` : '',
-      `Structured context pack:\n${opts.contextPack}`,
-      `Author's draft plan (sha256 ${planSha.slice(0, 12)}, authorStatus=${authorStatus}):\n${plan}`,
-      selectionRubric,
-      'Separate selection and implementation feedback. Name the strongest eligible alternative and untested assumption. Request changes only for material risks.',
-      'Return only JSON {"verdict":"APPROVED|NEEDS_CHANGES","feedback":"..."}',
-    ].filter(Boolean).join('\n\n');
-    const advisorRes = await runControl(opts.runSession, {
-      kind: 'advisor_pre',
-      role: config.advisor.advisorRole,
-      prompt: advisorPrompt,
-      taskId: opts.taskId,
-      timeoutMin: config.advisor.timeoutMin,
-    }, text => verdictOf(text, ['APPROVED', 'NEEDS_CHANGES']) ? undefined : 'Invalid advisor_pre response');
-    history.push({ round, role: 'advisor', prompt: advisorPrompt, response: advisorRes.text, ok: advisorRes.ok });
-    if (!advisorRes.ok) {
-      return {
-        approved: false,
-        exhausted: true,
-        rounds,
-        plan,
-        authorStatus,
-        advisorFeedback: advisorRes.error ?? 'Advisor session unavailable',
-        ...(advisorRes.haltCategory ? { haltCategory: advisorRes.haltCategory } : {}),
-        history,
-      };
-    }
-    const verdict = parseReviewVerdict(advisorRes.text);
-    advisorFeedback = verdict.feedback;
-    if (verdict.verdict === 'APPROVED') {
-      advisorApprovedSha = planSha;
-      if (authorStatus === 'SATISFIED') {
-        approved = true;
-        break;
-      }
-    } else {
-      advisorApprovedSha = undefined;
-    }
-  }
+  const planner = opts.mode === 'advisor_only' && !!opts.initialDraft?.trim();
+  const result = await deliberate({
+    ...opts,
+    pre: true,
+    planner,
+    input: opts.initialDraft,
+    maxRounds: opts.config.advisor.maxPreRounds,
+    context: [
+      'Task ' + opts.taskId,
+      'Holistic project goal:\n' + opts.goal,
+      'Task specification:\n' + opts.taskSpec,
+      opts.selectionContext ? 'Task selection rationale:\n' + opts.selectionContext : '',
+      'Structured context pack:\n' + opts.contextPack,
+    ]
+      .filter(Boolean)
+      .join('\n\n'),
+    rubric: [
+      opts.evaluateTaskSelection
+        ? 'Critique task selection, dependencies, deferred alternatives and the highest-value next action.'
+        : '',
+      'Map changes to criteria, prerequisites, tests and rollback. Identify the strongest alternative, assumptions and cheapest disproof. Assess implementation completeness, correctness against live code, risks and testability.',
+    ].join(' '),
+  });
   return {
-    approved,
-    exhausted: !approved,
-    rounds,
-    plan,
-    authorStatus,
-    advisorFeedback,
-    history,
+    approved: result.converged,
+    exhausted: !result.converged,
+    rounds: result.rounds,
+    plan: result.draft,
+    authorStatus: result.authorStatus,
+    advisorFeedback: result.feedback,
+    haltCategory: result.haltCategory,
+    history: result.turns,
   };
 }
 
 export interface PostReviewResult {
+  decision?: string;
+  revalidate?: () => void;
   ok: boolean;
   verdict: ReviewVerdict | undefined;
   feedback: string;
@@ -325,6 +198,7 @@ export async function runAdvisorPostReview(opts: {
   candidateTree: string;
   baseSha: string;
   gateEvidence: string;
+  challenge?: Challenge;
 }): Promise<PostReviewResult> {
   const prompt = [
     `You are the Advisor performing a read-only post-execution review for task ${opts.taskId}.`,
@@ -335,15 +209,23 @@ export async function runAdvisorPostReview(opts: {
     `Diff (taskBaseSha..candidateTree):\n${opts.diff || '(empty diff)'}`,
     `Deterministic gate evidence:\n${opts.gateEvidence || '(none)'}`,
     'Check the task contract against this candidate and current observations. Try a counterexample, check for weakened tests and explain missing evidence. Use NEEDS_CHANGES for a repair. For PIVOT_NEEDED identify the disproven assumption, reusable work, changed prerequisites, expected benefit and rollback point. Do not modify files.',
+    requestClaims,
     'Return only JSON {"verdict":"APPROVED|NEEDS_CHANGES|PIVOT_NEEDED|BLOCKED","feedback":"..."}',
   ].join('\n\n');
-  const res = await runControl(opts.runSession, {
-    kind: 'advisor_post',
+  const request = {
+    kind: 'advisor_post' as const,
     role: opts.config.advisor.advisorRole,
     prompt,
     taskId: opts.taskId,
     timeoutMin: opts.config.advisor.timeoutMin,
-  }, text => parseReviewVerdict(text).verdict ? undefined : 'Invalid advisor_post response');
+  };
+  const initial = () =>
+    runControl(opts.runSession, request, (text) =>
+      parseReviewVerdict(text).verdict ? undefined : 'Invalid advisor_post response',
+    );
+  const res: AdvisorSessionResult & { decision?: string; revalidate?: () => void } = opts.challenge
+    ? await adjudicate(opts.challenge, opts.runSession, request, initial)
+    : await initial();
   if (!res.ok) {
     return {
       ok: false,
@@ -356,7 +238,15 @@ export async function runAdvisorPostReview(opts: {
     };
   }
   const parsed = parseReviewVerdict(res.text);
-  return { ok: true, verdict: parsed.verdict, feedback: parsed.feedback, raw: res.text, costUsd: res.costUsd };
+  return {
+    ok: true,
+    decision: res.decision,
+    revalidate: res.revalidate,
+    verdict: parsed.verdict,
+    feedback: parsed.feedback,
+    raw: res.text,
+    costUsd: res.costUsd,
+  };
 }
 
 export interface ConvergeState {
@@ -376,6 +266,7 @@ export function isConverged(s: Pick<ConvergeState, 'draftSha256' | 'authorStatus
 }
 
 export interface AdviseOptions {
+  fixtures?: boolean;
   inputText: string;
   inputLabel: string;
   query?: string;
@@ -385,6 +276,8 @@ export interface AdviseOptions {
 }
 
 export interface AdviseResult {
+  haltCategory?: string;
+  error?: string;
   converged: boolean;
   draft: string;
   draftSha256: string;
@@ -405,132 +298,23 @@ export async function runAdviseConvergence(opts: {
   runSession: AdvisorSessionRunner;
   advise: AdviseOptions;
 }): Promise<AdviseResult> {
-  const { config, runSession, advise } = opts;
-  const maxRounds = Math.max(1, advise.maxRounds ?? 5);
-  const history: AdviseResult['history'] = [];
-  let totalCost = 0;
-  let draft = advise.inputText;
-  let authorStatus: AuthorStatus = 'REVISE';
-  let advisorStatus: AdvisorStatus | undefined;
-  let advisorReviewedSha: string | undefined;
-  let feedback = '';
-  let rounds = 0;
-
-  const basePrompt = [
-    advise.query ? `User query: ${advise.query}` : `Document to refine (${advise.inputLabel}):\n${advise.inputText}`,
-    advise.context ? `Additional reference context:\n${advise.context}` : '',
-  ].filter(Boolean).join('\n\n');
-  let authorReply = '';
-  let draftSha = sha256(draft);
-
-  const callAdvisor = async (round: number, reviewedDraft: string): Promise<boolean> => {
-    const advisorPrompt = [
-      `You are the Advisor performing a read-only critique.`,
-      basePrompt,
-      `Current draft to review (sha256 ${sha256(reviewedDraft)}):\n${reviewedDraft}`,
-      authorReply ? `Author's latest reply:\n${authorReply}` : '',
-      'Give concrete, actionable feedback. Do not modify files.',
-      'End with exactly one line: ADVISOR_STATUS: SATISFIED or ADVISOR_STATUS: REVISE.',
-    ].filter(Boolean).join('\n\n');
-    const advisorRes = await runSession({
-      kind: 'advise_cli',
-      role: config.advisor.advisorRole,
-      prompt: advisorPrompt,
-      taskId: 'advise',
-      timeoutMin: config.advisor.timeoutMin,
-    });
-    totalCost += advisorRes.costUsd ?? 0;
-    history.push({ round, role: 'advisor', response: advisorRes.text, ok: advisorRes.ok, costUsd: advisorRes.costUsd });
-    advise.transcript?.(`\n## Round ${round} · Advisor (${advisorRes.ok ? 'ok' : 'failed'})\n\n${advisorRes.text}\n`);
-    if (!advisorRes.ok) {
-      feedback = advisorRes.error ?? 'Advisor session unavailable';
-      advisorStatus = 'REVISE';
-      advisorReviewedSha = undefined;
-      return false;
-    }
-    const parsed = parseAdvisorOutput(advisorRes.text);
-    advisorStatus = parsed.status;
-    advisorReviewedSha = sha256(reviewedDraft);
-    feedback = parsed.feedback;
-    return true;
-  };
-
-  const callAuthor = async (round: number): Promise<boolean> => {
-    const authorPrompt = [
-      `You are the Author refining a document.`,
-      basePrompt,
-      `Current draft:\n${draft}`,
-      feedback ? `Advisor feedback:\n${feedback}` : 'This is the first drafting round: improve the input into a concrete, complete final document.',
-      'Incorporate the feedback and return the complete revised markdown document.',
-      'Do not modify files. After the document, end with exactly one line: AUTHOR_STATUS: SATISFIED or AUTHOR_STATUS: REVISE.',
-    ].join('\n\n');
-    const authorRes = await runSession({
-      kind: 'advise_cli',
-      role: config.advisor.authorRole,
-      prompt: authorPrompt,
-      taskId: 'advise',
-      timeoutMin: config.advisor.timeoutMin,
-    });
-    totalCost += authorRes.costUsd ?? 0;
-    history.push({ round, role: 'author', response: authorRes.text, ok: authorRes.ok, costUsd: authorRes.costUsd });
-    advise.transcript?.(`\n## Round ${round} · Author (${authorRes.ok ? 'ok' : 'failed'})\n\n${authorRes.text}\n`);
-    if (!authorRes.ok) {
-      feedback = authorRes.error ?? 'Author session unavailable';
-      authorStatus = 'REVISE';
-      return false;
-    }
-    const parsed = parseAuthorOutput(authorRes.text);
-    if (parsed.draft) draft = parsed.draft;
-    draftSha = sha256(draft);
-    authorStatus = parsed.status;
-    authorReply = parsed.reply;
-    // Any newly produced draft hash requires a fresh Advisor confirmation; an unchanged hash keeps it.
-    if (advisorReviewedSha !== draftSha) {
-      advisorStatus = undefined;
-      advisorReviewedSha = undefined;
-    }
-    return true;
-  };
-
-  const convergedResult = (): AdviseResult => ({
-    converged: true,
-    draft,
-    draftSha256: draftSha,
-    rounds,
-    authorStatus,
-    advisorStatus,
-    feedback,
-    history,
-    totalCostUsd: totalCost,
+  const { advise: a } = opts;
+  return deliberate({
+    ...opts,
+    taskId: 'advise',
+    maxRounds: a.maxRounds ?? 5,
+    fixtures: a.fixtures,
+    fileFirst: !a.query && !!a.inputText.trim(),
+    input: a.query ? undefined : a.inputText,
+    query: a.query,
+    context: [
+      a.query ? 'User query: ' + a.query : 'Original document ' + a.inputLabel + '\n' + a.inputText,
+      a.context,
+    ]
+      .filter(Boolean)
+      .join('\n'),
+    transcript: a.transcript,
   });
-
-  // Round 1: Advisor critiques input -> Author produces Draft 1.
-  rounds = 1;
-  await callAdvisor(1, draft);
-  await callAuthor(1);
-  if (isConverged({ draftSha256: draftSha, authorStatus, advisorStatus, advisorReviewedSha })) return convergedResult();
-
-  // Rounds 2..N: Advisor reviews Draft k; convergence only on the exact same draft hash.
-  for (let round = 2; round <= maxRounds; round++) {
-    rounds = round;
-    await callAdvisor(round, draft);
-    if (isConverged({ draftSha256: draftSha, authorStatus, advisorStatus, advisorReviewedSha })) return convergedResult();
-    if (round === maxRounds) break;
-    await callAuthor(round);
-    if (isConverged({ draftSha256: draftSha, authorStatus, advisorStatus, advisorReviewedSha })) return convergedResult();
-  }
-
-  return {
-    converged: false,
-    draft,
-    draftSha256: draftSha,
-    rounds,
-    authorStatus,
-    advisorStatus,
-    feedback,
-    history,
-    totalCostUsd: totalCost,
-  };
 }
 
 export { nowIso };

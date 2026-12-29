@@ -59,6 +59,24 @@ export function runDoctor(i: DoctorInput): Check[] {
   const add = (name: string, level: Check['level'], detail: string) => checks.push({ name, level, detail });
   const { config, paths } = i;
   const pilot = config.execution.profile !== 'standard';
+  if (config.advisor.enabled) {
+    const { enabled, maxRebuttals } = config.advisor.adjudication;
+    const route = (role: typeof config.advisor.authorRole) => {
+      const spec = resolveSession(config, { role, cli: i.cli, readOnly: true }).spec;
+      return spec.model?.trim() ? spec.providerName.trim().toLowerCase() + '/' + spec.model.trim().toLowerCase() : undefined;
+    };
+    const author = route(config.advisor.authorRole), reviewer = route(config.advisor.advisorRole);
+    const independent = author && reviewer && author !== reviewer;
+    add(
+      'adjudication',
+      enabled && maxRebuttals && !independent ? 'warn' : 'ok',
+      !enabled || !maxRebuttals
+        ? 'Execution rebuttals disabled'
+        : independent
+        ? 'One read-only rebuttal per blocking decision, up to two turns plus one correction per turn'
+        : 'Author and Advisor share a route. Execution rebuttals on that route are unavailable.',
+    );
+  }
   if (!pilot && i.taskSet) {
     try { assertStandardExecution(paths, config, i.taskSet); }
     catch (e) { return [{ name: 'profile', level: 'fail', detail: (e as Error).message }]; }

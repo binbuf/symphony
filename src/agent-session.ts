@@ -20,6 +20,7 @@ import { UsageError, ensureDir, nowIso, squash, stamp } from './util.js';
 import type { CliOverrides } from './config.js';
 
 export interface LaunchSessionOptions {
+  onRegistered?:(sessionId:string)=>void;
   attachments?:import('./providers/types.js').DeliveredAttachment[];
   paths: Paths;
   config: Config;
@@ -185,7 +186,7 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
   const readOnly = opts.readOnly === true || spec.readOnly === true;
   if (readOnly) assertReadOnlyProvider(provider);
   if(opts.attachments?.length){
-    if(!readOnly || opts.kind!=='art_pass')throw new UsageError('Unexpected media delivery',4);
+    if (!readOnly || (opts.kind !== 'art_pass' && opts.kind !== 'author_review')) throw new UsageError('Unexpected media delivery',4);
     requireInputs(provider,spec.model,opts.attachments.map(a=>a.modality),true);
     verifyDelivery(opts.attachments);
   }
@@ -271,6 +272,7 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
           jsonlPath,
           startedAt: nowIso(),
         });
+        opts.onRegistered?.(id);
         sessionIdRow = id;
         opts.store.addEvent({
           runId: opts.runId,
@@ -286,7 +288,7 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
       if(isolated) isolated.spec.args[0]=String(ms);
       return {providerCommand,timeoutMs:isolated ? ms+8000 : ms};
     };
-    return budget ? opts.store!.transaction(register) : register();
+    return budget || (opts.onRegistered && opts.store) ? opts.store!.transaction(register) : register();
   };
   const {providerCommand,timeoutMs}=(()=>{
     try {return prepare();}

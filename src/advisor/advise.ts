@@ -1,5 +1,7 @@
+import {randomUUID} from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { basename, dirname, resolve } from 'node:path';
 import { runAgentSession } from '../agent-session.js';
 import { MODEL_ROLES, type Config, type ModelRoleName } from '../config.js';
 import type { Logger } from '../logger.js';
@@ -66,6 +68,7 @@ export async function adviseCommand(paths: Paths, config: Config, opts: AdviseCl
     inputText = opts.query ?? '';
     inputLabel = 'query';
   }
+  if(!inputText.trim())throw new UsageError('advise requires a non-empty document or query');
   const context = readContextPaths(paths, opts.context);
 
   const authorRole = roleOverride(config, opts.authorRole, '--author-role') ?? config.advisor.authorRole;
@@ -79,9 +82,23 @@ export async function adviseCommand(paths: Paths, config: Config, opts: AdviseCl
   const transcriptLines: string[] = [`# Symphony advise transcript`, '', `Started: ${nowIso()}`, `Input: ${inputLabel}`, ''];
   let transcriptPath = opts.transcript ? resolve(paths.root, opts.transcript) : undefined;
 
+  function canonical(path:string):string {
+    if(!existsSync(path)&&dirname(path)===path)throw new UsageError('Path root does not exist');
+    const actual=existsSync(path)?realpathSync(path):resolve(canonical(dirname(path)),basename(path));
+    return process.platform==='win32'?actual.toLowerCase():actual;
+  }
+  function aliases(a:string,b:string) {
+    if(canonical(a)===canonical(b))return true;
+    if(!existsSync(a)||!existsSync(b))return false;
+    const x=statSync(a,{bigint:true}),y=statSync(b,{bigint:true});
+    return x.dev===y.dev&&x.ino===y.ino;
+  }
+  if(transcriptPath&&[inputPath,opts.out&&resolve(paths.root,opts.out)].some(p=>p&&aliases(transcriptPath!,p)))
+    throw new UsageError('Transcript must be separate from input and output');
+
   // Open the datastore lazily; advise works standalone with no roadmap and records its session rows.
   const store = openStore(paths);
-  const runId = `advise-${stamp()}-${process.pid}`;
+  const runId = `advise-${stamp()}-${process.pid}-${randomUUID()}`;
   try {
     store.createRun({ id: runId, taskSet: 'default', pid: process.pid, status: 'running', branch: null });
     const runSession: AdvisorSessionRunner = async (req) => {
@@ -103,6 +120,7 @@ export async function adviseCommand(paths: Paths, config: Config, opts: AdviseCl
       const text = res.outcome.result.text || res.outcome.allText || '';
       return {
         ok: res.outcome.result.ok,
+        fixture:res.provider.name==='fake',
         text,
         costUsd: res.outcome.costUsd,
         ...(res.outcome.result.ok ? {} : { error: res.outcome.result.errorSubtype ?? 'provider session failed' }),
@@ -128,19 +146,24 @@ export async function adviseCommand(paths: Paths, config: Config, opts: AdviseCl
       atomicWriteSync(transcriptPath, transcriptLines.join('\n'));
     }
 
+    if(result.error){
+      store.updateRun(runId,{status:'halted',halt_category:result.haltCategory ?? 'advisor_unavailable',halt_reason:result.error,ended_at:nowIso(),exit_code:3});
+      log.warn('advise halted: '+result.error);
+      return 3;
+    }
     if (result.converged) {
       if (opts.out) {
         const outPath = resolve(paths.root, opts.out);
         ensureDir(dirname(outPath));
-        if (inputPath && resolve(outPath) === resolve(inputPath)) {
-          const backup = `${outPath}.bak-${stamp()}`;
+        if (inputPath && aliases(outPath,inputPath)) {
+          const backup = `${outPath}.bak-${runId}`;
           copyFileSync(outPath, backup);
           log.info(`backed up original to ${rel(paths.root, backup)}`);
         }
-        atomicWriteSync(outPath, result.draft.endsWith('\n') ? result.draft : `${result.draft}\n`);
+        atomicWriteSync(outPath, result.draft);
         log.info(`advise converged in ${result.rounds} round${result.rounds === 1 ? '' : 's'} · wrote ${rel(paths.root, outPath)} · cost $${result.totalCostUsd.toFixed(4)}`);
       } else {
-        process.stdout.write(result.draft.endsWith('\n') ? result.draft : `${result.draft}\n`);
+        process.stdout.write(result.draft);
         log.info(`advise converged in ${result.rounds} round${result.rounds === 1 ? '' : 's'} · cost $${result.totalCostUsd.toFixed(4)}`);
       }
       if (transcriptPath) log.info(`transcript: ${rel(paths.root, transcriptPath)}`);
@@ -149,7 +172,7 @@ export async function adviseCommand(paths: Paths, config: Config, opts: AdviseCl
     }
 
     // Exhausted without same-draft mutual agreement: never touch --out.
-    const dir = resolve(paths.runs, `advise-${stamp()}`);
+    const dir = resolve(paths.runs, runId);
     ensureDir(dir);
     const unresolved = resolve(dir, 'unresolved-draft.md');
     const appendix = [

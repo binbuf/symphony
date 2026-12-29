@@ -1380,3 +1380,230 @@ test('task review uses the resolved reviewer access and preserves rename paths i
   assert.match(tools.diff, /Showing 60000/);
   assert.deepEqual(prepareReviewDiff(root, tree, tree, [], 60_000, true), { ok: true, diff: '' });
 });
+
+test('blocker cannot be deferred and an independently disproved finding can reopen', async (t) => {
+  const { store, opts, base } = reviewFixture();
+  t.after(() => store.close());
+  const pass = store.createReviewPass({ ...base, sourceTaskId: 'test-task' });
+  const issue = {
+    ...base,
+    reviewPassId: pass.id,
+    severity: 'high' as const,
+    category: 'test',
+    findingKey: 'guard',
+    title: 'No guard',
+    detail: 'missing',
+    recommendation: 'fix',
+  };
+  store.upsertReviewFinding(issue);
+  assert.equal(store.resolveReviewFinding('default', 'code_review', 'guard', null, 'wont_fix'), false);
+  assert.equal(store.resolveReviewFinding('default', 'code_review', 'guard', null, 'withdrawn'), false);
+  const { document } = await import('../src/advisor/evidence.js');
+  const evidenceRefs = [document('goals', opts.goalsDoc.raw).ref];
+  const answers = [
+    { verdict: 'needs_work', summary: 'guard' },
+    {
+      version: 1,
+      findingResponses: [{ findingId: 'guard', position: 'DISPUTE', reason: 'out of scope', evidenceRefs }],
+    },
+    {
+      version: 1,
+      dispositions: [{ findingId: 'guard', action: 'withdrawn', reason: 'verified excluded scope', evidenceRefs }],
+      decision: { verdict: 'clean', summary: 'excluded', resolvedFindingKeys: ['guard'] },
+    },
+  ];
+  const result = await executeReviewPass({
+    ...opts,
+    pass,
+    runSession: async () => ({ ok: true, text: JSON.stringify(answers.shift()) }),
+  });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.pass.findings_resolved, 0);
+  assert.equal(store.listReviewFindings({})[0].status, 'withdrawn');
+  store.upsertReviewFinding({ ...issue, reviewedTreeSha: 'another' });
+  assert.equal(store.listReviewFindings({})[0].status, 'open');
+  assert.equal(store.listReviewFindings({})[0].resolved_by_task_id, null);
+});
+
+test('art reconsideration preserves delivery, evidence locations, quality floor and inspection identity', async () => {
+  const { hash, document } = await import('../src/advisor/evidence.js');
+  for (const scenario of [
+    'missing-ref',
+    'low-score',
+    'no-author-media',
+    'pass',
+    'upheld',
+    'stale-ref',
+    'downgrade',
+  ]) {
+    const { opts, store, base } = reviewFixture();
+    try {
+      const config = structuredClone(DEFAULTS);
+      config.models.author = {
+        provider: 'fake',
+        model: scenario === 'no-author-media' ? 'fixture-text' : 'fixture-media',
+      };
+      config.models.advisor = { provider: 'fake', model: 'fixture-image' };
+      config.goals.artPass.requiredModalities = ['image'];
+      const pass = store.createReviewPass({ ...base, passKind: 'art_pass' });
+      const bytes = Buffer.from('synthetic'),
+        sha256 = hash('synthetic'),
+        artifactId = 'capture';
+      const attachment = {
+        bytes,
+        sha256,
+        artifactId,
+        modality: 'image' as const,
+        mimeType: 'image/png',
+        byteLength: bytes.length,
+      };
+      const artifact = { kind: 'artifact', id: artifactId, sha256, region: 'header' };
+      const row = {
+        artifactId,
+        sha256,
+        region: 'header',
+        observation: 'unclear header label',
+        dimension: 'clarity',
+        score: 1,
+      };
+      const findingId = 'header-' + scenario;
+      const original = {
+        verdict: 'needs_work',
+        summary: 'label illegible',
+        observations: [row],
+        newFindings: [
+          {
+            findingKey: findingId,
+            severity: 'high',
+            title: 'Low contrast',
+            detail: 'text illegible',
+            recommendation: 'adjust header',
+          },
+        ],
+      };
+      const author = {
+        version: 1,
+        findingResponses: [
+          { findingId, position: 'DISPUTE', reason: 'inspect the label', evidenceRefs: [artifact] },
+        ],
+      };
+      const refs =
+        scenario === 'missing-ref'
+          ? [document('goals', opts.goalsDoc.raw).ref]
+          : scenario === 'stale-ref'
+          ? [{ ...artifact, sha256: hash('other') }]
+          : [artifact];
+      const reviewer = {
+        version: 1,
+        dispositions: [
+          {
+            findingId,
+            action: scenario === 'upheld' ? 'upheld' : 'withdrawn',
+            reason: 'rechecked label',
+            evidenceRefs: refs,
+          },
+        ],
+        decision:
+          scenario === 'upheld'
+            ? original
+            : {
+                verdict: scenario === 'downgrade' ? 'minor_only' : 'clean',
+                ...(scenario === 'downgrade'
+                  ? { newFindings: [{ ...original.newFindings[0], severity: 'low' }] }
+                  : {}),
+                summary: 'rechecked',
+                observations: [
+                  { ...row, score: scenario === 'low-score' ? 1 : 2, observation: 'header label is legible' },
+                ],
+              },
+      };
+      let calls = 0;
+      const result = await executeReviewPass({
+        ...opts,
+        config,
+        pass,
+        media: { delivery: [attachment], measures: [] },
+        runSession: async (req) => {
+          const id = scenario + ++calls;
+          assert.deepEqual(req.attachments?.[0].bytes, bytes);
+          store.createSession({
+            id,
+            runId: 'r',
+            kind: req.kind,
+            role: req.role,
+            provider: 'fake',
+            readOnly: true,
+          });
+          req.onRegistered?.(id);
+          return {
+            ok: true,
+            sessionId: id,
+            text: JSON.stringify(calls === 1 ? original : calls === 2 ? author : reviewer),
+          };
+        },
+      });
+      const inspected = store.db
+        .prepare('SELECT session_id FROM media_inspections WHERE pass_id=?')
+        .get(pass.id)?.session_id;
+      const blocked = ['missing-ref', 'low-score', 'stale-ref', 'downgrade'].includes(scenario);
+      assert.equal(result.ok, !blocked, scenario + ' ' + result.error);
+      assert.equal(calls, blocked ? 4 : scenario === 'no-author-media' ? 1 : 3);
+      assert.equal(inspected, blocked ? undefined : scenario + calls);
+      if (!blocked) assert.equal(result.blockingOpenCount, scenario === 'pass' ? 0 : 1);
+    } finally {
+      store.close();
+    }
+  }
+});
+
+test('stale final review transaction returns pending without applying the withdrawal', async (t) => {
+  const { opts, base, store } = reviewFixture();
+  t.after(() => store.close());
+  const pass = store.createReviewPass(base);
+  const { document } = await import('../src/advisor/evidence.js');
+  const evidenceRefs = [document('goals', opts.goalsDoc.raw).ref];
+  const answers = [
+    {
+      verdict: 'needs_work',
+      summary: 'blocker',
+      newFindings: [
+        { findingKey: 'f', severity: 'high', title: 'Required', detail: 'check', recommendation: 'change' },
+      ],
+    },
+    { version: 1, findingResponses: [{ findingId: 'f', position: 'DISPUTE', reason: 'excluded', evidenceRefs }] },
+    {
+      version: 1,
+      dispositions: [{ findingId: 'f', action: 'withdrawn', reason: 'confirmed', evidenceRefs }],
+      decision: { verdict: 'clean', summary: 'checked' },
+    },
+  ];
+  const tx = store.transaction.bind(store);
+  let injected = false;
+  store.transaction = (fn) => {
+    if (!injected && store.db.prepare("SELECT 1 FROM advisor_disputes WHERE phase='ready'").get()) {
+      injected = true;
+      store.upsertReviewFinding({
+        ...base,
+        reviewPassId: pass.id,
+        findingKey: 'race',
+        severity: 'critical',
+        title: 'new risk',
+        category: 'risk',
+        detail: 'race',
+        recommendation: 'fix',
+      });
+    }
+    return tx(fn);
+  };
+  const result = await executeReviewPass({
+    ...opts,
+    pass,
+    runSession: async () => ({ ok: true, text: JSON.stringify(answers.shift()) }),
+  });
+  assert.ok(injected);
+  assert.equal(result.ok, false);
+  assert.equal(result.haltCategory, 'review_unavailable');
+  assert.equal(result.pass.status, 'pending');
+  assert.equal(store.listReviewFindings({ status: 'open' })[0].finding_key, 'race');
+  assert.equal(store.listNotes({ category: 'adjudication' }).length, 0);
+});

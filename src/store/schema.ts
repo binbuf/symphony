@@ -393,6 +393,27 @@ const TASK_SELECTION_CONTEXT_SCHEMA = `
 ALTER TABLE tasks ADD COLUMN selection_context TEXT;
 `;
 
+export const ADVISOR_TASK_EPOCHS = `
+-- Keep reset generations separate so task rows in existing pilot stop receipts stay byte-stable.
+CREATE TABLE IF NOT EXISTS advisor_task_epochs (
+  task_set TEXT NOT NULL, task_id TEXT NOT NULL, generation INTEGER NOT NULL,
+  PRIMARY KEY(task_set,task_id)
+);
+CREATE TRIGGER IF NOT EXISTS advisor_task_deleted AFTER DELETE ON tasks BEGIN
+  UPDATE advisor_disputes SET phase='invalid', updated_at=CURRENT_TIMESTAMP
+    WHERE task_set=OLD.task_set AND subject=OLD.id AND gate IN ('advisor_post','pivot') AND phase IN ('active','ready');
+  INSERT INTO advisor_task_epochs VALUES(OLD.task_set,OLD.id,1)
+    ON CONFLICT(task_set,task_id) DO UPDATE SET generation=generation+1;
+END;
+CREATE TRIGGER IF NOT EXISTS advisor_task_closed AFTER UPDATE OF status ON tasks
+WHEN NEW.status IN ('accepted','superseded') AND OLD.status <> NEW.status BEGIN
+  UPDATE advisor_disputes SET phase='invalid', updated_at=CURRENT_TIMESTAMP
+    WHERE task_set=OLD.task_set AND subject=OLD.id AND gate IN ('advisor_post','pivot') AND phase IN ('active','ready');
+  INSERT INTO advisor_task_epochs VALUES(OLD.task_set,OLD.id,1)
+    ON CONFLICT(task_set,task_id) DO UPDATE SET generation=generation+1;
+END;
+`;
+
 export const MIGRATIONS: Migration[] = [
   { version: 1, name: 'core-schema', sql: CORE_SCHEMA },
   { version: 2, name: 'fts5-search', sql: FTS_SCHEMA },
@@ -572,6 +593,30 @@ CREATE TABLE media_inspections(
 ` },
   {version:17,name:'restore-project-memory',sql:`
 UPDATE knowledge_notes SET mode_scope='project' WHERE mode_scope IS NULL;
+` },
+  {version:18,name:'advisor-deliberation',sql:`
+CREATE TABLE advisor_disputes (
+  id TEXT PRIMARY KEY, task_set TEXT NOT NULL, gate TEXT NOT NULL, subject TEXT NOT NULL,
+  binding TEXT NOT NULL, original TEXT NOT NULL, stop_digest TEXT REFERENCES pilot_stops(digest),
+  phase TEXT NOT NULL CHECK(phase IN ('active','ready','applied','invalid')),
+  rebuttals INTEGER NOT NULL CHECK(rebuttals IN (0,1)), result TEXT,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX advisor_current ON advisor_disputes(task_set,gate,subject) WHERE phase IN ('active','ready');
+${ADVISOR_TASK_EPOCHS}
+CREATE TABLE advisor_turns (
+  dispute TEXT NOT NULL REFERENCES advisor_disputes(id), side TEXT NOT NULL CHECK(side IN ('author','reviewer')),
+  correction INTEGER NOT NULL CHECK(correction IN (0,1)), request_hash TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('reserved','started','completed','failed')),
+  session_id TEXT, response TEXT, PRIMARY KEY(dispute,side,correction)
+);
+CREATE TABLE advisor_finding_events (
+  dispute TEXT NOT NULL REFERENCES advisor_disputes(id), finding_key TEXT NOT NULL,
+  disposition TEXT NOT NULL, detail TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY(dispute,finding_key)
+);
+CREATE TRIGGER advisor_history_update BEFORE UPDATE ON advisor_finding_events BEGIN SELECT RAISE(ABORT,'immutable decision'); END;
+CREATE TRIGGER advisor_history_delete BEFORE DELETE ON advisor_finding_events BEGIN SELECT RAISE(ABORT,'immutable decision'); END;
 ` },
 ];
 

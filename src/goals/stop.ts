@@ -1,3 +1,6 @@
+import {adjudicate,consume,actionable,requestClaims} from '../advisor/adjudication.js';
+import {document,observations,requirements} from '../advisor/evidence.js';
+import {dueAudit} from '../pilot/stop.js';
 import { parsePilotAudit,auditInstructions } from '../pilot/audit.js';
 import { captureInputs } from '../media.js';
 import { digest } from '../pilot/evidence.js';
@@ -19,7 +22,7 @@ import type { GoalRow, ReviewPassRow, SymphonyStore, TaskRow } from '../store/in
 import type { Task } from '../tasks.js';
 import { nowIso, squash } from '../util.js';
 import { runCheck } from '../pilot/snapshot.js';
-import { runContractChecks,stageStop,recordAudit,resumeStop } from '../pilot/stop.js';
+import { runContractChecks, stageStop,recordAudit,resumeStop } from '../pilot/stop.js';
 import { buildDesignManifest, renderDesignContext } from './design.js';
 import type { GapAnalysisResponse } from './gap.js';
 import { GLOBAL_ACCEPTANCE_SCOPE_ID, loadGoalsDoc, type ParsedGoalsDoc } from './parser.js';
@@ -78,6 +81,145 @@ function trackedRepoFiles(root: string): string[] | undefined {
 
 function syntheticGateTask(id: string, title: string): Task {
   return { id, num: 0, title, phase: 'Goals', order: 0, meta: {} };
+}
+
+function stopReviewPolicies(config: Config, media?: ReturnType<typeof captureInputs>) {
+  const policy = 'review-v1:' + configRevision(config);
+  const { codeReview, artPass } = config.goals;
+  const captures = media
+    ? ':media-v1:' + digest(JSON.stringify(media.delivery.map((a) => [a.artifactId, a.sha256])))
+    : '';
+  return {
+    code_review: codeReview.enabled && codeReview.cadence !== 'off' ? policy : undefined,
+    art_pass: artPass.enabled && artPass.cadence !== 'off' ? policy + captures : undefined,
+  };
+}
+
+// Both the inline gate and recovery of an audit_due stop enter here.
+export async function decideStop(
+  ctx: SharedRunCtx,
+  runner: AdvisorSessionRunner,
+  assessment: number,
+  prompt: string,
+  target?: string,
+  policies?: ReturnType<typeof stopReviewPolicies>,
+) {
+  const { store, config, paths, taskSet: set } = ctx;
+  const w = paths.pilot;
+  const refs = w?.authorized?.().scenarios.map((s) => s.scopeId + '/' + s.scenarioId);
+  const parse = (s: string) => (refs ? parsePilotAudit(s, refs) : parseStopAuditVerdict(s));
+  const validate = (s: string) =>
+    parse(s)?.verdict ? undefined : 'Expected valid stop verdict and full scenario coverage on pilot approval';
+  const request = {
+    kind: 'goal_stop_audit' as const,
+    role: config.goals.stopAuditRole,
+    prompt,
+    taskId: 'goal_stop_audit',
+    timeoutMin: config.goals.timeoutMin,
+  };
+  const doc = loadGoalsDoc(paths.goals, { maxBytes: config.goals.maxGoalsBytes });
+  const tree = worktreeRevision(paths.root, ctx.exclude)?.tree;
+  const design = buildDesignManifest(paths, config, doc).sha256;
+  const scopes = [GLOBAL_ACCEPTANCE_SCOPE_ID, ...doc.goals.map((g) => g.id)];
+  const binding = () => ({
+    assessment,
+    target,
+    tree,
+    design,
+    goals: doc.sha256,
+    policy: [config.goals, config.verify],
+    history: ['tasks', 'review_passes', 'review_findings', 'gate_results', 'goals', 'approvals'].map((table) =>
+      digest(
+        JSON.stringify(store.db.prepare('SELECT * FROM ' + table + ' WHERE task_set=? ORDER BY rowid').all(set)),
+      ),
+    ),
+  });
+  const initial = digest(JSON.stringify(binding()));
+  const current = () =>
+    !!tree &&
+    digest(JSON.stringify(binding())) === initial &&
+    worktreeRevision(paths.root, ctx.exclude)?.tree === tree &&
+    loadGoalsDoc(paths.goals, { maxBytes: config.goals.maxGoalsBytes }).sha256 === doc.sha256 &&
+    buildDesignManifest(paths, config, doc).sha256 === design &&
+    (!w || dueAudit(w)?.digest === target);
+  // Resume uses only the captures in the verified stop snapshot.
+  function reviewPolicies() {
+    if (!policies) {
+      const due = w && config.goals.artPass.requiredModalities?.length ? dueAudit(w) : undefined;
+      policies = stopReviewPolicies(
+        config,
+        w && due ? captureInputs(w, JSON.parse(due.snapshot).input.attempts) : undefined,
+      );
+    }
+    return policies;
+  }
+  const result = await adjudicate(
+    {
+      store,
+      config,
+      set,
+      gate: 'goal_stop_audit',
+      subject: String(assessment),
+      stopDigest: target,
+      cli: ctx.cli,
+      env: ctx.env,
+      binding,
+      current,
+      manifest: () => [
+        document('goals', doc.raw),
+        document('audit-input', prompt),
+        ...requirements(doc.raw, doc.sha256, scopes.slice(1)),
+        ...observations({
+          store,
+          set,
+          tree: tree ?? '',
+          goals: doc.sha256,
+          design,
+          scopes,
+          pilot: w,
+          reviewPolicies: reviewPolicies(),
+        }),
+      ],
+      claims: (t) => actionable(t, ['NEEDS_WORK', 'NEEDS_CHANGES']),
+      validate,
+    },
+    runner,
+    request,
+    () => runControl(runner, request, validate),
+  );
+  if (!result.ok) return { result };
+  const parsed = parse(result.text)!;
+  if (!parsed.verdict) throw Error('Invalid stop audit');
+  const verdict = parsed.verdict,
+    feedback = parsed.feedback;
+  result.revalidate?.();
+  if ((w && target) || verdict !== 'APPROVED') {
+    store.transaction(() => {
+      result.revalidate?.();
+      consume(store, result.decision);
+      if (w && target) recordAudit(w, target, verdict, feedback);
+      else store.updateGapAssessment(assessment, { stop_audit_verdict: verdict, stop_audit_feedback: feedback });
+      if (verdict === 'NEEDS_WORK') {
+        store.addNote({
+          modeScope: 'goals',
+          taskSet: set,
+          category: 'stop_rejection',
+          title: 'Advisor Stop Audit rejected GOALS_MET',
+          content: feedback,
+          tags: ['advisor', 'goal_stop_audit'],
+          importance: 3,
+        });
+        store.addDecision({
+          taskSet: set,
+          kind: 'goal_stop',
+          summary: 'Advisor Stop Audit returned NEEDS_WORK',
+          rationale: squash(feedback, 500),
+          affectedTasks: doc.goals.map((g) => g.id),
+        });
+      }
+    });
+  }
+  return { result, verdict, feedback, tree, current };
 }
 
 /**
@@ -357,11 +499,12 @@ export async function runStopProtocol(opts: {
   const media=paths.pilot && config.goals.artPass.requiredModalities?.length?captureInputs(paths.pilot,attempts):undefined;
   // Run final automated reviews BEFORE requesting human approvals so any blocking review findings
   // are fixed autonomously first rather than invalidating a human sign-off afterwards.
+  const policies = stopReviewPolicies(config, media);
+  const covered: ReviewPassRow[] = [];
   const ensurePassCoverage = async (kind: 'code_review' | 'art_pass'): Promise<{ ok: boolean; halt?: { category: string; reason: string }; pass?: ReviewPassRow }> => {
     const cfg = kind === 'art_pass' ? config.goals.artPass : config.goals.codeReview;
-    const reviewPolicy = 'review-v1:' + configRevision(config)+(kind==='art_pass' && media?
-      ':media-v1:'+digest(JSON.stringify(media.delivery.map(a=>[a.artifactId,a.sha256]))):'');
-    if (!cfg.enabled || cfg.cadence === 'off') return { ok: true };
+    const reviewPolicy = policies[kind];
+    if (!reviewPolicy) return { ok: true };
 
     if (kind === 'art_pass' && !media && cfg.cadence === 'on_ui_touch') {
       const repoFiles = trackedRepoFiles(paths.root);
@@ -428,7 +571,7 @@ export async function runStopProtocol(opts: {
       designManifestSha256: designSha256,
       status: 'pending',
     });
-    const ran = await executeReviewPass({media:kind==='art_pass'?media:undefined,
+    const ran = await executeReviewPass({ctx,media:kind==='art_pass'?media:undefined,
       root: paths.root,
       store,
       config,
@@ -453,6 +596,7 @@ export async function runStopProtocol(opts: {
 
   for (const kind of ['code_review', 'art_pass'] as const) {
     const cov = await ensurePassCoverage(kind);
+    if (cov.pass) covered.push(cov.pass);
     if (!cov.ok) {
       return { outcome: 'halted', reason: cov.halt!.reason, verifyStatus, verifySummary: buildVerifySummary(), passingGatesCount, halt: cov.halt };
     }
@@ -492,10 +636,11 @@ export async function runStopProtocol(opts: {
 
   // ── Gate 4: Two-Key Advisor Stop Audit (or explicit SKIPPED_BY_CONFIG) ──────
   let stopAuditVerdict: StopProtocolResult['stopAuditVerdict'] = 'SKIPPED_BY_CONFIG';
+  let decisionId:string|undefined,revalidate:(()=>void)|undefined;
   let stopAuditFeedback = 'goals.requireAdvisorStopApproval is false (explicit single-key stop)';
 
   if (config.goals.requireAdvisorStopApproval) {
-    const reviewSummary = store.listReviewPasses({ taskSet, reviewedTreeSha: nonProtectedTreeSha })
+    const reviewSummary = covered
       .map((r) => `- ${r.pass_kind}/${r.review_scope ?? 'legacy'}: ${r.status}/${r.verdict ?? '-'} (new=${r.findings_new}, blocking=${r.blocking_open_count}) — ${r.summary ?? ''}`)
       .join('\n');
     const scorecardLines = assessment.goalStatuses.map((s) => {
@@ -506,7 +651,6 @@ export async function runStopProtocol(opts: {
     const scenarios=paths.pilot?.authorized?.().scenarios.map(s=>({
       ref:s.scopeId+'/'+s.scenarioId,action:s.action,expected:s.expected,check:s.checkId,owner:s.owner
     }));
-    const parseAudit=(text:string)=>scenarios ? parsePilotAudit(text,scenarios.map(s=>s.ref)) : parseStopAuditVerdict(text);
     const auditPrompt = [
       'You are the independent Advisor performing a strict read-only Stop Audit (`goal_stop_audit`) before Symphony accepts GOALS_MET.',
       `## GOALS.md\n${goalsDoc.raw}`,
@@ -520,6 +664,7 @@ export async function runStopProtocol(opts: {
         ? 'All repository/shell tools are disabled; rely only on the evidence above.'
         : 'Do NOT modify files. Inspect the live repository read-only to confirm claims are grounded.',
       'Assess the original criteria independently. Attempt a counterexample to the highest impact claim. Withhold approval when an automated outcome is contradicted or unknown. Name a minimal discriminating check for each gap. Only named human criteria may remain pending.',
+      requestClaims,
       scenarios ? auditInstructions+'\n'+JSON.stringify(scenarios)+'\nRuntime observations '+JSON.stringify(media?.measures ?? []) :
       'Return only JSON {"verdict":"APPROVED|NEEDS_WORK|BLOCKED","feedback":"evidence and remaining gaps"}.',
     ].join('\n\n');
@@ -529,13 +674,9 @@ export async function runStopProtocol(opts: {
         pendingApprovals.map(p=>p.scopeId+'/'+p.criterionId).join(', ') : auditPrompt;
     const target=paths.pilot ? stageStop(paths.pilot,{runId:ctx.runId,assessmentId:opts.assessmentId,tree:nonProtectedTreeSha,
       candidate:commitTreeSha,goals:goalsDoc.sha256,design:designSha256,pending:pendingApprovals,attempts,prompt}) : undefined;
-    const auditRes = await runControl(opts.runner, {
-      kind: 'goal_stop_audit',
-      role: config.goals.stopAuditRole,
-      prompt,
-      taskId: 'goal_stop_audit',
-      timeoutMin: config.goals.timeoutMin,
-    }, text => parseAudit(text)?.verdict ? undefined : 'Expected one valid stop verdict and full scenario coverage on pilot approval');
+    store.updateGapAssessment(opts.assessmentId,{verify_status:verifyStatus});
+    const audit=await decideStop(ctx, opts.runner, opts.assessmentId, prompt, target, policies);
+    const auditRes=audit.result;
     if (!auditRes.ok) {
       return {
         outcome: 'halted',
@@ -546,11 +687,11 @@ export async function runStopProtocol(opts: {
         halt: { category: auditRes.haltCategory ?? 'advisor_unavailable', reason: `Advisor stop audit unavailable: ${auditRes.error ?? 'session failed'}` },
       };
     }
-    const parsed = parseAudit(auditRes.text)!;
-    stopAuditVerdict = parsed.verdict ?? 'NEEDS_WORK';
-    stopAuditFeedback = parsed.feedback;
+    stopAuditVerdict=audit.verdict!;
+    stopAuditFeedback=audit.feedback!;
+    decisionId=auditRes.decision;
+    revalidate=auditRes.revalidate;
     if(paths.pilot && target) {
-      recordAudit(paths.pilot,target,stopAuditVerdict,stopAuditFeedback);
       if(stopAuditVerdict==='APPROVED'){
         const result=resumeStop(paths.pilot,ctx.runId)!;
         return {outcome:result.status==='done'?'approved':'blocked',reason:result.reason!,verifyStatus,
@@ -559,21 +700,6 @@ export async function runStopProtocol(opts: {
     }
 
     if (stopAuditVerdict === 'NEEDS_WORK') {
-      store.addNote({modeScope:'goals',
-        taskSet,
-        category: 'stop_rejection',
-        title: 'Advisor Stop Audit rejected GOALS_MET',
-        content: stopAuditFeedback,
-        tags: ['advisor', 'goal_stop_audit'],
-        importance: 3,
-      });
-      store.addDecision({
-        taskSet,
-        kind: 'goal_stop',
-        summary: 'Advisor Stop Audit returned NEEDS_WORK',
-        rationale: squash(stopAuditFeedback, 500),
-        affectedTasks: activeGoals.map((g) => g.id),
-      });
       addEvent(ctx, { type: 'goal_stop_rejected', level: 'warning', message: `Advisor Stop Audit rejected GOALS_MET: ${squash(stopAuditFeedback, 240)}` });
       return {
         outcome: 'continue',
@@ -617,6 +743,8 @@ export async function runStopProtocol(opts: {
   }
 
   store.transaction(() => {
+    revalidate?.();
+    consume(store,decisionId);
     store.updateRun(ctx.runId, {
       goals_approved_tree_sha: nonProtectedTreeSha,
       goals_sha256: goalsDoc.sha256,

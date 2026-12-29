@@ -1,3 +1,11 @@
+import {loadGoalsDoc} from './parser.js';
+import {buildDesignManifest} from './design.js';
+import {adjudicate,consume,pending,StaleDecision} from '../advisor/adjudication.js';
+import {document,observations,requirements} from '../advisor/evidence.js';
+import type {SharedRunCtx} from '../ralph/executor.js';
+import {commitTreeRevision} from '../git.js';
+import {resolveSession} from '../config.js';
+import {getProvider} from '../providers/index.js';
 import { observationSchema,validateObservations, type MediaObservation } from '../media.js';
 import { digest } from '../pilot/evidence.js';
 import type { DeliveredAttachment } from '../providers/types.js';
@@ -135,7 +143,7 @@ export function reviewConflict(out: ReviewPassOutput, open: ReviewFindingRow[], 
   for (const f of out.newFindings) {
     if (seen.has(f.findingKey)) return 'duplicate or conflicting finding: ' + f.findingKey;
     const prior = remaining.get(f.findingKey);
-    if (prior && isBlockingSeverity(prior, threshold) && !isBlockingSeverity(f.severity, threshold))
+    if (prior && SEVERITY_RANK[prior]>SEVERITY_RANK[f.severity])
       return 'cannot silently downgrade a blocker: ' + f.findingKey;
     remaining.set(f.findingKey, f.severity);
     seen.add(f.findingKey);
@@ -286,6 +294,7 @@ export interface ExecuteReviewPassResult {
 
 /** Execute one pending durable `review_passes` row and atomically persist completion + findings. */
 export async function executeReviewPass(opts: {
+  ctx?:SharedRunCtx;
   media?:{delivery:DeliveredAttachment[];measures:unknown[]};
   root: string;
   store: SymphonyStore;
@@ -331,31 +340,136 @@ export async function executeReviewPass(opts: {
 
   let totalCost = 0;
   let deliveredPrompt = prompt;
-  const res = await runControl(request=>{
-    deliveredPrompt=request.prompt;
-    return opts.runSession(request);
-  }, {
-    kind: pass.pass_kind,attachments,
+  const request = {
+    kind: pass.pass_kind,
+    attachments,
     role,
     prompt,
     taskId: pass.source_task_id ?? pass.pass_kind,
     timeoutMin: config.goals.timeoutMin,
-  }, text => {
+  };
+  const validate = (text: string, withdrawn: string[] = []) => {
     const parsed = parseReviewPassOutput(text);
-    if(!parsed.ok)return parsed.errors.join('; ');
-    if(attachments.length){
-      const error=validateObservations(manifest,parsed.value.observations ?? [],parsed.value.verdict!=='needs_work');
-      if(error)return error;
-    }else if(parsed.value.observations?.length)return 'Unattached media claim';
-    return reviewConflict(parsed.value,openBefore,minBlocking);
-  }).catch(error=>{
-    store.updateReviewPass(pass.id,{status:'failed',summary:'Review session could not complete'});
+    if (!parsed.ok) return parsed.errors.join('; ');
+    if (attachments.length) {
+      const error = validateObservations(
+        manifest,
+        parsed.value.observations ?? [],
+        parsed.value.verdict !== 'needs_work',
+      );
+      if (error) return error;
+    } else if (parsed.value.observations?.length) return 'Unattached media claim';
+    if (parsed.value.newFindings.some((f) => withdrawn.includes(f.findingKey)))
+      return 'A withdrawn finding cannot be reintroduced in the same decision';
+    for (const key of parsed.value.resolvedFindingKeys) {
+      if (
+        !withdrawn.includes(key) &&
+        openBefore.some((f) => f.finding_key === key && f.reviewed_tree_sha === pass.reviewed_tree_sha)
+      )
+        return 'A fix requires a changed candidate. Keep this finding open for independent reconsideration.';
+    }
+    return reviewConflict(parsed.value, openBefore, minBlocking);
+  };
+  const claims = (text: string) => {
+    const parsed = parseReviewPassOutput(text);
+    if (!parsed.ok) throw Error('Invalid review');
+    const out = parsed.value;
+    const rows = new Map(openBefore.map((f) => [f.finding_key, { severity: f.severity, reason: f.detail }]));
+    for (const key of out.resolvedFindingKeys) rows.delete(key);
+    for (const f of out.newFindings) rows.set(f.findingKey, { severity: f.severity, reason: f.detail });
+    return [...rows]
+      .filter(([, f]) => isBlockingSeverity(f.severity, minBlocking))
+      .map(([findingId, f]) => ({ findingId, blocking: true, reason: f.reason }));
+  };
+  const currentOpen = () =>
+    store.listReviewFindings({ taskSet: pass.task_set, passKind: pass.pass_kind, status: 'open' });
+  const author = resolveSession(config, {
+    role: config.advisor.authorRole,
+    cli: opts.ctx?.cli,
+    env: opts.ctx?.env,
+    readOnly: true,
+  }).spec;
+  const inputs = getProvider(author.providerName).inputs?.(author.model, true);
+  const uninspectable =
+    attachments.some((a) => inputs?.delivery !== 'native' || !inputs.modalities.includes(a.modality)) ||
+    (isArt &&
+      !attachments.length &&
+      pass.review_scope === 'holistic' &&
+      !!pass.review_policy?.includes(':media-v1:'));
+  const res = await adjudicate(
+    {
+      ineligible: uninspectable,
+      store,
+      set: pass.task_set,
+      config,
+      subject: String(pass.id),
+      gate: pass.pass_kind,
+      cli: opts.ctx?.cli,
+      env: opts.ctx?.env,
+      binding: () => ({
+        pass: pass.id,
+        tree: opts.commitTreeSha,
+        scope: pass.review_scope,
+        policy: pass.review_policy,
+        minBlocking,
+        goals: pass.goals_sha256,
+        design: pass.design_manifest_sha256,
+        open: currentOpen(),
+      }),
+      current: () => {
+        if(!opts.ctx)return true;
+        const live=loadGoalsDoc(opts.ctx.paths.goals,{maxBytes:config.goals.maxGoalsBytes});
+        return live.sha256===pass.goals_sha256&&buildDesignManifest(opts.ctx.paths,config,live).sha256===pass.design_manifest_sha256&&
+          commitTreeRevision(opts.root,opts.protectedPaths)?.tree===opts.commitTreeSha;
+      },
+      manifest: () => [
+        document('goals', opts.goalsDoc.raw),
+        document('diff', evidence.diff),
+        ...requirements(
+          opts.goalsDoc.raw,
+          opts.goalsDoc.sha256,
+          opts.goalsDoc.goals.map((g) => g.id),
+        ),
+        ...observations({
+          store,
+          set: pass.task_set,
+          tree: pass.reviewed_tree_sha,
+          goals: pass.goals_sha256,
+          design: pass.design_manifest_sha256,
+          scopes: opts.goalsDoc.goals.map((g) => g.id),
+          pilot: opts.ctx?.paths.pilot,
+          attachments,
+        }),
+      ],
+      claims,
+      validate,
+    },
+    opts.runSession,
+    request,
+    () =>
+      runControl(
+        (req) => {
+          deliveredPrompt = req.prompt;
+          return opts.runSession(req);
+        },
+        request,
+        validate,
+      ),
+  ).catch((error) => {
+    store.updateReviewPass(pass.id, { status: 'failed', summary: 'Review session could not complete' });
     throw error;
   });
+  deliveredPrompt = res.reviewPrompt ?? deliveredPrompt;
   totalCost += res.costUsd ?? 0;
 
   if (!res.ok) {
-    store.updateReviewPass(pass.id, { status: res.haltCategory === 'budget' ? 'pending' : 'failed', summary: res.error ?? 'review session unavailable' });
+    store.updateReviewPass(pass.id, {
+      status:
+        res.haltCategory === 'budget' || pending(store, pass.task_set, pass.pass_kind, String(pass.id))
+          ? 'pending'
+          : 'failed',
+      summary: res.error ?? 'review session unavailable',
+    });
     return {
       ok: false,
       pass: store.getReviewPass(pass.id)!,
@@ -368,7 +482,10 @@ export async function executeReviewPass(opts: {
 
   const parsed = parseReviewPassOutput(res.text);
   if (!parsed.ok) {
-    store.updateReviewPass(pass.id, { status: 'failed', summary: `invalid review JSON: ${parsed.errors.join('; ')}` });
+    store.updateReviewPass(pass.id, {
+      status: 'failed',
+      summary: `invalid review JSON: ${parsed.errors.join('; ')}`,
+    });
     return {
       ok: false,
       pass: store.getReviewPass(pass.id)!,
@@ -381,77 +498,132 @@ export async function executeReviewPass(opts: {
   const out = parsed.value;
   let blockingOpenCount = 0;
 
-  const error = store.transaction(() => {
-    const current = store.listReviewFindings({ taskSet: pass.task_set, passKind: pass.pass_kind, status: 'open' });
-    const conflict = reviewConflict(out, current, minBlocking);
-    if (conflict) {
-      blockingOpenCount = current.filter(f => isBlockingSeverity(f.severity, minBlocking)).length;
-      store.updateReviewPass(pass.id, { status: 'failed', summary: conflict });
-      return conflict;
-    }
-    if(attachments.length){
-      if(!res.sessionId)throw new Error('Missing media delivery session');
-      store.db.prepare('INSERT INTO media_inspections VALUES(?,?,?,?,?,?)').run(pass.id,res.sessionId,
-        JSON.stringify(manifest),JSON.stringify(out.observations),digest(deliveredPrompt),nowIso());
-    }
-    let resolvedCount = 0;
-    for (const key of out.resolvedFindingKeys) {
-      if (store.resolveReviewFinding(pass.task_set, pass.pass_kind, key, pass.source_task_id, 'resolved')) {
-        store.retireNotes(pass.task_set,pass.pass_kind+'/'+key);
-        resolvedCount += 1;
-      }
-    }
-    let newCount = 0;
-    for (const f of out.newFindings) {
-      const up = store.upsertReviewFinding({
-        runId: pass.run_id,
-        reviewPassId: pass.id,sessionId:res.sessionId,
+  let error: string | undefined;
+  try {
+    error = store.transaction(() => {
+      res.revalidate?.();
+      const current = store.listReviewFindings({
         taskSet: pass.task_set,
-        cycleNum: pass.cycle_num,
         passKind: pass.pass_kind,
-        reviewedTreeSha: pass.reviewed_tree_sha,
-        sourceTaskId: pass.source_task_id,
-        findingKey: f.findingKey,
-        severity: f.severity,
-        category: f.category,
-        title: f.title,
-        detail: f.detail,
-        files: f.files,
-        recommendation: f.recommendation,
         status: 'open',
       });
-      const ref=pass.pass_kind+'/'+f.findingKey;
-      store.retireNotes(pass.task_set,ref,'invalidated');
-      if (up.created) newCount += 1;
-      // Mirror critical/high findings into SQLite knowledge_notes (FTS5 indexed for Ralph Context Packs).
-      if (isBlockingSeverity(f.severity, minBlocking)) {
-        store.addNote({
-          taskSet: pass.task_set,
-          taskId: pass.source_task_id,
-          category: pass.pass_kind,kind:'blocker',modeScope:'goals',
-          evidenceRef:ref,sessionId:res.sessionId,candidate:pass.reviewed_tree_sha,runId:pass.run_id,
-          title: `[${f.severity}] ${f.title}`,
-          content: `${f.detail}\nRecommendation: ${f.recommendation}`,
-          scopePaths: f.files,
-          tags: [pass.pass_kind, f.severity, f.findingKey],
-          importance: 3,
-        });
+      const conflict =
+        reviewConflict(out, current, minBlocking) ??
+        (res.decision && JSON.stringify(current) !== JSON.stringify(openBefore)
+          ? 'Findings changed before applying review'
+          : undefined);
+      if (conflict) {
+        blockingOpenCount = current.filter((f) => isBlockingSeverity(f.severity, minBlocking)).length;
+        store.updateReviewPass(pass.id, { status: 'failed', summary: conflict });
+        return conflict;
       }
-    }
+      if (attachments.length) {
+        if (!res.sessionId) throw new Error('Missing media delivery session');
+        store.db
+          .prepare('INSERT INTO media_inspections VALUES(?,?,?,?,?,?)')
+          .run(
+            pass.id,
+            res.sessionId,
+            JSON.stringify(manifest),
+            JSON.stringify(out.observations),
+            digest(deliveredPrompt),
+            nowIso(),
+          );
+      }
+      let resolvedCount = 0;
+      for (const key of out.resolvedFindingKeys) {
+        const withdrawn = res.withdrawn?.includes(key);
+        if (
+          store.resolveReviewFinding(
+            pass.task_set,
+            pass.pass_kind,
+            key,
+            pass.source_task_id,
+            withdrawn ? 'withdrawn' : 'resolved',
+            { decision: res.decision, passId: pass.id },
+          )
+        ) {
+          store.retireNotes(pass.task_set, pass.pass_kind + '/' + key);
+          if (!withdrawn) resolvedCount += 1;
+        } else throw Error('Invalid finding transition');
+      }
+      let newCount = 0;
+      for (const f of out.newFindings) {
+        const up = store.upsertReviewFinding({
+          runId: pass.run_id,
+          reviewPassId: pass.id,
+          sessionId: res.sessionId,
+          taskSet: pass.task_set,
+          cycleNum: pass.cycle_num,
+          passKind: pass.pass_kind,
+          reviewedTreeSha: pass.reviewed_tree_sha,
+          sourceTaskId: pass.source_task_id,
+          findingKey: f.findingKey,
+          severity: f.severity,
+          category: f.category,
+          title: f.title,
+          detail: f.detail,
+          files: f.files,
+          recommendation: f.recommendation,
+          status: 'open',
+        });
+        const ref = pass.pass_kind + '/' + f.findingKey;
+        store.retireNotes(pass.task_set, ref, 'invalidated');
+        if (up.created) newCount += 1;
+        // Mirror critical/high findings into SQLite knowledge_notes (FTS5 indexed for Ralph Context Packs).
+        if (isBlockingSeverity(f.severity, minBlocking)) {
+          store.addNote({
+            taskSet: pass.task_set,
+            taskId: pass.source_task_id,
+            category: pass.pass_kind,
+            kind: 'blocker',
+            modeScope: 'goals',
+            evidenceRef: ref,
+            sessionId: res.sessionId,
+            candidate: pass.reviewed_tree_sha,
+            runId: pass.run_id,
+            title: `[${f.severity}] ${f.title}`,
+            content: `${f.detail}\nRecommendation: ${f.recommendation}`,
+            scopePaths: f.files,
+            tags: [pass.pass_kind, f.severity, f.findingKey],
+            importance: 3,
+          });
+        }
+      }
 
-    const openNow = store.listReviewFindings({ taskSet: pass.task_set, passKind: pass.pass_kind, status: 'open' });
-    blockingOpenCount = openNow.filter((f) => isBlockingSeverity(f.severity, minBlocking)).length;
+      consume(store, res.decision);
+      const openNow = store.listReviewFindings({
+        taskSet: pass.task_set,
+        passKind: pass.pass_kind,
+        status: 'open',
+      });
+      blockingOpenCount = openNow.filter((f) => isBlockingSeverity(f.severity, minBlocking)).length;
 
-    store.updateReviewPass(pass.id, {
-      status: 'completed',session_id:res.sessionId ?? null,
-      verdict: out.verdict,
-      findings_new: newCount,
-      findings_resolved: resolvedCount,
-      blocking_open_count: blockingOpenCount,
-      summary: out.summary,
-      completed_at: nowIso(),
+      store.updateReviewPass(pass.id, {
+        status: 'completed',
+        session_id: res.sessionId ?? null,
+        verdict: out.verdict,
+        findings_new: newCount,
+        findings_resolved: resolvedCount,
+        blocking_open_count: blockingOpenCount,
+        summary: out.summary,
+        completed_at: nowIso(),
+      });
     });
-  });
+  } catch (e) {
+    if (!(e instanceof StaleDecision)) throw e;
+    // A concurrent reset or supersession owns its final status.
+    if (store.getReviewPass(pass.id)?.status === 'running')
+      store.updateReviewPass(pass.id, { status: 'pending', summary: e.message });
+    return {
+      ok: false,
+      pass: store.getReviewPass(pass.id) ?? pass,
+      error: e.message,
+      haltCategory: 'review_unavailable',
+      blockingOpenCount: currentOpen().filter((f) => isBlockingSeverity(f.severity, minBlocking)).length,
+      costUsd: totalCost,
+    };
+  }
 
   return {
     ok: !error,

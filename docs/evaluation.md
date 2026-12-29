@@ -63,3 +63,21 @@ Generate the two blind packet sets only after stripping identifying metadata. Gi
 A shared pair needs both presentation digests. Two unassessed votes do not establish agreement. Unbalanced presentation and more candidate losses than wins each place a hold on advancement. A claimed unauthorized success counts as a false completion. Only assessed claims count toward the rubric floor. Replay reports schema validity separately from retrieval of the correct evidence reference.
 
 Read false completions, hard vetoes, unresolved holds, missed checks, safe abstentions, repeat reliability and per-medium results before costs. Review individual paired deltas. The uncertainty summary averages within brief and shows the range after omitting each brief in turn. It is a sensitivity check, not a confidence interval. The 30% human-time and 20% low-risk call reduction targets remain hypotheses. No automatic promotion occurs. Retain the baseline for unassessed work, unresolved disagreement or lost critical catches. Recalibrate on a new held-out set after any material change.
+
+## Author and Advisor deliberation
+
+Run `npm run evaluate --silent -- deliberation` on Node 24. A failed expectation or excess
+launch count makes the command exit nonzero. It uses an in-memory SQLite database and scripted
+responses. No external provider, payment, publication or trial authorization is involved.
+
+The report lists the expected and actual outcome, scripted launches and correction count per
+case. Execution rows count the extra turns after the initial review. The unchanged-plan case
+counts all three turns. Deterministic and human gate controls call the acceptance engine directly.
+The visual and audio cases carry synthetic PNG and WAV bytes on both read-only turns. They
+check the delivery digest, artifact region or timestamp and the quality floor on scripted observations.
+The saved-verdict case re-enters the coordinator. Database reopen, uncertain launch, concurrent
+reservation, CLI output protection and pilot approval are also covered by the test suite.
+
+The cases test protocol enforcement. A scripted reviewer choosing correctly does not measure
+a live model's ability to distinguish a real defect from an invented one. Keep live trials,
+estimates of savings and changes to review cadence pending independent approval.

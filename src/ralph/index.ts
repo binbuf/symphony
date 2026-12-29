@@ -120,6 +120,11 @@ export function loadAndSyncTasks(ctx: Pick<RoadmapCtx, 'paths' | 'store' | 'task
     for(const t of tasks){
       const previous=store.getTask(t.id,taskSet)!;
       if(changed.has(t.id)){
+        if (store.db.prepare(`SELECT 1 FROM advisor_disputes WHERE task_set=? AND subject=?
+            AND gate IN ('advisor_post','pivot') AND phase IN ('active','ready')`).get(taskSet,t.id))
+          throw new UsageError('Roadmap conflict. Reconcile the pending review for '+t.id+' before changing the task.',4);
+        store.db.prepare(`INSERT INTO advisor_task_epochs (task_set,task_id,generation) VALUES(?,?,1)
+          ON CONFLICT(task_set,task_id) DO UPDATE SET generation=generation+1`).run(taskSet,t.id);
         if(!['pending','done','accepted','failed','blocked'].includes(previous.status) ||
           store.listTasks(taskSet).some(c=>c.parent_id===t.id && !['done','accepted','superseded'].includes(c.status)))
           throw new UsageError('Roadmap conflict. Reconcile active work on '+t.id,4);
@@ -212,7 +217,13 @@ export async function runRalphLoop(opts: RalphRunOptions): Promise<RalphRunResul
 
   for (;;) {
     const orderedTasks = currentTopoOrder(ctx);
-    const candidates = orderedTasks.filter((t) => eligibleIds.has(t.id) && !handled.has(t.id));
+    const held = ctx.store.db.prepare(`
+      SELECT d.subject FROM advisor_disputes d
+      JOIN tasks t ON t.task_set=d.task_set AND t.id=d.subject
+      WHERE d.task_set=? AND t.mode_scope='roadmap' AND d.gate IN ('pivot','advisor_post')
+        AND d.phase IN ('active','ready') ORDER BY d.rowid LIMIT 1`).get(ctx.taskSet);
+    const candidates = orderedTasks.filter((t) => eligibleIds.has(t.id) && !handled.has(t.id) && (!held||held.subject===t.id));
+    if(held&&!candidates.length)return {exitCode:2,status:'error',processed:budgetState.processed,reason:'Resume pending review for '+held.subject+' first'};
     if (!candidates.length) break;
     let task: Task | undefined;
     const waiting: Array<{ task: Task; unmet: string[] }> = [];

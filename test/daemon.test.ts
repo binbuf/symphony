@@ -259,3 +259,36 @@ test('orphan fixture uses a stable absent PID and reconciliation is idempotent',
     assert.deepEqual(await reconcileOrphans(store, paths, DEFAULTS), { sessionsInterrupted: 0, tasksReset: 0, worktreesRecovered: 0 });
   } finally { store.close(); }
 });
+
+test('terminal dead owner between sessions cannot strand a running review or reset a live one', async (t) => {
+  const paths = resolvePaths(tempDir('terminal-review-'));
+  const store = openStore(paths);
+  t.after(() => store.close());
+  const passes = ['dead', 'live'].map((id) => {
+    store.createRun({
+      id,
+      pid: id === 'live' ? process.pid : deadPid(),
+      status: id === 'live' ? 'running' : 'error',
+    });
+    return store.createReviewPass({
+      runId: id,
+      cycleNum: 1,
+      passKind: 'code_review',
+      reviewedTreeSha: id,
+      goalsSha256: 'g',
+      designManifestSha256: 'd',
+      triggerReason: 'before_stop',
+      status: 'running',
+    });
+  });
+  store.db
+    .prepare(
+      "INSERT INTO advisor_disputes(id,task_set,gate,subject,binding,original,phase,rebuttals) VALUES('live','default','code_review',?,'b','{}','active',1)",
+    )
+    .run(String(passes[1].id));
+  await reconcileOrphans(store, paths, DEFAULTS);
+  assert.deepEqual(
+    passes.map((p) => store.getReviewPass(p.id)?.status),
+    ['pending', 'running'],
+  );
+});
