@@ -217,13 +217,14 @@ function finishChecks(i: DoctorInput, mode: 'goals' | 'roadmap', checks: Check[]
       const reviewer=resolveSession(config,{role:config.goals.artPass.role,cli:i.cli}).spec;
       const artist=resolveSession(config,{assignedRole:'art',cli:i.cli}).spec;
       requireInputs(getProvider(reviewer.providerName),reviewer.model,required,true);
-      if(required.includes('pdf'))throw new Error('No PDF capture adapter in the confirmation pilot');
-      if(!(['image','audio','video'] as const).every(m=>required.includes(m)))
+      const standard=config.execution.profile==='standard' && !!config.goals.artPass.captureManifest;
+      if(!standard && required.includes('pdf'))throw new Error('No PDF capture adapter in the confirmation pilot');
+      if(!standard && !(['image','audio','video'] as const).every(m=>required.includes(m)))
         throw new Error('Confirmation requires image, audio and video together');
       if(artist.providerName===reviewer.providerName && reviewer.model===artist.model)throw new Error('Independent media reviewer required');
-      if(config.execution.profile!=='trusted_local'||!config.goals.artPass.enabled||config.goals.artPass.cadence==='off')
+      if((!standard && config.execution.profile!=='trusted_local')||!config.goals.artPass.enabled||config.goals.artPass.cadence==='off')
         throw new Error('Required media needs the trusted_local capture adapter and active review');
-      add('media','ok','Fixture-only media delivery for '+required.join(', '));
+      add('media','ok',(standard?'Capture manifest review for ':'Fixture-only media delivery for ')+required.join(', '));
     }catch(e){add('media','fail',(e as Error).message);}
   }
   if (mode === 'goals' && !required.length && config.goals.artPass.enabled && config.goals.artPass.cadence !== 'off') {

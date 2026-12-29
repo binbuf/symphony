@@ -373,7 +373,7 @@ export function App(props: AppProps): React.ReactElement {
               <Text bold>Open Findings ({openFindings.length}):</Text>
               {openFindings.slice(0, 6).map((f) => (
                 <Text key={f.id} color={f.severity === 'critical' || f.severity === 'high' ? 'red' : 'yellow'}>
-                  {'  '}[{f.severity}] {f.pass_kind} {f.finding_key}: {squash(f.title, 70)}
+                  {'  '}[{f.classification==='subjective_judgment'?'owner review':f.severity}] {f.pass_kind} {f.finding_key}: {squash(f.title, 70)}
                 </Text>
               ))}
             </Box>

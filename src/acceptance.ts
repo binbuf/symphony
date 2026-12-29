@@ -591,7 +591,7 @@ export function criterionEvidenceHash(
   criterion: AcceptanceCriterion,
   results: readonly GateResult[],
   revisionTree: string,
-  reqHashes?: { goalsSha256?: string; designManifestSha256?: string },
+  reqHashes?: { goalsSha256?: string; designManifestSha256?: string; captureHash?:string },
 ): string {
   // Keep only the latest matching evaluation per non-human gate kind (in results order, oldest -> newest),
   // matching `decideAcceptance`. Historical rows from repeated stop evaluations or older requirement
@@ -615,6 +615,7 @@ export function criterionEvidenceHash(
     .update(JSON.stringify({
       version: 2,
       criterion,
+      captureHash:reqHashes?.captureHash,
       revision: revisionTree,
       ...(reqHashes?.goalsSha256 !== undefined ? { goalsSha256: reqHashes.goalsSha256 } : {}),
       ...(reqHashes?.designManifestSha256 !== undefined ? { designManifestSha256: reqHashes.designManifestSha256 } : {}),
@@ -725,6 +726,7 @@ export function decideAcceptance(spec: AcceptanceSpec, results: readonly GateRes
 }
 
 export interface EvaluateAcceptanceOptions {
+  captureHash?:string;
   signal?: AbortSignal;
   paths: Paths;
   task: Task;
@@ -1029,7 +1031,7 @@ async function runVisualGate(o: EvaluateAcceptanceOptions, gate: AcceptanceGateS
 function runHumanGate(o: EvaluateAcceptanceOptions, criterion: AcceptanceCriterion, gate: AcceptanceGateSpec, results: readonly GateResult[]): GateOutcome {
   const revision = o.revision.tree;
   const reqHashes = (o.goalsSha256 !== undefined || o.designManifestSha256 !== undefined)
-    ? { goalsSha256: o.goalsSha256, designManifestSha256: o.designManifestSha256 }
+    ? { goalsSha256: o.goalsSha256, designManifestSha256: o.designManifestSha256, captureHash:o.captureHash }
     : undefined;
   const evidenceHash = criterionEvidenceHash(criterion, results, revision, reqHashes);
   const approvals = readApprovals(o.paths, o.task.id, { store: o.store, taskSet: o.taskSet });

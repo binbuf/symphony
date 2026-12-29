@@ -1,3 +1,4 @@
+import {readHandoff,controllerContract,executionPlan} from '../goals/continuity.js';
 import {actionable,adjudicate,consume,pending,requestClaims,StaleDecision} from '../advisor/adjudication.js';
 import {pivot as pivotSchema} from './boundary.js';
 import { document, observations, sourceEvidence } from '../advisor/evidence.js';
@@ -1537,8 +1538,22 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
     addEvent(ctx, { taskId: task.id, type: 'status', message: `task ${task.id} started (${task.title})` });
   }
 
-  const body = taskBody(ctx, task);
+  let body = taskBody(ctx, task);
+  const handoff = ctx.modeScope==='goals' ? readHandoff(ctx.store,row) : undefined;
+  const draft = handoff?.selected.specMarkdown ?? body;
+  const contractSteering=handoff ? [...handoff.steering,
+    ...ctx.store.pendingSteering(ctx.taskSet).filter(s=>!handoff.steering.some(h=>h.id===s.id) &&
+      (s.task_id===task.id||s.task_id==='__global__'||row.goalIds.includes(s.task_id)))
+      .map(({id,task_id,note,duration})=>({id,task_id,note,duration}))] : [];
+  const contract=handoff && controllerContract({...handoff,steering:contractSteering});
   const runner = makeRunner(ctx);
+  const journalFor=(id:string)=>({
+    store:ctx.store,
+    basis:JSON.stringify([ctx.taskSet,id,row.created_at,baseSha,row.planning_goals_sha256,
+      row.planning_design_sha256,ctx.cli,worktreeRevision(ctx.paths.root,ctx.exclude)?.tree,
+      ctx.store.pendingSteering(ctx.taskSet).map(s=>s.id)]),
+    report:(round:number,n:number)=>liveProgress.get(ctx.paths)?.review(id,'Proposal',n?'changes requested':'clear',n,round)
+  });
   const preMode = resolveEffectivePreReviewMode(ctx.config, ctx.modeScope, opts.preReviewMode);
 
   // Advisor pre-execution review (skipped when resuming post-review or preReviewMode === 'off').
@@ -1547,7 +1562,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
     const preReviewCeiling = checkRunCeilings(ctx, task.id);
     if (preReviewCeiling) return { kind: 'halted', halt: preReviewCeiling };
     ctx.store.updateTask(task.id, ctx.taskSet, { status: 'advising' });
-    const contextPack = buildContextPack({modeScope:ctx.modeScope,criteria:row.goalIds,
+    const contextPack = buildContextPack({modeScope:ctx.modeScope,criteria:row.goalIds,separateContract:!!contract,
       store: ctx.store,
       taskSet: ctx.taskSet,
       taskId: task.id,
@@ -1558,15 +1573,19 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
       ...(ctx.config.context.repoMap ? { repoMap: buildRepoMap(ctx.paths.root) } : {}),
     });
     const pre: PreReviewResult = await runAdvisorPreReview({
+      journal:journalFor(task.id),
           manifest:[document('task',body),...sourceEvidence(ctx.paths.root,baseSha,body.match(/[\w./-]+\.[a-zA-Z0-9]{1,8}/g)??[])],
       config: ctx.config,
       runSession: runner,
       taskId: task.id,
-      taskSpec: body || `${task.id} — ${task.title}`,
+      taskSpec: handoff ? contract! + '\nAdvisory planning data: ' +
+        JSON.stringify({checks:opts.suggestedChecks,approach:handoff.selected.approach,
+          hypothesis:handoff.selected.hypothesis,disproof:handoff.selected.disproof}) +
+        (preMode==='full'?'\nInitial proposal:\n'+draft:'') : body || `${task.id} — ${task.title}`,
       contextPack,
       goal: ctx.goal,
       mode: preMode,
-      ...(preMode === 'advisor_only' ? { initialDraft: body || `${task.id} — ${task.title}` } : {}),
+      ...(preMode === 'advisor_only' ? { initialDraft: draft || `${task.id} — ${task.title}` } : {}),
       evaluateTaskSelection: ctx.modeScope === 'goals',
       ...(opts.selectionContext ? { selectionContext: opts.selectionContext } : {}),
     });
@@ -1577,6 +1596,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
       if (ctx.config.advisor.onPreExhausted === 'block') {
         ctx.store.updateTask(task.id, ctx.taskSet, { status: 'blocked', summary: `Advisor pre-review exhausted after ${pre.rounds} round(s): ${squash(pre.advisorFeedback, 300)}` });
         addEvent(ctx, { taskId: task.id, type: 'blocked', level: 'error', message: `task ${task.id} blocked: advisor pre-review exhausted (onPreExhausted=block)` });
+        if(ctx.modeScope==='goals')return {kind:'paused',summary:'Human review needed for '+task.id+' proposal. Inspect findings, steer and resume with --retry.'};
         return { kind: 'blocked', summary: 'advisor pre-review exhausted' };
       }
       ctx.store.addDecision({
@@ -1604,6 +1624,13 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
   }
 
   row = ctx.store.getTask(task.id, ctx.taskSet)!;
+  const approved = handoff && row.implementation_plan ? executionPlan(row.implementation_plan) : undefined;
+  if(handoff && approved !== undefined){
+    if(!approved)throw new UsageError('Empty reviewed plan for '+task.id,4);
+    body=contract!;
+    ctx.taskBodies.set(task.id,body+'\n\nApproved plan:\n'+approved);
+  }
+  if(contract && !approved)body=draft+'\n\n'+contract;
   const repairBudget = { remaining: ctx.config.verify.repairAttempts };
   let sessionCount = 0;
   const reserve = () => {
@@ -1657,7 +1684,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
       let selection = selectReadySubtasks(ctx, task.id);
       if (!selection.pending.length && ['done', 'accepted'].includes(freshTaskRow.status)) { readyForReview = true; break; }
 
-      const contextPack = buildContextPack({modeScope:ctx.modeScope,criteria:row.goalIds,
+      const contextPack = buildContextPack({modeScope:ctx.modeScope,criteria:row.goalIds,separateContract:!!contract,
         store: ctx.store,
         taskSet: ctx.taskSet,
         taskId: task.id,
@@ -1672,7 +1699,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
       const managerRole = ctx.config.ralph.managerRole;
       let boundary: BoundaryResponse = { subtasks: [], notes: [], sliceComplete: false, raw: '' };
       if (ctx.config.ralph.enabled) {
-        const parentPlan = freshTaskRow.implementation_plan ?? undefined;
+        const parentPlan = approved ?? freshTaskRow.implementation_plan ?? undefined;
         const subtaskPlans = selection.pending
           .filter((s) => s.implementation_plan)
           .map((s) => ({ id: s.id, plan: s.implementation_plan! }));
@@ -1744,9 +1771,10 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
         item.assigned_role = 'escalation';
         ctx.store.updateTask(item.id, ctx.taskSet, { assigned_role: 'escalation' });
       }
-      const parentPlan = freshTaskRow.implementation_plan ?? undefined;
+      const parentPlan = approved ?? freshTaskRow.implementation_plan ?? undefined;
       if (preMode !== 'off' && ctx.config.advisor.granularity === 'subtask' && item.id !== task.id && !item.implementation_plan) {
         const pre = await runAdvisorPreReview({
+          journal:journalFor(item.id),
           manifest:[document('task',body),...sourceEvidence(ctx.paths.root,baseSha,body.match(/[\w./-]+\.[a-zA-Z0-9]{1,8}/g)??[])],
           config: ctx.config,
           runSession: runner,
@@ -1760,6 +1788,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
         }
         if (!pre.approved && ctx.config.advisor.onPreExhausted === 'block') {
           ctx.store.updateTask(item.id, ctx.taskSet, { status: 'blocked', summary: 'Advisor subtask pre-review exhausted' });
+          if(ctx.modeScope==='goals')return {kind:'paused',summary:'Human review needed for '+item.id+' proposal. Inspect and steer before resuming.'};
           return { kind: 'blocked', summary: 'advisor subtask pre-review exhausted' };
         }
         if (pre.approved) {
@@ -1785,7 +1814,8 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
       liveProgress.get(ctx.paths)?.milestone(item.id, 'Working');
       const steering = [...ctx.store.pendingSteering(ctx.taskSet,task.id),
         ...(ctx.modeScope==='roadmap'?ctx.store.pendingSteering(ctx.taskSet,'__global__'):[])];
-      const steeringText = steering.map((s) => `${s.author ? `${s.author}: ` : ''}${s.note}`).join('\n');
+      const steeringText = steering.filter(s=>!contractSteering.some(h=>h.id===s.id))
+        .map((s) => `${s.author ? `${s.author}: ` : ''}${s.note}`).join('\n');
       const itemPlan = item.id === task.id ? undefined : (ctx.store.getTask(item.id, ctx.taskSet)?.implementation_plan ?? undefined);
       const extraHints: string[] = [];
       if (item.id !== task.id) {
@@ -1794,7 +1824,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
       if (ctx.protectedPaths.length) {
         extraHints.push(`Do NOT modify protected human-authored planning documents: ${ctx.protectedPaths.join(', ')}.`);
       }
-      if (opts.suggestedChecks?.length) {
+      if (opts.suggestedChecks?.length && (!approved || approved===draft.trimEnd())) {
         extraHints.push(`Suggested checks to run inside your session:\n${opts.suggestedChecks.map((c) => `- ${c}`).join('\n')}`);
       }
       const executionSpec = resolveSession(ctx.config, {
@@ -2216,7 +2246,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
         runSession: runner,
         taskId: task.id,
         taskSpec: body || `${task.id} — ${task.title}`,
-        plan: current.implementation_plan ?? '',
+        plan: approved ?? current.implementation_plan ?? '',
         diff: evidence.diff,
         candidateTree: candidate.tree,
         baseSha,
@@ -2294,6 +2324,10 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
         task.id,
       );
       checkInterruption(ctx.signal);
+      let blockers:string[]=[];
+      try{blockers=actionable(post.raw,['NEEDS_CHANGES']).map(f=>f.findingId);}
+      catch{/* An unstructured rejection never earns an extended budget. */}
+      liveProgress.get(ctx.paths)?.review(task.id,'Post-review',post.verdict??'unavailable',blockers.length);
       if (post.verdict === 'APPROVED') {
         ctx.store.transaction(() => {
           post.revalidate?.();
@@ -2355,8 +2389,19 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
             ctx.store.updateTask(task.id, ctx.taskSet, { status: 'blocked', summary });
             return { kind: ctx.modeScope === 'goals' ? 'pivot' : 'blocked', summary };
           }
+          const prior=ctx.store.db.prepare("SELECT rationale FROM decisions WHERE task_set=? AND task_id=? AND kind='advisor_verdict' AND summary='Repair evidence' ORDER BY rowid DESC LIMIT 1")
+            .get(ctx.taskSet,task.id);
+          const before=prior?JSON.parse(String(prior.rationale)):undefined;
+          const evidence={tree:candidate.tree,blockers,seen:[...(before?.seen??[]),candidate.tree]};
+          ctx.store.addDecision({taskSet:ctx.taskSet,taskId:task.id,kind:'advisor_verdict',
+            summary:'Repair evidence',rationale:JSON.stringify(evidence)});
+          const shrinking=before && !before.seen.includes(candidate.tree) && blockers.length>0 &&
+            blockers.length<before.blockers.length && blockers.every(id=>before.blockers.includes(id));
+          const soft=ctx.config.advisor.postSoftLimit??2;
+          const hard=ctx.config.advisor.maxPostRejections;
           if (
-            rejections <= ctx.config.advisor.maxPostRejections &&
+            rejections <= hard && (rejections<=soft || shrinking) &&
+            sessionCount < ctx.config.ralph.maxSessionsPerTask &&
             subtasksCreated < ctx.config.ralph.maxSubtasksPerTask
           ) {
             const rem = createBoundarySubtasks(ctx, task.id, [
@@ -2401,7 +2446,8 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
             level: 'error',
             message: `task ${task.id} blocked after post-review rejections (${rejections})`,
           });
-          return { kind: 'blocked', summary: post.feedback };
+          return ctx.modeScope==='goals'?{kind:'paused',summary:'Human review needed for '+task.id+' after '+rejections+' rejections. Inspect evidence before --retry.'}
+            : { kind: 'blocked', summary: post.feedback };
         });
         unfinishedPost = undefined;
         if (rejected) return rejected;

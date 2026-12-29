@@ -130,6 +130,7 @@ export async function runAdvisorPreReview(opts: {
   config: Config;
   runSession: AdvisorSessionRunner;
   taskId: string;
+  journal?:import('./protocol.js').Journal;
   taskSpec: string;
   contextPack: string;
   goal: string;
@@ -266,6 +267,7 @@ export function isConverged(s: Pick<ConvergeState, 'draftSha256' | 'authorStatus
 }
 
 export interface AdviseOptions {
+  journal?:import('./protocol.js').Journal;
   fixtures?: boolean;
   inputText: string;
   inputLabel: string;
@@ -302,7 +304,8 @@ export async function runAdviseConvergence(opts: {
   return deliberate({
     ...opts,
     taskId: 'advise',
-    maxRounds: a.maxRounds ?? 5,
+    journal:a.journal,
+    maxRounds: a.maxRounds ?? 6,
     fixtures: a.fixtures,
     fileFirst: !a.query && !!a.inputText.trim(),
     input: a.query ? undefined : a.inputText,

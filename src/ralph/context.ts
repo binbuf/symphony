@@ -7,6 +7,7 @@ export interface ContextPackOptions {
   taskSet?: string;
   modeScope?: 'goals'|'roadmap';
   criteria?: string[];
+  separateContract?:boolean;
   taskId?: string;
   taskTitle?: string;
   scopePaths?: string[];
@@ -32,7 +33,7 @@ export function buildContextPack(opts: ContextPackOptions): string {
   const latest=(category:string,limit=1,taskId?:string)=>store.listNotes({taskSet,modeScope,category,limit,taskId,latest:true});
   const mandatory=[...latest('stop_rejection'),...latest('blocker',3),...latest('verify_tip',2),
     ...latest('timeout_diagnosis'),...latest('remediation')];
-  const steering=store.pendingSteering(taskSet).filter(s=>s.task_id===opts.taskId || s.task_id==='__global__' || opts.criteria?.includes(s.task_id));
+  const steering=opts.separateContract?[]:store.pendingSteering(taskSet).filter(s=>s.task_id===opts.taskId || s.task_id==='__global__' || opts.criteria?.includes(s.task_id));
   const reserved=[
     ...steering.map(s=>'[steering #'+s.id+' '+s.duration+'] '+s.note),
     ...mandatory.map(n=>'['+n.category+' #'+n.id+'] '+squash(n.title,100)+' '+squash(n.content,450))];
@@ -51,7 +52,7 @@ export function buildContextPack(opts: ContextPackOptions): string {
     `- [${d.kind}]${d.task_id ? ` ${d.task_id}:` : ''} ${d.summary}${d.rationale ? ` — ${squash(d.rationale, 240)}` : ''}${d.affectedTasks.length ? ` (affects ${d.affectedTasks.join(', ')})` : ''}`);
   sections.push([
     '## 1. Holistic goal & active decisions',
-    opts.goal ? `Goal: ${opts.goal}` : 'Goal: advance the roadmap without regressing existing behaviour.',
+    opts.separateContract ? '' : opts.goal ? `Goal: ${opts.goal}` : 'Goal: advance the roadmap without regressing existing behaviour.',
     decisionLines.length ? decisionLines.join('\n') : '_No active design/pivot decisions yet._',
   ].join('\n'));
 

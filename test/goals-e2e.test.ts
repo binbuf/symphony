@@ -144,7 +144,7 @@ goals:
   preReviewMode: auto
   maxCycles: ${opts.maxCycles ?? 10}
   maxNoProgressCycles: ${opts.maxNoProgressCycles ?? 3}
-  maxConsecutiveStopAttempts: ${opts.maxConsecutiveStopAttempts ?? 3}
+  maxConsecutiveStopAttempts: ${opts.maxConsecutiveStopAttempts ?? 2}
   requireAdvisorStopApproval: ${reqStopAdv}
   requireVerificationOnStop: ${reqVerifyStop}
   codeReview:
@@ -405,6 +405,35 @@ test('full multi-cycle goals run: Gap -> D01 -> CodeReview finding -> D02 fix ->
   }
 });
 
+test('calibration pauses before planning and resumes after explicit approval across runs',async t=>{
+  const dir=tempDir('symphony-calibration-');
+  writeGoalsRepo(dir,{
+    goalsMd:'# Goals\n\n## Goals\n\n### G01 [must] Verify reference\nUse the approved reference.\n',
+    extraConfig:'  progressProbe: node .symphony/check.cjs\n  calibration: {item: reference, approver: owner}'
+  });
+  writeFileSync(join(dir,'.symphony','check.cjs'),"console.log(JSON.stringify({verified:['reference']}))");
+  writeFakeFixture(dir,'gap_1.gap_analysis.jsonl',JSON.stringify({
+    decision:'goals_met',rationale:'Verified reference',gaps:[],lookahead:[],
+    goalStatuses:[{id:'G01',status:'met',evidence:'verified reference',remaining:''}]}));
+  writeFakeFixture(dir,'goal_stop_audit.goal_stop_audit.jsonl','VERDICT: APPROVED');
+  const paths=resolvePaths(dir),{config}=loadConfig(paths),store=openStore(paths);
+  t.after(()=>store.close());
+  const {log}=makeSilentLogger();
+  const run=async(runId:string)=>{
+    store.createRun({id:runId,pid:process.pid,mode:'goals',status:'running'});
+    const result=await runGoalLoop({paths,config,store,runId,taskSet:'default',log});
+    store.updateRun(runId,{status:result.status});
+    return result;
+  };
+  const first=await run('calibrate');
+  assert.equal(first.status,'paused',first.reason);
+  assert.match(first.reason??'',/approve --global calibration/);
+  assert.equal(store.listGapAssessments().length,0);
+  assert.equal(approveCommand(paths,'__goals_global__','calibration',{global:true,approver:'owner',config,log}),0);
+  const resumed=await run('calibrated');
+  assert.equal(resumed.status,'done',resumed.reason);
+});
+
 // ── 2. preReviewMode: auto (full when planner !== author) & commitExactTree clean handling ──
 test('preReviewMode: auto runs full pre-review when plannerRole !== authorRole and handles clean (no-op) commits without skipping reviews', async () => {
   const dir = tempDir('symphony-goals-clean-');
@@ -427,7 +456,7 @@ test('preReviewMode: auto runs full pre-review when plannerRole !== authorRole a
       recommendedRole: 'workhorse',
       addressesFindings: [],
       verifyProfiles: [],
-      suggestedChecks: [],
+      suggestedChecks: ['superseded-hint'],
       selectionRationale: 'Highest-value remaining step for active goal.',
       alternativesDeferred: 'No other actionable higher-priority gaps remain.',
       specMarkdown: '# D01\n## Goal\nInspect setup without changing files.\n\n## Scope\nRead-only verification of current repository configuration.\n\n## Done when\nBaseline verification succeeds with clean worktree.\n',
@@ -462,6 +491,13 @@ test('preReviewMode: auto runs full pre-review when plannerRole !== authorRole a
     // Because plannerRole ('escalation') !== advisor.authorRole ('author'), author_review MUST have run!
     const sessions = store.listSessions({ taskSet: 'default' });
     assert.ok(sessions.some((s) => s.kind === 'author_review'), 'preReviewMode: auto must run full author_review when plannerRole !== authorRole');
+    for(const kind of ['ralph_start','execution','ralph_end','advisor_post']){
+      const prompt=readFileSync(sessions.find(s=>s.kind===kind)!.prompt_path!,'utf8');
+      assert.equal(prompt.match(/## Controller handoff v1/g)?.length,1,kind);
+      assert.match(prompt,/Confirm setup is green/);
+      assert.match(prompt,/Detailed Author plan/);
+      assert.doesNotMatch(prompt,/superseded-hint|Inspect setup without changing files/);
+    }
     // D01 must be done AND code_review must have completed even though commitExactTree returned clean!
     assert.equal(store.getTask('D01', 'default')?.status, 'done');
     assert.ok(store.listReviewPasses({ taskSet: 'default', sourceTaskId: 'D01', passKind: 'code_review' }).some((p) => p.status === 'completed'));
@@ -644,7 +680,8 @@ Has a failing verify gate that should NOT block when deferred.
   try {
     store.createRun({ id: 'run-app-1', pid: process.pid, mode: 'goals', status: 'running' });
     const res1 = await runGoalLoop({ paths, config, store, runId: 'run-app-1', taskSet: 'default', log });
-    assert.equal(res1.exitCode, 2);
+    assert.equal(res1.exitCode, 0);
+    assert.equal(res1.status,'paused');
     assert.match(res1.reason ?? '', /human approval.*G01/i);
   } finally {
     store.close();
@@ -690,7 +727,7 @@ Has a failing verify gate that should NOT block when deferred.
   try {
     store.createRun({ id: 'run-app-3', pid: process.pid, mode: 'goals', status: 'running' });
     const res3 = await runGoalLoop({ paths, config, store, runId: 'run-app-3', taskSet: 'default', log });
-    assert.equal(res3.exitCode, 2, 'editing GOALS.md must auto-invalidate prior human approval even when nonProtectedTreeSha is unchanged');
+    assert.equal(res3.exitCode, 0, 'editing GOALS.md must auto-invalidate prior human approval even when nonProtectedTreeSha is unchanged');
     assert.match(res3.reason ?? '', /human approval.*G01/i);
   } finally {
     store.close();
@@ -2000,13 +2037,20 @@ Verified deterministically and approved by human.
   const { config } = loadConfig(paths);
   const { log } = makeSilentLogger();
 
+  config.goals.requireAdvisorStopApproval=true;
+  writeFakeFixture(dir,'goal_stop_audit.goal_stop_audit.jsonl','VERDICT: APPROVED');
   // Run stop evaluation TWICE on the exact same tree to accumulate multiple gate_results rows in SQLite!
   for (let i = 1; i <= 2; i++) {
     const store = openStore(paths);
     try {
       store.createRun({ id: `run-rep-${i}`, pid: process.pid, mode: 'goals', status: 'running' });
       const res = await runGoalLoop({ paths, config, store, runId: `run-rep-${i}`, taskSet: 'default', log });
-      assert.equal(res.exitCode, 2, `stop run ${i} must block awaiting human approvals`);
+      assert.equal(res.status, 'paused');
+      assert.ok(store.listSessions({runId:`run-rep-${i}`}).some(s=>s.kind==='goal_stop_audit'));
+      assert.equal(store.getRun(`run-rep-${i}`)?.goals_approved_tree_sha,null);
+      assert.equal(store.listGapAssessments({taskSet:'default'})[0].verify_status,'pending_human');
+      store.updateRun(`run-rep-${i}`, {status: res.status, exit_code: res.exitCode});
+      assert.equal(res.exitCode, 0, `stop run ${i} must block awaiting human approvals`);
       // Batched HITL: BOTH __goals_global__/final_signoff AND G01/core_signoff must be reported together!
       assert.match(res.reason ?? '', /__goals_global__\/final_signoff/);
       assert.match(res.reason ?? '', /G01\/core_signoff/);
@@ -2026,6 +2070,7 @@ Verified deterministically and approved by human.
   try {
     store3.createRun({ id: 'run-rep-3', pid: process.pid, mode: 'goals', status: 'running' });
     const res3 = await runGoalLoop({ paths, config, store: store3, runId: 'run-rep-3', taskSet: 'default', log });
+    assert.equal(res3.status,'done');
     assert.equal(res3.exitCode, 0, `expected exit 0 after batched approvals across repeated evaluations, got ${res3.exitCode}: ${res3.reason}`);
   } finally {
     store3.close();
@@ -2120,7 +2165,7 @@ Needs human signoff.
   const { log } = makeSilentLogger();
   // First run with --replan: supersedes D01 and blocks waiting for G01/signoff (computing nonProtectedTreeSha excluding dirty spec.md).
   const code1 = await cliMain(['run', '--root', dir, '--replan', '--foreground']);
-  assert.equal(code1, 2, 'must block waiting for human approval on G01/signoff');
+  assert.equal(code1, 0, 'must block waiting for human approval on G01/signoff');
 
   // approveCommand MUST compute the EXACT SAME effective protected paths (excluding dirty spec.md)!
   const approveExit = approveCommand(paths, 'G01', 'signoff', { approver: 'dan', config, log });
@@ -2398,7 +2443,7 @@ Must pass verify, code review, and human signoff.
   const code1 = await cliMain([
     'run', '--root', dir, '--set', 'pilot', '--goals', customGoals, '--config', customCfg, '--mode', 'goals', '--foreground',
   ]);
-  assert.equal(code1, 2, 'must fix code_review finding autonomously first, then pause for human approval once clean');
+  assert.equal(code1, 0, 'must fix code_review finding autonomously first, then pause for human approval once clean');
 
   const paths = resolvePaths(dir, { goals: customGoals });
   const store = openStore(paths);
@@ -2538,14 +2583,14 @@ Needs human approval.
     return out;
   };
 
-  // Step 1: Run built CLI in goals mode -> exits 2 awaiting human approval and writes exact approve command.
+  // Step 1: Run built CLI in goals mode -> pauses awaiting human approval and writes exact approve command.
   let step1Status = 0;
   try {
     execFileSync(process.execPath, [distCli, 'run', '--mode', 'goals', '--foreground'], { cwd: dir, encoding: 'utf8', stdio: 'pipe' });
   } catch (e) {
     step1Status = (e as { status?: number }).status ?? 1;
   }
-  assert.equal(step1Status, 2, 'initial goals run must exit 2 awaiting human approval');
+  assert.equal(step1Status, 0, 'initial goals run must pause awaiting human approval');
 
   const paths = resolvePaths(dir);
   let approveCmdLine = '';

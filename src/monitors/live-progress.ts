@@ -70,6 +70,10 @@ export class LiveProgress {
     } catch { /* the observer never fails work */ }
   }
 
+  review(task:string,stage:string,verdict:string,blocking:number,round?:number) {
+    this.emit(stage+(round ? ' round '+round : '')+' · '+verdict+' · '+blocking+' blocking',task);
+  }
+
   milestone(task: string, action: string) {
     try {
       const row = this.store.getTask(task, this.taskSet);
@@ -90,13 +94,15 @@ export class LiveProgress {
     const buffers = { stdout: '', stderr: '' };
     const detail = (line: string, important = false) => {
       const repeated = phase.detail === line;
-      phase.detail = line;
       const time = Date.now();
       const interval = this.config.level === 'verbose' ? 1000 : repeated ? 60000 : 15000;
       if (!important && time - phase.lastDetail < interval) return;
+      phase.detail = line;
       phase.lastDetail = time;
       this.emit(title + ' · ' + line, task, important ? 'warning' : 'info');
     };
+    const counts = new Map<string,number>();
+    let lastPass = 0;
     const output = (line: string) => {
       if (!line.trim() || !this.config.streamVerification) return;
       phase.lines++;
@@ -105,7 +111,13 @@ export class LiveProgress {
       const match = line.trim().match(/^\[(passed|failed|skipped|blocked|running)\s*\]\s+([\w.-]{1,70})\b/i);
       if (match) {
         const summary = match[1].toLowerCase() + ' ' + match[2];
-        if (summary !== phase.lastLine && phase.lines <= 150) {
+        const kind = match[1].toLowerCase();
+        if(kind!=='running')counts.set(kind,(counts.get(kind)??0)+1);
+        if(kind==='passed' && this.config.level!=='verbose'){
+          if(lastPass && Date.now()-lastPass<1000)return;
+          lastPass=Date.now();
+        }
+        if (summary !== phase.lastLine && (phase.lines <= 150 || kind==='failed' || kind==='blocked')) {
           phase.lastLine = summary;
           phase.detail = summary;
           this.emit(title + ' · ' + summary, task, /failed|blocked/i.test(match[1]) ? 'warning' : 'info');
@@ -142,6 +154,7 @@ export class LiveProgress {
         this.phase = undefined;
         this.lastBeat = Date.now();
         this.emit(title + ' · ' + status + ' · ' + fmtDuration((this.lastBeat - now) / 1000) +
+          (counts.size ? ' · '+Array.from(counts,([kind,n])=>n+' '+kind).join(', ') : '') +
           (phase.lines ? ' · ' + phase.lines + ' lines' : ''), task, failed ? 'error' : 'info');
       },
     };

@@ -45,15 +45,20 @@ export class AntigravityParser implements LineParser {
       return out;
     }
 
+    if(Array.isArray(msg?.content)){
+      for(const part of msg.content)if(isRecord(part) && ['tool_use','tool_result','text'].includes(String(part.type)))
+        out.push(...this.parseObject(part));
+      if(out.length)return out;
+    }
     if (type === 'tool_use' || type === 'tool_call' || type === 'function_call') {
       const input = ev.input ?? ev.arguments ?? ev.args ?? ev.parameters;
       const name = str(ev.name) ?? str(ev.tool) ?? str(ev.tool_name) ?? 'tool';
-      out.push({ kind: 'tool_use', name, hint: hintFromInput(input), input });
+      out.push({ kind: 'tool_use', toolId:str(ev.id)??str(ev.tool_call_id), name, hint: hintFromInput(input), input });
       return out;
     }
     if (type === 'tool_result' || type === 'function_result') {
       const text = toText(ev.result ?? ev.output ?? ev.content ?? ev.message);
-      out.push({ kind: 'tool_result', text, isError: ev.is_error === true || ev.error !== undefined });
+      out.push({ kind: 'tool_result', toolId:str(ev.tool_use_id)??str(ev.tool_call_id), text, isError: ev.is_error === true || ev.error !== undefined });
       return out;
     }
     if (type === 'thinking' || type === 'reasoning') {
@@ -131,6 +136,7 @@ export function modelEncodesEffort(model: string | undefined): boolean {
 
 export const antigravityProvider: Provider = {
   name: 'antigravity',
+  inputs:(_,readOnly)=>readOnly?{modalities:['image'],delivery:'file_tool'}:{modalities:['text'],delivery:'none'},
   supportsBudget: false,
   supportsResume: false,
   supportsVariant: true,
@@ -142,7 +148,9 @@ export const antigravityProvider: Provider = {
     // agy 1.6.4 parses `-p`/`--print` as taking the prompt value itself: a bare `-p` followed by
     // `--output-format` consumes that flag as the prompt and exits 2. Put output/model flags first
     // and attach the prompt with `-p=<prompt>` as the final argument.
-    const args = ['--output-format', 'json'];
+    const files=o.imageFiles??[];
+    if(files.length && (!o.readOnly || files.length!==o.attachments?.length))throw Error('Invalid file review');
+    const args = ['--output-format', files.length?'stream-json':'json'];
     if (o.readOnly) {
       assertReadOnlyExtraArgs('antigravity', o.extraArgs);
     } else if (o.autoApprove) {
@@ -164,7 +172,7 @@ export const antigravityProvider: Provider = {
     }
     const prompt = promptOverflowsArgv(o) ? promptFileHint(o.promptFile) : o.prompt;
     args.push(`-p=${prompt}`);
-    return { bin: o.bin, args };
+    return { bin: o.bin, args,...(files.length?{delivered:o.attachments?.map(a=>a.sha256)}:{}) };
   },
   createParser: () => new AntigravityParser(),
 };

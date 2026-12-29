@@ -279,6 +279,7 @@ export async function adjudicate(
         prompt: [
           base,
           authorInstructions,
+          gate==='art_pass'?'If disputing a material blocker solely as a matter of taste, include classification="subjective_judgment" in that DISPUTE response with comparative evidence. An upheld dispute requires owner review.':'',
           'Return only JSON {version:1,findingResponses}. ' + responseFormat,
           o.amendment
             ? 'For a contested pivot you may also supply amendment with the complete replacement proposal.'

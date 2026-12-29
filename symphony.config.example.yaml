@@ -55,9 +55,11 @@ advisor:
   preReview: true                # Author -> Advisor before execution (strictly read-only)
   postReview: true               # Advisor after verify passes (strictly read-only)
   granularity: task              # task | subtask
-  maxPreRounds: 3
+  preSoftLimit: 3               # Continue only for a new draft and fewer blockers
+  maxPreRounds: 6
   onPreExhausted: block          # block (safe default) | proceed_with_advisor_notes
-  maxPostRejections: 2
+  postSoftLimit: 2
+  maxPostRejections: 5
   timeoutMin: 15
 
 timeoutCheck:
@@ -109,7 +111,10 @@ goals:
   maxStopRejections: 2           # Max Advisor Stop Audit rejections before blocking
   maxConsecutiveStopAttempts: 2  # Independent cap on repeated failed GOALS_MET stop attempts with 0 tasks
   maxStopAttemptsPerRun: 6
-  maxReviewFixCycles: 2          # Cap on consecutive review-remediation cycles
+  # progressProbe: node tools/verified-items.js
+  # calibration: {item: reference, approver: design-lead, manifest: build/reference/manifest.json}
+  reviewFixSoftLimit: 2
+  maxReviewFixCycles: 5          # Cap on consecutive review-remediation cycles
   maxSameGapRepeats: 2           # Block if identical gapKey repeats without progress
   maxNoProgressCycles: 3         # Block if semantic ProgressVector makes no improvement for N consecutive assessments
   timeoutMin: 15                 # Timeout for Gap Analysis, review passes, and Stop Audit sessions
@@ -120,6 +125,9 @@ goals:
     everyNTasks: 1
     minBlockingSeverity: high    # critical | high | medium | low
   artPass:
+    # captureManifest: build/final/manifest.json
+    # taskCaptureManifest: build/reviews/{task}/manifest.json
+    # requiredModalities: [image]   # Opts in to provider delivery. See README.
     enabled: true
     role: advisor                # Independent read-only reviewer, distinct from the producer
     cadence: on_ui_touch         # on_ui_touch | every_task | periodic | before_stop | off

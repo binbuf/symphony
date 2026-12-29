@@ -1,3 +1,5 @@
+import {approveCalibration} from './goals/calibration.js';
+import {standardCaptures} from './captures.js';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { progressView,progressMarkdown,progressSummary } from './progress.js';
 import { basename, join } from 'node:path';
@@ -437,6 +439,10 @@ export function goalsCommand(
     log.plain('  (none)');
   } else {
     for (const f of data.findings) {
+      if(f.classification==='subjective_judgment'){
+        log.plain(`  [owner review] ${f.finding_key} · tree ${f.reviewed_tree_sha.slice(0,12)} · review #${f.review_pass_id}: ${f.title} — ${f.detail} · ${f.recommendation}`);
+        continue;
+      }
       log.plain(`  [${f.severity}/${f.status}] ${f.pass_kind} ${f.finding_key}: ${f.title}`);
       if (f.files.length) log.plain(`    files: ${f.files.join(', ')}`);
       log.plain(`    ${squash(f.recommendation, 140)}`);
@@ -526,6 +532,18 @@ export function approveCommand(
     if (goalId !== '__goals_global__' && !parsed.goals.some((g) => g.id === goalId)) {
       throw new UsageError(`approve ${goalId}: no such goal in ${rel(paths.root, paths.goals)}`);
     }
+    if(opts.global && criterionId==='calibration' && cfg.goals.calibration){
+      if(spec?.criteria.some(c=>c.id===criterionId))throw new UsageError('Reserved calibration criterion name',4);
+      return withStore(paths,store=>{
+        const exclude=acceptanceExcludes(paths,resolveEffectiveProtectedPaths(paths,cfg,store,taskSet,parsed));
+        const tree=worktreeRevision(paths.root,exclude)?.tree;
+        if(!tree)throw new UsageError('Missing calibration revision',4);
+        approveCalibration({store,taskSet,paths,tree,config:cfg,goals:parsed.sha256,design:designManifest.sha256},
+          opts.approver?.trim()??'',opts.note);
+        log.info('Calibration recorded. Resume with symphony run'+resumeSuffix);
+        return 0;
+      });
+    }
     if (!spec) {
       throw new UsageError(`approve ${goalId}: no symphony-acceptance block found for ${goalId}`);
     }
@@ -565,7 +583,14 @@ export function approveCommand(
       if (hasNonHuman && !completeApprovalEvidence(criterion, atRevision, paths)) {
         throw new UsageError(`approve ${goalId}: no complete passing non-human gate evidence for "${criterion.id}" at non-protected tree ${revision.tree.slice(0, 12)} and current GOALS/design hashes; run the stop evaluation first, then approve`);
       }
+      const captures=standardCaptures(paths.root,cfg,revision.tree);
+      if(captures && !store.db.prepare(`SELECT 1 FROM gap_assessments WHERE task_set=? AND tree_sha=?
+            AND goals_sha256=? AND design_manifest_sha256=? AND verify_status='pending_human'
+            AND json_extract(progress_vector_json,'$.captureHash')=?`)
+          .get(taskSet,revision.tree,parsed.sha256,designManifest.sha256,captures.captureHash))
+        throw new UsageError('Run the stop evaluation on this capture manifest before approving',4);
       const evidenceHash = criterionEvidenceHash(criterion, results, revision.tree, {
+        captureHash:captures?.captureHash,
         goalsSha256: parsed.sha256,
         designManifestSha256: designManifest.sha256,
       });

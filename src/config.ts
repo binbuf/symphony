@@ -51,6 +51,8 @@ export interface AdvisorConfig {
   postReview: boolean;
   granularity: 'task' | 'subtask';
   maxPreRounds: number;
+  preSoftLimit?: number;
+  postSoftLimit?: number;
   onPreExhausted: 'block' | 'proceed_with_advisor_notes';
   maxPostRejections: number;
   timeoutMin: number;
@@ -109,6 +111,8 @@ export interface GoalCodeReviewConfig {
 }
 
 export interface GoalArtPassConfig {
+  captureManifest?:string;
+  taskCaptureManifest?:string;
   requiredModalities?: Array<'image'|'audio'|'video'|'pdf'>;
   enabled: boolean;
   role: ModelRoleName;
@@ -136,6 +140,9 @@ export interface GoalsConfig {
   maxReviewFixCycles: number;
   maxSameGapRepeats: number;
   maxNoProgressCycles: number;
+  progressProbe?: string;
+  calibration?:{item:string;approver?:string;manifest?:string};
+  reviewFixSoftLimit?: number;
   timeoutMin: number;
   codeReview: GoalCodeReviewConfig;
   artPass: GoalArtPassConfig;
@@ -325,9 +332,9 @@ export const DEFAULTS: Config = {
     preReview: true,
     postReview: true,
     granularity: 'task',
-    maxPreRounds: 3,
+    maxPreRounds: 6,
     onPreExhausted: 'block',
-    maxPostRejections: 2,
+    maxPostRejections: 5,
     timeoutMin: 15,
   },
   goals: {
@@ -345,7 +352,7 @@ export const DEFAULTS: Config = {
     maxStopRejections: 2,
     maxConsecutiveStopAttempts: 2,
     maxStopAttemptsPerRun: 6,
-    maxReviewFixCycles: 2,
+    maxReviewFixCycles: 5,
     maxSameGapRepeats: 2,
     maxNoProgressCycles: 3,
     timeoutMin: 15,
@@ -553,6 +560,8 @@ const advisorSchema = z.strictObject({
   postReview: z.boolean().optional(),
   granularity: z.enum(['task', 'subtask']).optional(),
   maxPreRounds: nonNegInt.optional(),
+  preSoftLimit: nonNegInt.optional(),
+  postSoftLimit: nonNegInt.optional(),
   onPreExhausted: z.enum(['block', 'proceed_with_advisor_notes']).optional(),
   maxPostRejections: nonNegInt.optional(),
   timeoutMin: positive.optional(),
@@ -617,6 +626,10 @@ const goalsSchema = z.strictObject({
   maxReviewFixCycles: nonNegInt.optional(),
   maxSameGapRepeats: nonNegInt.optional(),
   maxNoProgressCycles: nonNegInt.optional(),
+  progressProbe: nonEmpty.optional(),
+  calibration:z.strictObject({item:z.string().regex(/^[\w.:/-]{1,160}$/),
+    approver:nonEmpty.optional(),manifest:nonEmpty.optional()}).optional(),
+  reviewFixSoftLimit: nonNegInt.optional(),
   timeoutMin: positive.optional(),
   codeReview: z.strictObject({
     enabled: z.boolean().optional(),
@@ -626,6 +639,8 @@ const goalsSchema = z.strictObject({
     minBlockingSeverity: severityEnum.optional(),
   }).prefault({}),
   artPass: z.strictObject({
+    captureManifest:nonEmpty.optional(),
+    taskCaptureManifest:nonEmpty.refine(s=>s.includes('{task}'),'Expected {task} in task capture manifest').optional(),
     requiredModalities:z.array(z.enum(['image','audio','video','pdf'])).max(4).optional(),
     enabled: z.boolean().optional(),
     role: roleEnum.optional(),
@@ -1231,6 +1246,7 @@ export function configToYaml(config: Config): string {
     `  postReview: ${config.advisor.postReview}`,
     `  granularity: ${config.advisor.granularity}`,
     `  maxPreRounds: ${config.advisor.maxPreRounds}`,
+    ...(['preSoftLimit','postSoftLimit'] as const).filter(k=>config.advisor[k]!==undefined).map(k=>'  '+k+': '+config.advisor[k]),
     `  onPreExhausted: ${config.advisor.onPreExhausted}`,
     `  maxPostRejections: ${config.advisor.maxPostRejections}`,
     `  timeoutMin: ${config.advisor.timeoutMin}`,
@@ -1271,6 +1287,11 @@ export function configToYaml(config: Config): string {
     `  requireVerificationOnStop: ${config.goals.requireVerificationOnStop}`,
     `  maxCycles: ${config.goals.maxCycles}`,
     `  onMaxCycles: ${config.goals.onMaxCycles}`,
+    `  maxReviewFixCycles: ${config.goals.maxReviewFixCycles}`,
+    `  maxNoProgressCycles: ${config.goals.maxNoProgressCycles}`,
+    `  maxSameGapRepeats: ${config.goals.maxSameGapRepeats}`,
+    ...(['progressProbe','calibration','reviewFixSoftLimit','codeReview','artPass'] as const)
+      .filter(k=>config.goals[k]!==undefined).map(k=>'  '+k+': '+JSON.stringify(config.goals[k])),
     `context:`,
     `  memoryBudgetChars: ${config.context.memoryBudgetChars}`,
     `  maxNotesPerSession: ${config.context.maxNotesPerSession}`,

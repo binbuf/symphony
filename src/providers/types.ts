@@ -41,6 +41,7 @@ export interface Attachment {
 }
 export interface DeliveredAttachment extends Attachment {bytes:Buffer}
 export interface BuildCommandOpts {
+  imageFiles?: readonly string[];
   attachments?:readonly DeliveredAttachment[];
   bin: string;
   prompt: string;
@@ -90,8 +91,8 @@ export type NormalizedEvent =
   | { kind: 'init'; sessionId: string; model?: string }
   | { kind: 'thinking'; text: string }
   | { kind: 'text'; text: string }
-  | { kind: 'tool_use'; name: string; hint: string; input?: unknown }
-  | { kind: 'tool_result'; text: string; isError?: boolean }
+  | { kind: 'tool_use'; toolId?:string; name: string; hint: string; input?: unknown }
+  | { kind: 'tool_result'; toolId?:string; text: string; isError?: boolean }
   | ResultEvent
   | { kind: 'error'; text: string }
   | { kind: 'raw'; text: string; stream: 'stdout' | 'stderr' };

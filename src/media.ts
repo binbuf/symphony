@@ -6,7 +6,7 @@ import { UsageError } from './util.js';
 
 export function requireInputs(provider:Provider,model:string|undefined,required:Attachment['modality'][],readOnly:boolean){
   const inputs=provider.inputs?.(model,readOnly);
-  if(required.length && (!inputs || inputs.delivery!=='native' || required.some(m=>!inputs.modalities.includes(m))))
+  if(required.length && (!inputs || (inputs.delivery!=='native' && !(provider.name==='antigravity' && inputs.delivery==='file_tool' && required.every(m=>m==='image'))) || required.some(m=>!inputs.modalities.includes(m))))
     throw new UsageError('Media unassessed. '+provider.name+' '+model+' lacks native delivery for '+required.join(', '),4);
 }
 

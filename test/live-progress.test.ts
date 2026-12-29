@@ -22,6 +22,25 @@ function fixture(settings: Partial<LoggingConfig> = {}) {
   return { store, lines, reporter };
 }
 
+test('pass bursts collapse and suppressed activity cannot change the repeat guard',t=>{
+  const {store,lines,reporter}=fixture();
+  t.after(()=>store.close());
+  let time=90000;
+  t.mock.method(Date,'now',()=>time);
+  const phase=reporter.begin('Checks',100000);
+  phase.agent({kind:'tool_use',name:'read',hint:'one.ts'});
+  time+=1000;
+  phase.agent({kind:'tool_use',name:'read',hint:'two.ts'});
+  time+=16000;
+  phase.agent({kind:'tool_use',name:'read',hint:'one.ts'});
+  assert.equal(lines.length,2);
+  phase.chunk('stdout',Array.from({length:200},(_,i)=>'[passed] test'+i+'\n').join(''));
+  phase.chunk('stderr','[failed] compile\n[blocked] hardware\n');
+  phase.end('failed',true);
+  assert.equal(lines.filter(l=>l.includes('passed test')).length,1);
+  assert.match(lines.join(' '),/failed compile.*blocked hardware.*200 passed, 1 failed, 1 blocked/);
+});
+
 test('progress has validated defaults and survives config serialization', () => {
   const paths = resolvePaths(tempDir());
   const config = loadConfig(paths).config;

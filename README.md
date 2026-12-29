@@ -269,6 +269,24 @@ provide a changed draft. A query always starts with an Author draft. A model fai
 invalid response halts with exit 3. A transcript must be separate from both documents.
 Approval covers the exact UTF-8 text written, including line endings.
 
+### Proposal review and human decisions
+
+Proposal review has a soft limit of 3 rounds (`advisor.preSoftLimit`) and a hard limit of 6
+(`advisor.maxPreRounds`, or the explicit standalone `--max-rounds`). Beyond the soft limit
+each reviewed draft must be new and the remaining blockers a strict subset of the previous
+IDs. A new material issue at this point goes to the operator. Approval always requires agreement
+on the same bytes. A saved turn can replay only for its exact request chain and review context.
+A new standalone invocation starts a new discussion. A goals-mode impasse pauses for steering.
+Inspect the stored review, then use `symphony steer D01 "decision"` and resume with `--retry`.
+Never use a retry as a substitute for satisfying a failed check.
+
+Post-review remediation and subsequent review-fix tasks each default to 2 ordinary attempts
+and a maximum of 5. Use `advisor.postSoftLimit` and `advisor.maxPostRejections` for the
+former, `goals.reviewFixSoftLimit` and `goals.maxReviewFixCycles` for the latter.
+Extensions require fewer blockers. Post-review also requires a new candidate and stable
+finding IDs. Explicit run, task, session and timeout limits still apply. Changing the
+proposal cannot remove human-authored roadmap requirements, goals, steering or verification.
+
 ### Disputed findings during execution
 
 `advisor.adjudication.enabled` defaults to true. `maxRebuttals` accepts 0 or 1 and defaults to 1.
@@ -343,6 +361,92 @@ After upgrading, old review rows with unknown scope cannot cover a release. Appr
 includes gate policy, evaluator, metrics and artifact digests. Re-evaluate and sign again when an
 older receipt no longer matches.
 
+### Progress within a goal
+
+Standard mode can run a trusted, read-only project check before each assessment. For example,
+
+```yaml
+goals:
+  progressProbe: node tools/verified-items.js
+  calibration:
+    item: reference-approved-for-review
+    approver: design-lead
+    manifest: build/reference/manifest.json
+```
+
+The probe exits zero and writes only JSON such as `{"verified":["import/a","import/b"]}`.
+Use stable, unique IDs derived from reproducible tests. Never use timestamps, build numbers,
+a worker's self-reported checklist or generated prose. A new ID counts once. Missing IDs
+are regressions and block final sign-off until restored. The probe never replaces verification.
+Without a probe, a new tree delivered by a completed task with verification and clean independent
+review on that same revision can count toward a partial goal. Revisited trees, self-review
+and extra prose do not reset stagnation. Use a probe for stronger domain-specific guarantees.
+
+Optional `calibration` pauses planning the first time its item is verified and blocking
+findings are clear. Specify what should be completed first in the project's protected goals.
+The operator inspects the reference and runs `symphony approve --global calibration --by design-lead`.
+That approval is specific to the baseline, requirements, configuration and optional fixed
+reference manifest. It allows subsequent independent production without approving final work.
+Keep the reference available. Use a separate manifest for the evolving final candidate.
+
+### Review quality and evidence
+
+Reviewers classify violated requirements as `mandatory_defect` (always blocking), observable
+issues as `material_defect` (configured severity threshold) and optional aesthetic choices as
+`subjective_judgment` (medium or low, queued for the owner in `symphony goals`). Existing
+defects cannot be silently downgraded. A disputed art finding upheld against an explicit
+preference objection pauses for human judgment, with the original blocker still open.
+When automated checks and required reviews pass, pending human decisions produce a
+`paused` run with exit 0, never a completed run. They consume no rejection attempts.
+Check the run status and use the printed approval commands. A fresh resume verifies again.
+
+For standard-mode review of artifacts outside Git, configure `goals.artPass`. Example
+
+```yaml
+goals:
+  artPass:
+    enabled: true
+    cadence: every_task
+    captureManifest: build/final/manifest.json
+    taskCaptureManifest: build/reviews/{task}/manifest.json
+    requiredModalities: [image]
+```
+
+The final manifest is required at stop. The optional per-task template attaches a matching
+manifest when present. An absent per-task package leaves a source-only review. Omit
+`requiredModalities` to bind artifacts to human approval without sending them to the model.
+**Setting required modalities authorizes sending those files and the manifest metadata to
+the configured reviewer and eligible dispute participants.** Keep sensitive data out of them.
+Codex uses native PNG input. Antigravity requires successful correlated read_file events
+in its stream. Unsupported providers, modalities, missing observations and stale evidence
+fail closed. The synthetic pilot's audio/video capabilities do not imply real provider support.
+
+Use this manifest structure with actual hashes and measurements
+
+```json
+{
+  "version": 1,
+  "revision": "<non-protected Git tree SHA>",
+  "settings": {"viewport": [1280, 720], "camera": "reference"},
+  "measurements": {"frameTimeP95Ms": 12.4},
+  "artifacts": [
+    {"artifactId":"after","file":"after.png","sha256":"<64 lowercase hex digits>","modality":"image","mimeType":"image/png"}
+  ]
+}
+```
+
+Use project-relative manifest paths, and relative file names below the manifest directory.
+Keep the manifest and media out of the candidate tree. No symlinks, hardlinks or parent traversal.
+The review sample in `artifacts` allows up to 40 files and 24 MiB total. Use PNG, WAV,
+WebM or PDF. Include positive `durationMs` for audio and video. For larger collections add
+`"localEvidence":[{"file":"full/session.mov","sha256":"<64 lowercase hex digits>"}]`
+to the same manifest. Symphony streams and checks these files locally. They are bound to
+the receipt and excluded from provider delivery. The JSON limit is 4 MiB and each manifest
+can reference up to 10,000 local files.
+Changing any file, metadata or revision requires fresh review. The approval command checks
+the current manifest against the pending stop. A source-only verdict cannot certify an
+unseen capture. A review package never overrides failed tests or final human gates.
+
 The inline diff limit is 60,000 characters for Advisor post-review and 50,000 for code and art
 passes. Above that limit, a reviewer with read-only repository access receives an excerpt and a
 complete file manifest marking partial and omitted changes for inspection. Evidence-only review
@@ -388,7 +492,7 @@ Use `npm run evaluate --silent -- replay` in this source checkout for the frozen
 pruned by `limits.streamRetentionDays` / `limits.maxStreamRows`; milestone events are retained.
 `PRAGMA wal_checkpoint(TRUNCATE)` runs on clean daemon exit.
 
-SQLite schema version 18 groups records by purpose.
+SQLite schema version 19 groups records by purpose. Version 19 adds finding classifications and the proposal_turns journal. Back up a stopped installation before downgrading.
 
 - Execution uses `runs`, `tasks`, `task_dependencies`, `sessions`, `events`, `control_queue`, and `roadmap_imports`.
 - Planning and memory use `goal_set_state`, `goals`, `gap_assessments`, `goal_handoffs`, `knowledge_notes`, `decisions`, and `steering`.

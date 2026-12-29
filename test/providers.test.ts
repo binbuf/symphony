@@ -324,7 +324,7 @@ test('variant args: every provider with an effort knob gets its own flag or refe
   const oc = opencodeProvider.buildCommand(opts({ model: 'anthropic/x', variant: 'high' }));
   assert.ok(oc.args.join(' ').includes('--model anthropic/x#high'));
   assert.ok(!oc.args.includes('--variant'));
-  assert.ok(codexProvider.buildCommand(opts({ model: 'o3', variant: 'high' })).args.join(' ').includes('-c model_reasoning_effort=high'));
+  assert.ok(codexProvider.buildCommand(opts({ model: 'o3', variant: 'high' })).args.join(' ').includes('--effort high'));
   assert.ok(antigravityProvider.buildCommand(opts({ model: 'g', variant: 'high' })).args.join(' ').includes('--effort high'));
   assert.ok(!claudeProvider.buildCommand(opts({ model: 'm' })).args.includes('--effort'));
   assert.ok(!opencodeProvider.buildCommand(opts({ model: 'anthropic/x', variant: 'high' })).args.includes('--variant'));

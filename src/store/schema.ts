@@ -618,6 +618,14 @@ CREATE TABLE advisor_finding_events (
 CREATE TRIGGER advisor_history_update BEFORE UPDATE ON advisor_finding_events BEGIN SELECT RAISE(ABORT,'immutable decision'); END;
 CREATE TRIGGER advisor_history_delete BEFORE DELETE ON advisor_finding_events BEGIN SELECT RAISE(ABORT,'immutable decision'); END;
 ` },
+  {version:19,name:'review-classification-and-proposal-turns',sql:`
+ALTER TABLE review_findings ADD COLUMN classification TEXT NOT NULL DEFAULT 'material_defect'
+  CHECK(classification IN ('mandatory_defect','material_defect','subjective_judgment'));
+CREATE TABLE proposal_turns(
+  binding TEXT NOT NULL, ordinal INTEGER NOT NULL, request_hash TEXT NOT NULL, response TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(binding,ordinal)
+);
+` },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

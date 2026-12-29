@@ -2,7 +2,7 @@ import { OperatorStop, checkInterruption } from './quit.js';
 import { liveProgress } from './monitors/live-progress.js';
 import { requireInputs,verifyDelivery } from './media.js';
 import { redact } from './retention.js';
-import { writeFileSync } from 'node:fs';
+import { readFileSync,unlinkSync,writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { childEnvironment } from './pilot/environment.js';
 import { isolatedWorker } from './pilot/worker.js';
@@ -222,8 +222,26 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
   const cwd = opts.cwd ?? opts.paths.root;
   const taskIdForFake = opts.fixtureTaskId ?? (opts.taskId ? String(opts.taskId) : opts.kind);
 
+  const images:string[]=[];
+  const pendingReads=new Map<string,string>();
+  const observed=new Set<string>();
+  const fileTool=provider.inputs?.(spec.model,readOnly)?.delivery==='file_tool';
+  const cleanup=()=>{for(const path of images)try{unlinkSync(path);}catch{/* best effort */}};
+  let prompt=opts.prompt;
+  if(opts.attachments?.length && (provider.name==='codex'||provider.name==='antigravity')){
+    try{
+      for(const a of opts.attachments){
+        const path=join(runsDir,id+'-'+images.length+'.png');
+        writeFileSync(path,a.bytes,{flag:'wx',mode:0o600});
+        images.push(path);
+      }
+      if(fileTool)prompt+='\nUse read_file on each exact image path. Report unassessed if any image cannot be seen.\n'+
+        JSON.stringify(images.map((path,i)=>({path,artifactId:opts.attachments![i].artifactId})));
+    }catch(e){cleanup();throw e;}
+  }
+
   // Write the prompt synchronously before launching; sessions keep a byte-faithful audit copy.
-  try { writeFileSync(promptPath, opts.prompt,{encoding:'utf8',mode:0o600,flag:'wx'}); } catch { /* best effort */ }
+  try { writeFileSync(promptPath, prompt,{encoding:'utf8',mode:0o600,flag:'wx'}); } catch { /* best effort */ }
 
   const effectiveSpec: SessionSpec = { ...spec, readOnly };
   let isolated:ReturnType<typeof isolatedWorker>|undefined;
@@ -231,7 +249,7 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
   const prepare = () => {
     const providerCommand = provider.buildCommand({
       bin: effectiveSpec.bin,attachments:opts.attachments,
-      prompt: opts.prompt,
+      prompt,imageFiles:images,
       promptFile: publicPrompt ?? promptPath,
       taskId: taskIdForFake,
       attempt: 1,
@@ -296,6 +314,7 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
   const {providerCommand,timeoutMs}=(()=>{
     try {return prepare();}
     catch(e){
+      cleanup();
       void sinks.close().catch(()=>{});
       isolated?.release();
       throw e;
@@ -323,6 +342,17 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
     },
     onEvent: (ev) => {
       activity?.agent(ev);
+      if(fileTool && images.length){
+        if(ev.kind==='tool_use' && ev.name==='read_file' && ev.toolId && ev.input && typeof ev.input==='object'){
+          const path=images.find(file=>Object.values(ev.input as Record<string,unknown>).includes(file));
+          if(path)pendingReads.set(ev.toolId,path);
+        }
+        if(ev.kind==='tool_result' && ev.toolId){
+          const path=pendingReads.get(ev.toolId);
+          if(path && !ev.isError)observed.add(path);
+          pendingReads.delete(ev.toolId);
+        }
+      }
       try { opts.onEvent?.(ev); } catch { /* observer */ }
       if (opts.store && opts.runId) {
         try {
@@ -353,6 +383,12 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
   const done = (async (): Promise<AgentSessionResult> => {
     try {
       const outcome = await session.done.finally(() => opts.signal?.removeEventListener('abort', abort));
+      if(images.length && (fileTool && observed.size!==images.length || !images.every((path,i)=>{
+        try{return readFileSync(path).equals(opts.attachments![i].bytes);}catch{return false;}
+      }))){
+        outcome.result.ok=false;
+        outcome.result.errorSubtype='unassessed_media';
+      }
       activity?.end(statusFromOutcome(outcome), !outcome.result.ok);
       await sinks.close().catch(() => {});
       if (budget && outcome.shutdownError) throw new UsageError('Unable to confirm pilot shutdown: ' + outcome.shutdownError);
@@ -426,7 +462,7 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
         jsonlPath,
         promptPath,
       };
-    } finally { activity?.end('interrupted', true); isolated?.release(); }
+    } finally { cleanup(); activity?.end('interrupted', true); isolated?.release(); }
   })();
 
   return { id, spec: effectiveSpec, provider, session, sinks, get pid() { return spawnedPid; }, done, kill };

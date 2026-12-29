@@ -117,6 +117,7 @@ export class CodexParser implements LineParser {
 
 export const codexProvider: Provider = {
   name: 'codex',
+  inputs:(_,readOnly)=>readOnly?{modalities:['image'],delivery:'native'}:{modalities:['text'],delivery:'none'},
   supportsBudget: false,
   supportsResume: true,
   supportsVariant: true,
@@ -137,8 +138,7 @@ export const codexProvider: Provider = {
     if (o.resumeId) args.push('--json', '--skip-git-repo-check');
     else args.push('--json', '--color', 'never', '--skip-git-repo-check', '--cd', o.cwd);
     if (o.model) args.push('--model', o.model);
-    // Codex has no effort flag: the setting is a config key, overridden per invocation.
-    if (o.variant) args.push('-c', `model_reasoning_effort=${o.variant}`);
+    if (o.variant) args.push('--effort',o.variant);
     if (o.readOnly) {
       if (o.resumeId) args.push('-c', 'sandbox_mode=read-only');
       else args.push('--sandbox', 'read-only');
@@ -146,12 +146,16 @@ export const codexProvider: Provider = {
       if (o.resumeId) args.push('-c', 'sandbox_mode=workspace-write');
       else args.push('--sandbox', 'workspace-write');
     }
+    const files=o.imageFiles??[];
+    if(files.length && (!o.readOnly || files.length!==o.attachments?.length))throw Error('Invalid image delivery');
+    for(const file of files)args.push('--image',file);
+    const delivered=files.length?o.attachments?.map(a=>a.sha256):undefined;
     args.push(...o.extraArgs);
     // The prompt is normally the trailing positional (no `-`/stdin and no bootstrap wrapper). When
     // a Windows `.cmd` shim would overflow cmd.exe it goes over stdin instead: `-` reads it there.
-    if (promptOverflowsArgv(o)) {
+    if (files.length || promptOverflowsArgv(o)) {
       args.push('-');
-      return { bin: o.bin, args, stdinPayload: o.prompt };
+      return { bin: o.bin, args, stdinPayload: o.prompt, ...(delivered?{delivered}:{}) };
     }
     args.push(o.prompt);
     return { bin: o.bin, args };

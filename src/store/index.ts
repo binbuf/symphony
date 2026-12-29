@@ -419,7 +419,9 @@ export interface ReviewPassRow {
   completed_at: string | null;
 }
 
+export type FindingClass='mandatory_defect'|'material_defect'|'subjective_judgment';
 export interface ReviewFindingRow {
+  classification?:FindingClass;
   id: number;
   run_id: string;
   review_pass_id: number;
@@ -705,6 +707,7 @@ function hydrateReviewFinding(row: Row): ReviewFindingRow {
     reviewed_tree_sha: String(row.reviewed_tree_sha ?? ''),
     source_task_id: row.source_task_id === null || row.source_task_id === undefined ? null : String(row.source_task_id),
     finding_key: String(row.finding_key ?? ''),
+    classification: (row.classification ?? 'material_defect') as FindingClass,
     severity: String(row.severity ?? 'medium') as ReviewFindingRow['severity'],
     category: String(row.category ?? ''),
     title: String(row.title ?? ''),
@@ -804,7 +807,7 @@ export class SymphonyStore {
     }
     // The first uncommitted v18 preview lacked reset generations. Upgrade those review
     // databases in place without recreating decisions or touching pilot snapshot rows.
-    if (current === 18 && !this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='advisor_task_epochs'").get()) {
+    if (current >= 18 && !this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='advisor_task_epochs'").get()) {
       this.transaction(() => this.db.exec(ADVISOR_TASK_EPOCHS));
     }
     if (current >= LATEST_SCHEMA_VERSION && hasTable) return;
@@ -1859,6 +1862,7 @@ export class SymphonyStore {
   }
 
   updateReviewPass(id: number, patch: Partial<{
+    review_policy:string;
     session_id: string | null;
     status: ReviewPassStatus;
     verdict: string | null;
@@ -1928,6 +1932,7 @@ export class SymphonyStore {
     reviewedTreeSha: string;
     sourceTaskId?: string | null;
     findingKey: string;
+    classification?:FindingClass;
     severity: 'critical' | 'high' | 'medium' | 'low';
     category: string;
     title: string;
@@ -1943,6 +1948,10 @@ export class SymphonyStore {
       .get(taskSet, input.passKind, input.findingKey) as Row | undefined;
     if (input.status && input.status !== 'open')
       throw new Error('Close findings through validated transitions only');
+    const classification=input.classification??'material_defect';
+    if(existing?.status==='open' && classification!==existing.classification &&
+       (classification==='subjective_judgment'||existing.classification==='mandatory_defect'))
+      throw Error('Cannot silently reclassify a defect');
     const ranks = ['low', 'medium', 'high', 'critical'];
     if (existing?.status === 'open' && ranks.indexOf(input.severity) < ranks.indexOf(String(existing.severity)))
       throw new Error('Close or independently withdraw a finding before lowering its severity');
@@ -1951,7 +1960,7 @@ export class SymphonyStore {
         .prepare(
           `UPDATE review_findings SET
         run_id = ?, review_pass_id = ?, cycle_num = ?, session_id = ?, reviewed_tree_sha = ?, source_task_id = ?,
-        severity = ?, category = ?, title = ?, detail = ?, files_json = ?, recommendation = ?,
+        classification = ?, severity = ?, category = ?, title = ?, detail = ?, files_json = ?, recommendation = ?,
         status = ?, resolved_by_task_id = NULL, updated_at = ?
         WHERE id = ?`,
         )
@@ -1962,6 +1971,7 @@ export class SymphonyStore {
           input.sessionId ?? null,
           input.reviewedTreeSha,
           input.sourceTaskId ?? null,
+          classification,
           input.severity,
           input.category,
           input.title,
@@ -1979,8 +1989,8 @@ export class SymphonyStore {
       .prepare(
         `INSERT INTO review_findings
       (run_id, review_pass_id, task_set, cycle_num, pass_kind, session_id, reviewed_tree_sha, source_task_id,
-       finding_key, severity, category, title, detail, files_json, recommendation, status, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       finding_key, classification, severity, category, title, detail, files_json, recommendation, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.runId,
@@ -1992,6 +2002,7 @@ export class SymphonyStore {
         input.reviewedTreeSha,
         input.sourceTaskId ?? null,
         input.findingKey,
+        classification,
         input.severity,
         input.category,
         input.title,
@@ -2037,7 +2048,7 @@ export class SymphonyStore {
     if (status === 'wont_fix') {
       const rank = ['low', 'medium', 'high', 'critical'];
       if (
-        !proof?.threshold ||
+        finding.classification==='mandatory_defect' || !proof?.threshold ||
         rank.indexOf(String(finding.severity)) < 0 ||
         rank.indexOf(String(finding.severity)) >= rank.indexOf(proof.threshold)
       )

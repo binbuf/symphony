@@ -1,0 +1,44 @@
+import {appendApproval,configRevision,readApprovals} from '../acceptance.js';
+import {standardCaptures} from '../captures.js';
+import type {Config} from '../config.js';
+import type {Paths} from '../paths.js';
+import {digest} from '../pilot/evidence.js';
+import type {SymphonyStore} from '../store/index.js';
+import {nowIso,UsageError} from '../util.js';
+
+export interface CalibrationContext{
+  store:SymphonyStore;taskSet:string;paths:Paths;config:Config;tree:string;goals:string;design:string;
+}
+const scope='__calibration__';
+function fingerprint(c:CalibrationContext,revision:string){
+  const {config,goals,design}=c;
+  const check=config.goals.calibration!;
+  const captureHash=check.manifest && standardCaptures(c.paths.root,
+    {...config,goals:{...config.goals,artPass:{...config.goals.artPass,
+      captureManifest:check.manifest,requiredModalities:[]}}},revision)?.captureHash;
+  return digest(JSON.stringify({revision,goals,design,policy:configRevision(config),captureHash}));
+}
+
+// Approval sets a reference for later tasks. It never authorizes final acceptance.
+export function calibrated(c:CalibrationContext){
+  const rule=c.config.goals.calibration!;
+  return readApprovals(c.paths,scope,c).some(a=>a.criterionId===rule.item &&
+    a.goalsSha256===c.goals && a.designManifestSha256===c.design &&
+    (!rule.approver||a.approver===rule.approver) && a.evidenceHash===fingerprint(c,a.revision));
+}
+export function requestCalibration(c:CalibrationContext){
+  const hash=fingerprint(c,c.tree);
+  if(c.store.listDecisions({taskSet:c.taskSet,kind:scope,limit:1})[0]?.rationale!==hash)
+    c.store.addDecision({taskSet:c.taskSet,kind:scope,summary:'Calibration pending for '+c.config.goals.calibration!.item,
+      rationale:hash});
+  return hash;
+}
+export function approveCalibration(c:CalibrationContext,approver:string,note?:string){
+  const rule=c.config.goals.calibration!;
+  if(!approver.trim()||rule.approver && rule.approver!==approver)throw new UsageError('Expected calibration approver '+(rule.approver??'name'),4);
+  const hash=fingerprint(c,c.tree);
+  if(c.store.listDecisions({taskSet:c.taskSet,kind:scope,limit:1})[0]?.rationale!==hash)
+    throw new UsageError('No pending calibration on these inputs. Run the probe first.',4);
+  appendApproval(c.paths,{taskId:scope,criterionId:rule.item,approver,revision:c.tree,
+    goalsSha256:c.goals,designManifestSha256:c.design,evidenceHash:hash,at:nowIso(),note},c);
+}
