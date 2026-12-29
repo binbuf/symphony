@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import React from 'react';
 import { render } from 'ink-testing-library';
 import { test } from 'node:test';
@@ -8,6 +9,77 @@ import { openMemoryStore } from '../src/store/index.js';
 import { tempDir } from './helpers.js';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+test('attach follows the next daemon after a gap, clears prior output and routes controls to the displayed run', async () => {
+  const store = openMemoryStore();
+  const paths = resolvePaths(tempDir());
+  mkdirSync(paths.symphony, { recursive: true });
+  const lock = (runId: string) => writeFileSync(paths.daemonLock, JSON.stringify({ runId, pid: process.pid }));
+  lock('old-run');
+  store.createRun({ id: 'old-run', pid: process.pid, status: 'running', mode: 'goals' });
+  store.addEvent({ runId: 'old-run', type: 'progress', message: 'old heartbeat' });
+  store.addEvent({ runId: 'old-run', type: 'watch', message: 'old watch' });
+  const app = render(React.createElement(App, {store, paths, pollMs: 25}));
+  const frame = async () => { await sleep(100); return app.lastFrame() ?? ''; };
+  try {
+    assert.match(await frame(), /old heartbeat/);
+    app.stdin.write('S');
+    assert.match(await frame(), /Stop daemon/);
+    store.updateRun('old-run', { status: 'paused', ended_at: new Date().toISOString() });
+    unlinkSync(paths.daemonLock);
+    assert.match(await frame(), /PAUSED/);
+    lock('new-run'); // The lock is acquired before SQLite registration.
+    assert.match(await frame(), /old-run/);
+    store.createRun({ id: 'new-run', pid: process.pid, status: 'running' });
+    const blank = await frame();
+    assert.match(blank, /new-run/);
+    assert.doesNotMatch(blank, /old-run|old heartbeat|old watch|Stop daemon|GOALS/);
+    store.addEvent({ runId: 'new-run', type: 'progress', message: 'new heartbeat' });
+    assert.match(await frame(), /new heartbeat/);
+    app.stdin.write('p');
+    await frame();
+    assert.equal(store.listControl({targetRunId:'old-run'}).length, 0);
+    assert.equal(store.nextPendingControl('new-run')?.action, 'pause');
+  } finally { app.unmount(); store.close(); }
+});
+
+test('a stop confirmation never transfers to a replacement lock, even before the next refresh', async () => {
+  const store = openMemoryStore();
+  const paths = resolvePaths(tempDir());
+  mkdirSync(paths.symphony, { recursive: true });
+  store.createRun({ id: 'first', pid: process.pid, status: 'running' });
+  const app = render(React.createElement(App, { store, paths, pollMs: 5000 }));
+  try {
+    await sleep(100);
+    app.stdin.write('S');
+    await sleep(100);
+    assert.match(app.lastFrame()!, /Stop daemon/);
+    writeFileSync(paths.daemonLock, JSON.stringify({runId:'next',pid:process.pid}));
+    store.createRun({ id: 'next', pid: process.pid, status: 'running' });
+    app.stdin.write('1');
+    await sleep(100);
+    assert.equal(store.listControl().length, 0);
+  } finally { app.unmount(); store.close(); }
+});
+
+test('named attaches follow only that set and explicit run snapshots remain pinned', async () => {
+  const store = openMemoryStore();
+  const paths = resolvePaths(tempDir());
+  store.createRun({id:'alpha1', taskSet:'alpha', pid:process.pid, status:'done'});
+  store.createRun({id:'beta1', taskSet:'beta', pid:process.pid, status:'running'});
+  store.addEvent({runId:'beta1', taskSet:'beta', type:'progress', message:'other set'});
+  const view = render(React.createElement(App, {store, paths, taskSet:'alpha', pollMs:25}));
+  const pinned = render(React.createElement(App, {store, paths, runId:'alpha1', pollMs:25}));
+  try {
+    await sleep(100);
+    assert.match(view.lastFrame()!, /alpha1/);
+    assert.doesNotMatch(view.lastFrame()!, /beta1|other set/);
+    store.createRun({id:'alpha2', taskSet:'alpha', pid:process.pid, status:'running'});
+    await sleep(100);
+    assert.match(view.lastFrame()!, /alpha2/);
+    assert.match(pinned.lastFrame()!, /alpha1/);
+  } finally { view.unmount(); pinned.unmount(); store.close(); }
+});
 
 test('late attach immediately shows the live child and pins its latest progress across noisy streams', async () => {
   const store = openMemoryStore();

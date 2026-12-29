@@ -918,8 +918,10 @@ export class SymphonyStore {
     return row ? (row as unknown as RunRow) : undefined;
   }
 
-  latestRun(): RunRow | undefined {
-    const row = this.db.prepare('SELECT * FROM runs ORDER BY started_at DESC, rowid DESC LIMIT 1').get() as Row | undefined;
+  latestRun(taskSet?: string): RunRow | undefined {
+    const where = taskSet === undefined ? '' : ' WHERE task_set = ?';
+    const row = this.db.prepare('SELECT * FROM runs' + where + ' ORDER BY started_at DESC, rowid DESC LIMIT 1')
+      .get(...(taskSet === undefined ? [] : [taskSet])) as Row | undefined;
     return row ? (row as unknown as RunRow) : undefined;
   }
 

@@ -37,9 +37,11 @@ function quitLabel(store: SymphonyStore, run: RunRow, paths: Paths): string {
 export interface AppProps {
   store: SymphonyStore;
   paths: Paths;
+  /** Pin an explicit snapshot. Normal attaches follow the current daemon. */
   runId?: string;
+  taskSet?: string;
   /** Called when the user detaches (q / Ctrl-C). The daemon is never stopped by detach. */
-  onDetach?: () => void;
+  onDetach?: (runId?: string) => void;
   /** Called when a stop-menu action is chosen; defaults to enqueuing control_queue. */
   onStop?: (action: StopAction, runId: string | undefined) => void;
   pollMs?: number;
@@ -102,7 +104,7 @@ function eventMatchesFilter(e: EventRow, filter: typeof FILTERS[number]): boolea
 
 /** Ink attach-only TUI client. q / Ctrl-C detach; S opens the explicit Stop menu modal. */
 export function App(props: AppProps): React.ReactElement {
-  const { store, paths, runId, onDetach, onStop, pollMs = 200, initial } = props;
+  const { store, paths, runId, taskSet, onDetach, onStop, pollMs = 200, initial } = props;
   const { exit } = useApp();
   const { stdout } = useStdout();
   const [run, setRun] = useState<RunRow | undefined>(initial?.run);
@@ -127,44 +129,68 @@ export function App(props: AppProps): React.ReactElement {
   const [goalsOpen, setGoalsOpen] = useState(false);
   const [stopMenu, setStopMenu] = useState(false);
   const lastEventId = useRef<number>(0);
-  const runIdRef = useRef<string | undefined>(runId);
+  const displayedId = useRef(initial?.run?.id);
   const storeRef = useRef(store);
   storeRef.current = store;
 
-  const activeRunId = (): string | undefined => {
-    if (runIdRef.current) return runIdRef.current;
+  // Bind actions to the rendered run, even if a new lock appears before
+  // React paints the next frame. A stale menu cannot control either daemon.
+  const controlTarget = (): string | undefined => {
+    if (!run || run.id !== displayedId.current) return;
     const lock = readDaemonLock(paths);
-    if (lock) return lock.runId;
-    return storeRef.current.latestRun()?.id;
+    if (lock && (lock.runId !== run.id || lock.pid !== run.pid)) return;
+    if (!lock && storeRef.current.latestRun(taskSet)?.id !== run.id) return;
+    return live(storeRef.current.getRun(run.id)) ? run.id : undefined;
   };
 
   const refresh = () => {
     const s = storeRef.current;
-    const id = activeRunId();
-    const r = id ? s.getRun(id) : s.latestRun();
-    if (r) {
-      runIdRef.current = r.id;
-      setRun(r);
-      setQuit(quitLabel(s, r, paths));
-      const modeScope = r.mode === 'goals' ? 'goals' : 'roadmap';
-      setTasks(s.listTasks(r.task_set, { modeScope }));
-      setProgress(progressSummary(progressView(s,r.task_set,modeScope)));
-      if (modeScope === 'goals') {
-        setGoals(s.listGoals(r.task_set));
-        setReviewPasses(s.listReviewPasses({ taskSet: r.task_set, limit: 20 }));
-        setOpenFindings(s.listReviewFindings({ taskSet: r.task_set, status: 'open', limit: 50 }));
-        setLatestAssessment(s.latestGapAssessment(r.task_set, r.id));
-      }
-      const byRole = new Map<string, number>();
-      for (const sess of s.listSessions({ taskSet: r.task_set })) {
-        const key = sess.role ?? sess.kind;
-        byRole.set(key, (byRole.get(key) ?? 0) + Number(sess.cost_usd ?? 0));
-      }
-      setRoleCosts([...byRole.entries()].filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]));
+    // During launch the lock can precede its SQLite row. Keep the last
+    // registered run on screen until the replacement is available.
+    const lock = runId ? undefined : readDaemonLock(paths);
+    const owner = lock && (taskSet === undefined || lock.taskSet === taskSet) ? s.getRun(lock.runId) : undefined;
+    const r = runId ? s.getRun(runId) : owner ?? s.latestRun(taskSet);
+    if (!r) return;
+    const id = r.id;
+    const modeScope = r.mode === 'goals' ? 'goals' : 'roadmap';
+    const nextTasks = s.listTasks(r.task_set, { modeScope });
+    if (id !== displayedId.current) {
+      displayedId.current = id;
+      lastEventId.current = 0;
+      setEvents([]);
+      setLatest(undefined);
+      setStopMenu(false);
+      setForceError(false);
+      setGoalsOpen(false);
+      setGoals([]);
+      setReviewPasses([]);
+      setOpenFindings([]);
+      setLatestAssessment(undefined);
+      const active = nextTasks.filter(t => !t.parent_id).findIndex(t =>
+        t.id === r.current_task_id || ['running', 'advising', 'verifying', 'reviewing'].includes(t.status));
+      setSelected(Math.max(0, active));
+      setOutputOffset(0);
+      setFollow(true);
     }
+    setRun(r);
+    setQuit(quitLabel(s, r, paths));
+    setTasks(nextTasks);
+    setProgress(progressSummary(progressView(s,r.task_set,modeScope)));
+    if (modeScope === 'goals') {
+      setGoals(s.listGoals(r.task_set));
+      setReviewPasses(s.listReviewPasses({ taskSet: r.task_set, limit: 20 }));
+      setOpenFindings(s.listReviewFindings({ taskSet: r.task_set, status: 'open', limit: 50 }));
+      setLatestAssessment(s.latestGapAssessment(r.task_set, r.id));
+    }
+    const byRole = new Map<string, number>();
+    for (const sess of s.listSessions({ taskSet: r.task_set })) {
+      const key = sess.role ?? sess.kind;
+      byRole.set(key, (byRole.get(key) ?? 0) + Number(sess.cost_usd ?? 0));
+    }
+    setRoleCosts([...byRole.entries()].filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]));
     // Start at the live tail. Replaying thousands of tool calls hides the
     // current phase for minutes when attaching to a long-running task.
-    if (!lastEventId.current && id) setLatest(s.listEvents({ runId: id, type: 'progress', limit: 1 })[0]);
+    if (!lastEventId.current) setLatest(s.listEvents({ runId: id, type: 'progress', limit: 1 })[0]);
     const newEvents = s.listEvents({ runId: id, afterId: lastEventId.current || undefined, limit: 200 });
     if (newEvents.length) {
       const current = newEvents.filter(e => e.type === 'progress').at(-1);
@@ -178,7 +204,7 @@ export function App(props: AppProps): React.ReactElement {
     refresh();
     const timer = setInterval(refresh, pollMs);
     return () => clearInterval(timer);
-  }, [pollMs]);
+  }, [pollMs, paths, runId, taskSet]);
 
   const isGoalsMode = run?.mode === 'goals' || goals.length > 0;
   const topTasks = tasks.filter((t) => !t.parent_id);
@@ -205,19 +231,21 @@ export function App(props: AppProps): React.ReactElement {
   const watchEvent = [...events].reverse().find((e) => e.type === 'watch');
 
   const detach = () => {
-    onDetach?.();
+    onDetach?.(run?.id);
     exit();
   };
 
   const chooseStop = (action: StopAction) => {
-    const id = activeRunId();
-    if (onStop) onStop(action, id);
-    else if (id && live(storeRef.current.getRun(id))) {
+    const id = controlTarget();
+    if (id && onStop) onStop(action, id);
+    else if (id) {
       storeRef.current.enqueueControl({ targetRunId: id, taskSet: run?.task_set ?? 'default', action });
       refresh();
       if (action === 'force_stop' && run?.id === id && run.pid) {
         setForceError(false);
-        void forceStopFallback(paths, id, run.pid, 4500).catch(() => setForceError(true));
+        void forceStopFallback(paths, id, run.pid, 4500).catch(() => {
+          if (displayedId.current === id) setForceError(true);
+        });
       }
     }
     setStopMenu(false);
@@ -249,8 +277,8 @@ export function App(props: AppProps): React.ReactElement {
     if (input === 'n') { setSelected((i) => Math.min(Math.max(0, topTasks.length - 1), i + 1)); return; }
     if (input === 'N') { setSelected((i) => Math.max(0, i - 1)); return; }
     if (input === 'p') {
-      const id = activeRunId();
-      if (!id || !live(storeRef.current.getRun(id))) return;
+      const id = controlTarget();
+      if (!id) return;
       const active = storeRef.current.quitControl(id)?.action;
       if (active === 'force_stop' || active === 'wrap_up') return;
       const action = active === 'pause' || active === 'stop' ? 'resume' : 'pause';
@@ -259,17 +287,17 @@ export function App(props: AppProps): React.ReactElement {
       return;
     }
     if (input === 'a') {
-      const id = activeRunId();
+      const id = controlTarget();
       if (id && selectedTask) storeRef.current.enqueueControl({ targetRunId: id, taskSet: run?.task_set ?? 'default', action: 'accept', args: { ids: [selectedTask.id] } });
       return;
     }
     if (input === 'w') {
-      const id = activeRunId();
+      const id = controlTarget();
       if (id) storeRef.current.enqueueControl({ targetRunId: id, taskSet: run?.task_set ?? 'default', action: 'watch_now' });
       return;
     }
     if (input === 'c') {
-      const id = activeRunId();
+      const id = controlTarget();
       if (id) storeRef.current.enqueueControl({ targetRunId: id, taskSet: run?.task_set ?? 'default', action: 'clear_halt' });
       return;
     }

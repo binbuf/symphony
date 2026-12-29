@@ -324,7 +324,7 @@ export async function main(argv: string[]): Promise<number> {
     return stopCommand(paths, log, { wrapUp: v['wrap-up'] === true, force: v.force === true });
   }
   if (cmd === 'attach') {
-    return runAttach({ paths, log });
+    return runAttach({ paths, log, taskSet: v.set });
   }
   if (cmd === 'status') {
     return statusCommand(paths, config, log, v.json === true, v.set, { cli,markdown:v.markdown });
@@ -494,9 +494,9 @@ export async function main(argv: string[]): Promise<number> {
       noTui: v['no-tui'] === true,
       foreground: v.foreground === true,
       taskSet: v.set,
-      attachTui: async (runId) => {
+      attachTui: async () => {
         const { runTui } = await import('./tui/index.js');
-        await runTui({ paths, log, runId });
+        await runTui({ paths, log, taskSet: v.set });
         return 0;
       },
     });

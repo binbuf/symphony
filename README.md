@@ -160,6 +160,11 @@ The TUI is **attach-only**: `q`, `Ctrl-C`, or closing the terminal detaches the 
 daemon and active LLM session continue. Stopping requires explicit intent (`S` Stop menu or
 `symphony stop`).
 
+Both `symphony attach` and the interactive view opened by `symphony run` follow
+daemon restarts automatically. During a restart the previous run stays visible
+until the next run registers. The view then switches to the new live output and
+closes any open Stop menu. Use `--set NAME` to follow only that task set.
+
 The TUI header shows the **Quit mode** for the attached run, including requests made from
 another terminal. It distinguishes queued requests, active requests and completed stops.
 

@@ -16,6 +16,7 @@ export interface TuiOptions {
   paths: Paths;
   store?: SymphonyStore;
   runId?: string;
+  taskSet?: string;
   log?: Logger;
   /** Disable alternate-screen escape sequences in tests that render to a plain string stream. */
   alternateScreen?: boolean;
@@ -30,15 +31,15 @@ export interface TuiResult {
   message?: string;
 }
 
-function describeRun(store: SymphonyStore, paths: Paths, runId?: string): { runId?: string; pid?: number; task?: string; status?: string } {
+function describeRun(store: SymphonyStore, paths: Paths, runId?: string, taskSet?: string): { runId?: string; pid?: number; task?: string; status?: string } {
   const lock = readDaemonLock(paths);
-  const id = runId ?? lock?.runId ?? store.latestRun()?.id;
+  const id = runId ?? store.latestRun(taskSet)?.id;
   const run = id ? store.getRun(id) : undefined;
   const tasks = run ? store.listTasks(run.task_set) : [];
   const running = tasks.find((t) => ['running', 'advising', 'verifying'].includes(t.status));
   return {
     ...(id ? { runId: id } : {}),
-    pid: lock?.pid ?? run?.pid,
+    pid: lock && lock.runId === id ? lock.pid : undefined,
     task: running?.id ?? run?.current_task_id ?? undefined,
     status: run?.status,
   };
@@ -55,6 +56,7 @@ export async function runTui(opts: TuiOptions): Promise<TuiResult> {
       ? false
       : (process.stdout.isTTY === true || opts.write !== undefined);
   let detached = false;
+  let displayedId = opts.runId;
   let restored = false;
   const restore = () => {
     if (restored) return;
@@ -76,14 +78,15 @@ export async function runTui(opts: TuiOptions): Promise<TuiResult> {
         store,
         paths: opts.paths,
         runId: opts.runId,
+        taskSet: opts.taskSet,
         pollMs: opts.pollMs,
-        onDetach: () => { detached = true; },
+        onDetach: id => { detached = true; displayedId = id; },
       }),
       { exitOnCtrlC: false, patchConsole: false },
     );
     await app.waitUntilExit();
     restore();
-    const info = describeRun(store, opts.paths, opts.runId);
+    const info = describeRun(store, opts.paths, displayedId, opts.taskSet);
     const live = info.pid !== undefined && pidAlive(info.pid);
     let message: string;
     if (live) {
@@ -106,7 +109,7 @@ export async function runTui(opts: TuiOptions): Promise<TuiResult> {
   }
 }
 
-export async function attachCommand(paths: Paths, log: Logger, runId?: string): Promise<number> {
-  await runTui({ paths, log, ...(runId ? { runId } : {}) });
+export async function attachCommand(paths: Paths, log: Logger, runId?: string, taskSet?: string): Promise<number> {
+  await runTui({ paths, log, runId, taskSet });
   return 0;
 }
