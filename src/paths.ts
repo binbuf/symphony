@@ -28,6 +28,8 @@ export interface PathOverrides {
 }
 
 export interface Paths {
+  /** Present only on private execution paths, never on controller paths. */
+  pilot?: import('./pilot/workspace.js').PilotWorkspace;
   workspacesDir: string;
   root: string;
   docs: string;

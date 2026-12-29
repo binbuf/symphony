@@ -16,6 +16,8 @@ import { notifySlack, slackProject } from '../slack.js';
 import { WatchMonitor, runWatchDigest } from '../monitors/watch.js';
 import type { Paths } from '../paths.js';
 import { assertStandardExecution } from '../pilot/profile.js';
+import { recoverPilotWorkspace } from '../pilot/workspace.js';
+import { checkpointPrefix } from '../git.js';
 import { parsePersistedSnapshot, runRalphLoop, newRunControl, unionProtectedPaths, type RalphFlags, type RunControl } from '../ralph/index.js';
 import { openStore, type SymphonyStore } from '../store/index.js';
 import { UsageError, ensureDir, nowIso, sleep, squash, stamp } from '../util.js';
@@ -49,23 +51,13 @@ export interface ReconcileResult {
  */
 export async function reconcileOrphans(
   store: SymphonyStore,
-  paths: Paths,
+  controller: Paths,
   config: Config,
   log?: Logger,
   recoveredRunId?: string,
   opts: { replan?: boolean } = {},
 ): Promise<ReconcileResult> {
   const out: ReconcileResult = { sessionsInterrupted: 0, tasksReset: 0, worktreesRecovered: 0 };
-  // Safely recover any stale Symphony-owned `.git/index.lock` (never removing foreign/empty/live locks).
-  if (gitAvailable() && gitToplevel(paths.root)) {
-    const idxRec = reconcileStaleIndexLock(paths.root, (deadRunId) => {
-      const r = store.getRun(deadRunId);
-      return Boolean(r && (!pidAlive(r.pid) || r.halt_category === 'daemon_crash' || deadRunId === recoveredRunId));
-    });
-    if (idxRec.recovered) {
-      log?.warn(`recovered stale Symphony git index.lock from dead pid ${idxRec.pid} (run ${idxRec.runId})`);
-    }
-  }
   const runs = new Map(store.listActiveRuns().map(r => [r.id, r]));
   const ids = new Set(store.orphanSessions().map(s => s.run_id));
   if (recoveredRunId) ids.add(recoveredRunId);
@@ -73,8 +65,24 @@ export async function reconcileOrphans(
     const run = store.getRun(id);
     if (run && (run.halt_category === 'daemon_crash' || id === recoveredRunId)) runs.set(id, run);
   }
-  for (const run of runs.values()) {
-    if (pidAlive(run.pid)) continue;
+  // Resolve every dead run before touching any index. A different task set's
+  // launcher must never restore a private checkpoint into the owner checkout.
+  const dead = [...runs.values()].filter(run => !pidAlive(run.pid)).map(run => {
+    const pilot = run.workspace_id ? recoverPilotWorkspace(controller, store, run.task_set, run.workspace_id) : undefined;
+    if (pilot && run.branch !== pilot.row.branch) throw new UsageError('Dead run workspace branch mismatch');
+    if (!pilot && store.getWorkspace(run.task_set)) throw new UsageError('Missing run workspace binding');
+    return { run, paths: pilot?.paths ?? controller };
+  });
+  const recoverIndex = (paths: Paths) => {
+    if (!gitAvailable() || !gitToplevel(paths.root)) return;
+    const idxRec = reconcileStaleIndexLock(paths.root, (deadRunId) => {
+      const r = store.getRun(deadRunId);
+      return Boolean(r && r.workspace_id === (paths.pilot?.row.id ?? null) && !pidAlive(r.pid));
+    });
+    if (idxRec.recovered) log?.warn(`recovered stale Symphony git index.lock from dead pid ${idxRec.pid} (run ${idxRec.runId})`);
+  };
+  if (!dead.length || dead.some(d => !d.paths.pilot)) recoverIndex(controller);
+  for (const { run, paths } of dead) {
     const tasks = new Set<string>();
     if (run.current_task_id) tasks.add(run.current_task_id);
     const sessions = store.orphanSessions(run.id);
@@ -105,18 +113,25 @@ export async function reconcileOrphans(
       }
     }
 
-    let protectedPaths: string[] = [];
-    if (run.mode === 'goals') {
+    if (paths.pilot) {
+      paths.pilot.assertCurrent();
+      recoverIndex(paths);
+    }
+    let protectedPaths: string[] = paths.pilot?.protectedPaths ?? [];
+    if (!paths.pilot && run.mode === 'goals') {
       let parsedGoals;
       try { parsedGoals = loadGoalsDoc(paths.goals, { maxBytes: config.goals.maxGoalsBytes }); } catch { /* fallback to config paths */ }
       protectedPaths = resolveEffectiveProtectedPaths(paths, config, store, run.task_set, parsedGoals);
     }
-    const deferToReplan = run.mode === 'goals' && opts.replan === true;
+    const deferToReplan = !paths.pilot && run.mode === 'goals' && opts.replan === true;
     for (const id of tasks) {
       const t = store.getTask(id, run.task_set);
       if (!t || t.mode_scope !== (run.mode ?? 'roadmap')) continue;
       // Leave `finalizing` tasks intact so Step 0a in runGoalLoop reconciles HEAD^{tree} === finalizing_tree_sha!
       if (!['running', 'advising', 'verifying'].includes(t.status)) continue;
+      if (paths.pilot && !t.parent_id && !t.pre_task_ref?.startsWith(checkpointPrefix(id, paths.pilot.row.id))) {
+        throw new UsageError('Missing or foreign pilot checkpoint for ' + id);
+      }
       if (deferToReplan) {
         // Explicit `--replan` routes protected-drift worktree recovery through runGoalLoop Step 0a's
         // approved protected-drift recovery path (preserving working + staged protected docs).
@@ -125,19 +140,20 @@ export async function reconcileOrphans(
           title: `Crash recovery deferred to --replan for ${id}`, tags: ['crash-recovery', 'replan'],
           content: 'Daemon crashed mid-task; worktree recovery deferred to explicit --replan protected-drift recovery.',
         });
-      } else if (config.git.checkpointMode === 'ref' && !t.parent_id && t.pre_task_ref && dirtyFiles(paths.root).length) {
+      } else if ((paths.pilot || config.git.checkpointMode === 'ref') && !t.parent_id && t.pre_task_ref && (paths.pilot || dirtyFiles(paths.root).length)) {
         if (!t.branch || currentBranch(paths.root) !== t.branch) {
           throw new UsageError(`Cannot restore ${id}: checkout branch ownership changed`, 4);
         }
         const preProtected = parsePersistedSnapshot(t.pre_protected_snapshot_json);
         const taskProtected = unionProtectedPaths(protectedPaths, preProtected);
         const saved = createCheckpoint(paths.root, id, `crash-${run.id}`, {
+          workspaceId: run.workspace_id ?? undefined,
           ...(taskProtected.length ? { preserveHeadFor: taskProtected } : {}),
         });
         if (!saved) throw new UsageError(`Cannot checkpoint interrupted work for ${id}; refusing restoration`, 4);
         if (!restoreCheckpoint(paths.root, t.pre_task_ref, saved, t.branch, {
           ...(taskProtected.length ? { skipPaths: taskProtected, allowProtectedDrift: false, preProtectedSnapshot: preProtected } : {}),
-          runId: recoveredRunId ?? run.id,
+          runId: paths.pilot ? run.id : recoveredRunId ?? run.id,
         })) {
           const replanHint = taskProtected.length
             ? ' If protected planning docs changed, run `symphony run --replan` to preserve doc edits and replan.'

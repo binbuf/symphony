@@ -1,0 +1,235 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { loadConfig, DEFAULTS } from '../src/config.js';
+import { acquireDaemonLock, releaseDaemonLock, reconcileOrphans, runPreflight } from '../src/daemon/index.js';
+import {
+  commitTreeRevision, createCheckpoint, currentBranch, headSha, realGitIndexPath, snapshotProtectedDocs, worktreeRevision,
+} from '../src/git.js';
+import { resolveProtectedPaths, runGoalLoop } from '../src/goals/index.js';
+import { createLogger } from '../src/logger.js';
+import { resolvePaths } from '../src/paths.js';
+import { newRunControl } from '../src/ralph/executor.js';
+import { openStore } from '../src/store/index.js';
+import { writeFakeFixture, writePilotProject } from './helpers.js';
+
+const git = (root: string, ...args: string[]) =>
+  execFileSync('git', ['--no-optional-locks', '-C', root, ...args], { encoding: 'utf8' }).trim();
+const taskSet = 'pilot';
+const goal = 'plan/GOALS.md';
+const companion = 'plan/GOALS.contract.json';
+const runId = 'controller';
+
+function setup(t: TestContext) {
+  const cleanup: Array<() => void> = [];
+  const temporary = (parent: string) => {
+    const base = realpathSync.native(parent);
+    const dir = mkdtempSync(join(base, 'symphony-routing-'));
+    cleanup.push(() => {
+      if (dirname(dir) === base && realpathSync.native(dir) === dir) rmSync(dir, { recursive: true });
+    });
+    return dir;
+  };
+  const root = temporary(tmpdir());
+  const workspacesDir = temporary(process.env.SYMPHONY_TEST_DURABLE_PARENT ?? homedir());
+  writePilotProject(root);
+  const paths = resolvePaths(root, { docs: 'plan', workspacesDir });
+  const config = loadConfig(paths).config;
+  const store = openStore(paths);
+  acquireDaemonLock(paths, { runId, pid: process.pid, taskSet });
+  t.after(() => { releaseDaemonLock(paths, runId); store.close(); cleanup.forEach(fn => fn()); });
+  const prepare = async () => (await import('../src/pilot/workspace.js')).preparePilotWorkspace;
+  return { paths, config, store, taskSet, root, prepare };
+}
+
+function fingerprint(root: string) {
+  return [currentBranch(root), headSha(root), readFileSync(realGitIndexPath(root)),
+    git(root, 'status', '--porcelain=v1', '--untracked-files=all', '--', '.', ':(exclude).symphony'),
+    readFileSync(join(root, 'README.md')), readFileSync(join(root, goal))];
+}
+
+test('pilot protects the companion beside custom goals without changing standard protection', t => {
+  const f = setup(t);
+  assert.ok(resolveProtectedPaths(f.paths, f.config).includes(companion));
+  assert.ok(!resolveProtectedPaths(f.paths, DEFAULTS).includes(companion));
+});
+
+test('pilot preflight requires the controller lock, clean product and safe, local planning inputs', async t => {
+  const f = setup(t);
+  const prepare = await f.prepare();
+  releaseDaemonLock(f.paths, runId);
+  assert.throws(() => prepare(f), /lock/);
+  acquireDaemonLock(f.paths, { runId, taskSet, pid: process.pid });
+  writeFileSync(join(f.root, 'README.md'), 'staged');
+  git(f.root, 'add', 'README.md');
+  writeFileSync(join(f.root, 'new code.ts'), 'new');
+  assert.throws(() => prepare(f), /README.md/);
+  assert.throws(() => prepare(f), /new code.ts/);
+  git(f.root, 'add', '-A', '--', 'README.md', 'new code.ts');
+  git(f.root, 'commit', '-qm', 'baseline');
+  f.config.goals.designDocs = ['../escape'];
+  assert.throws(() => prepare(f), /outside|escape/);
+  f.config.goals.designDocs = [];
+  symlinkSync(f.paths.workspacesDir, f.paths.designDir, 'junction');
+  assert.throws(() => prepare(f), /link|junction/);
+  assert.equal(f.store.getWorkspace(taskSet), undefined);
+});
+
+test('pilot creation resumes after intent and registration, keeps exact public bytes and disjoint authority', async t => {
+  const f = setup(t);
+  const prepare = await f.prepare();
+  writeFileSync(f.paths.goals, '# staged');
+  git(f.root, 'add', goal);
+  writeFileSync(f.paths.goals, '# Goals\n## Goals\n### G01 [must] Import\nWorking bytes.\n');
+  writeFileSync(join(f.root, companion), '{"version":1}');
+  const before = fingerprint(f.root);
+  for (const step of ['intent', 'registered']) {
+    assert.throws(() => prepare(f, s => { if (s === step) throw Error('interrupted ' + s); }), new RegExp('interrupted ' + step));
+  }
+  const w = prepare(f);
+  const p = w.paths;
+  assert.equal(w.row.status, 'ready');
+  assert.equal(p.root, w.row.worktree_path);
+  assert.notEqual(p.root, f.root);
+  assert.equal(p.db, f.paths.db);
+  assert.equal(p.daemonLock, f.paths.daemonLock);
+  assert.equal(p.stop, f.paths.stop);
+  assert.equal(p.runs, f.paths.runs);
+  assert.deepEqual(readFileSync(p.goals), readFileSync(f.paths.goals));
+  assert.equal(readFileSync(join(p.root, companion), 'utf8'), '{"version":1}');
+  assert.equal(git(p.root, 'rev-parse', ':' + goal), git(f.root, 'rev-parse', 'HEAD:' + goal));
+  assert.notEqual(git(p.root, 'rev-parse', ':' + goal), git(f.root, 'rev-parse', ':' + goal));
+  assert.equal(prepare(f).row.id, w.row.id);
+  assert.throws(() => runPreflight({ paths: resolvePaths(p.root), config: DEFAULTS, skipCatalog: true }), /managed worktree/);
+  assert.throws(() => prepare({ ...f, paths: { ...f.paths, workspacesDir: join(f.paths.workspacesDir, 'new') } }), /root|location/);
+  assert.deepEqual(fingerprint(f.root), before);
+  writeFileSync(join(p.root, companion), 'tampered');
+  assert.throws(() => prepare(f), /protected.*GOALS.contract.json/i);
+  writeFileSync(join(p.root, companion), '{"version":1}');
+  writeFileSync(join(f.root, companion), 'owner change');
+  assert.throws(() => prepare(f), /protected.*GOALS.contract.json/i);
+});
+
+test('pilot refuses a foreign creation path and never replaces a missing ready workspace', async t => {
+  const f = setup(t);
+  const prepare = await f.prepare();
+  assert.throws(() => prepare(f, s => { if (s === 'intent') throw Error('interrupted'); }), /interrupted/);
+  const row = f.store.getWorkspace(taskSet)!;
+  mkdirSync(row.worktree_path, { recursive: true });
+  const foreign = join(row.worktree_path, 'foreign');
+  writeFileSync(foreign, 'keep');
+  assert.throws(() => prepare(f), /ownership|ambiguous|unregistered/i);
+  assert.equal(readFileSync(foreign, 'utf8'), 'keep');
+  const g = setup(t);
+  const w = prepare(g);
+  const moved = join(dirname(w.paths.root), 'moved');
+  git(g.root, 'worktree', 'unlock', w.paths.root);
+  git(g.root, 'worktree', 'move', w.paths.root, moved);
+  assert.throws(() => prepare(g), /missing|ownership|registration|overlap/);
+  assert.equal(existsSync(w.paths.root), false);
+  assert.equal(headSha(moved), w.row.base_sha);
+});
+
+test('pilot orphan recovery uses the dead run workspace before index handling even after a different set starts', async t => {
+  const f = setup(t);
+  const w = (await f.prepare())(f);
+  const { store, root } = f;
+  const cp = createCheckpoint(w.paths.root, 'D01', 'pre', { workspaceId: w.row.id, captureIndex: true, preserveHeadFor: w.protectedPaths })!;
+  assert.ok(cp.ref.startsWith('refs/symphony/pilots/' + w.row.id + '/checkpoints/D01/'));
+  store.createRun({ id: 'dead', taskSet, workspaceId: w.row.id, mode: 'goals', pid: 999999, branch: w.row.branch, status: 'running', currentTaskId: 'D01' });
+  store.upsertTask({ id: 'D01', taskSet, modeScope: 'goals', title: 'work', status: 'running', preTaskRef: cp.ref,
+    branch: w.row.branch, preProtectedSnapshotJson: JSON.stringify(snapshotProtectedDocs(w.paths.root, w.protectedPaths)) });
+  writeFileSync(join(w.paths.root, 'README.md'), 'unfinished worker');
+  writeFileSync(join(root, 'README.md'), 'owner staged');
+  git(root, 'add', 'README.md');
+  writeFileSync(join(root, 'README.md'), 'owner unstaged');
+  const before = fingerprint(root);
+  const indexLock = realGitIndexPath(w.paths.root) + '.lock';
+  writeFileSync(indexLock, 'SYMPHONY_INDEX_LOCK v1 pid=999999 run=dead\n');
+  releaseDaemonLock(f.paths, runId);
+  acquireDaemonLock(f.paths, { runId, pid: process.pid, taskSet: 'other' });
+  const stats = await reconcileOrphans(store, resolvePaths(root), DEFAULTS);
+  assert.equal(stats.worktreesRecovered, 1);
+  assert.equal(existsSync(indexLock), false);
+  assert.equal(git(w.paths.root, 'diff', '--', 'README.md'), '');
+  assert.equal(store.getTask('D01', taskSet)?.status, 'pending');
+  assert.deepEqual(fingerprint(root), before);
+  assert.equal((await reconcileOrphans(store, resolvePaths(root), DEFAULTS)).worktreesRecovered, 0);
+});
+
+test('pilot finalization recovers only the exact private commit, preserves baseline planning blobs and enqueues once', async t => {
+  const f = setup(t);
+  writeFileSync(join(f.root, companion), '{}');
+  writeFileSync(f.paths.goals, '# Goals\n## Goals\n### G01 [must] Import\nEdited.\n');
+  const prepare = await f.prepare();
+  const w = prepare(f);
+  const { store } = f;
+  const root = w.paths.root;
+  const before = fingerprint(f.root);
+  writeFileSync(join(root, 'result.txt'), 'candidate');
+  const candidate = commitTreeRevision(root, w.protectedPaths)!.tree;
+  const assessment = worktreeRevision(root, w.protectedPaths)!.tree;
+  assert.notEqual(candidate, assessment);
+  assert.equal(git(root, 'rev-parse', candidate + ':' + goal), git(f.root, 'rev-parse', 'HEAD:' + goal));
+  assert.equal(git(root, 'ls-tree', candidate, '--', companion), '');
+  store.createRun({ id: runId, taskSet, mode: 'goals', workspaceId: w.row.id, pid: process.pid, branch: w.row.branch });
+  store.upsertTask({ id: 'D01', title: 'test', taskSet, modeScope: 'goals', status: 'finalizing', branch: w.row.branch,
+    baseSha: w.row.base_sha, finalizingTreeSha: candidate, finalizingNonProtectedTreeSha: assessment, approvedTreeSha: candidate });
+  const control = newRunControl();
+  control.pauseRequested = true;
+  const resume = () => runGoalLoop({ paths: prepare(f).paths, config: f.config, taskSet, store, runId, log: createLogger(), control });
+  await resume();
+  assert.equal(store.getTask('D01', taskSet)?.status, 'reviewing');
+  store.updateTask('D01', taskSet, {status: 'finalizing'});
+  const sha = git(root, 'commit-tree', candidate, '-p', w.row.base_sha, '-m', 'reviewed');
+  w.recordIntent('D01', sha, candidate, assessment);
+  git(root, 'update-ref', 'HEAD', sha, w.row.base_sha);
+  await resume();
+  await resume();
+  assert.equal(store.getTask('D01', taskSet)?.status, 'done');
+  assert.equal(store.getWorkspace(taskSet)?.current_sha, sha);
+  assert.deepEqual(store.listReviewPasses({taskSet}).map(p => p.pass_kind).sort(), ['art_pass', 'code_review']);
+  assert.deepEqual(fingerprint(f.root), before);
+  const other = git(root, 'commit-tree', candidate, '-p', sha, '-m', 'unapproved');
+  git(root, 'update-ref', 'HEAD', other, sha);
+  assert.throws(() => prepare(f), /tip|commit/);
+});
+
+test('pilot runs fixture worker and reviewers in the private checkout with logs on the controller', async t => {
+  const f = setup(t);
+  const w = (await f.prepare())(f);
+  const { store, config } = f;
+  const before = fingerprint(f.root);
+  config.verify.command = 'node -e "if (!require(\'fs\').existsSync(\'product.txt\')) process.exit(1)"';
+  config.retry.maxAttempts = 1;
+  config.git.autoIgnoreUntracked = false;
+  config.limits.maxSessionsPerRun = 6;
+  const fixture = (name: string, text: string) => writeFakeFixture(w.paths.root, name + '.jsonl', text);
+  fixture('D01.advisor_pre', 'VERDICT: APPROVED');
+  fixture('D01.author_review', 'Plan.\nAUTHOR_STATUS: SATISFIED');
+  fixture('D01.ralph_start', JSON.stringify({recommendedRole: 'workhorse', brief: 'Create product.txt', subtasks: [], sliceComplete: false}));
+  fixture('D01.ralph_end', JSON.stringify({sliceComplete: true, handoff: 'Created product.txt', notes: []}));
+  fixture('D01.code_review', JSON.stringify({verdict: 'clean', summary: 'Reviewed product.txt'}));
+  fixture('D01.advisor_post', 'VERDICT: APPROVED');
+  fixture('D01.execution', 'SYMPHONY_RESULT\nstatus: done\nsummary: implemented\nEND_SYMPHONY_RESULT');
+  const script = join(w.paths.root, '.symphony', 'fixtures', 'D01.execution.jsonl');
+  writeFileSync(script, JSON.stringify({type: 'fake_write', path: 'product.txt', content: 'result'}) + '\n' + readFileSync(script, 'utf8'));
+  store.createRun({ id: runId, taskSet, mode: 'goals', workspaceId: w.row.id, pid: process.pid, branch: w.row.branch });
+  store.upsertTask({ id: 'D01', title: 'Implement', taskSet, modeScope: 'goals', status: 'pending',
+    specMarkdown: '# Test\n## Goal\nImplement\n## Scope\nproduct.txt\n## Done when\nresult', goalIds: ['G01'] });
+  const result = await runGoalLoop({ paths: w.paths, config, taskSet, store, runId, log: createLogger(), flags: {maxTasks: 1} });
+  const task = store.getTask('D01', taskSet)!;
+  assert.equal(task.status, 'done', JSON.stringify({result, task}));
+  assert.equal(task.final_commit_sha, w.row.current_sha);
+  assert.equal(git(f.root, 'show', task.final_commit_sha + ':product.txt'), 'result');
+  assert.ok(task.checkpoint_ref?.includes('/pilots/' + w.row.id + '/'));
+  assert.equal(existsSync(join(f.root, 'product.txt')), false);
+  assert.equal(existsSync(join(w.paths.root, '.symphony', 'symphony.db')), false);
+  assert.ok(store.listSessions({runId}).some(s => s.kind === 'advisor_post'));
+  assert.ok(store.listSessions({runId}).some(s => s.kind === 'code_review'));
+  assert.ok(store.listSessions({runId}).every(s => s.prompt_path?.startsWith(f.paths.runs)));
+  assert.deepEqual(fingerprint(f.root), before);
+});

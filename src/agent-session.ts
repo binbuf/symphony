@@ -157,6 +157,12 @@ function eventMessage(ev: NormalizedEvent): string {
  * available) a sessions row and stream events in SQLite. Read-only auxiliary sessions fail closed.
  */
 export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHandle {
+  if (opts.paths.pilot) {
+    opts.paths.pilot.assertCurrent();
+    if (opts.cwd && opts.cwd !== opts.paths.root) throw new UsageError('Pilot sessions require the private worktree');
+  } else if (opts.config.execution.profile === 'trusted_local') {
+    throw new UsageError('Pilot sessions require a recorded workspace');
+  }
   const spec = opts.spec ?? resolveSession(opts.config, {
     role: opts.role,
     cli: opts.cli,

@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { activeAuxiliaryRoles } from '../advisor/index.js';
 import { assertReadOnlyProvider } from '../agent-session.js';
+import { assertControllerRoot } from '../daemon/lock.js';
 import { isFlexVariant, resolveSession, resolveVerify, standardFlexVariant, type CliOverrides, type Config } from '../config.js';
 import type { Check } from '../doctor.js';
 import type { Paths } from '../paths.js';
@@ -15,6 +16,7 @@ export const PILOT_NOTICE = 'trusted_local is inspection only until all Stage 2A
 
 export function assertStandardExecution(paths: Paths, config: Config, set = 'default'): void {
   if (config.execution.profile === 'trusted_local') throw new UsageError(PILOT_NOTICE);
+  assertControllerRoot(paths);
   if (set === 'default') return; // reserved by the schema, no pilot can own this set
   if (inspectTaskSet(paths, set).workspace) throw new UsageError('Task set ' + set + ' is bound to a trusted_local workspace');
 }

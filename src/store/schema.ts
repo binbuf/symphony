@@ -445,6 +445,11 @@ WHEN OLD.workspace_id IS NOT NEW.workspace_id OR OLD.task_set <> NEW.task_set
   OR (NEW.workspace_id IS NOT NULL AND NEW.mode <> 'goals')
 BEGIN SELECT RAISE(ABORT, 'cannot change run workspace identity'); END;
 ` },
+  { version: 9, name: 'pilot-projections-and-ref-intent', sql: `
+ALTER TABLE workspaces ADD COLUMN projection_json TEXT;
+ALTER TABLE workspaces ADD COLUMN pending_commit TEXT;
+ALTER TABLE workspaces ADD COLUMN pending_task TEXT;
+` },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

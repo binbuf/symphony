@@ -285,8 +285,20 @@ function toDynamicTaskObject(row: TaskRow): Task {
  */
 export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult> {
   const flags = opts.flags ?? {};
+  const pilot = opts.paths.pilot;
+  if (pilot || opts.config.execution.profile === 'trusted_local' || opts.store.getRun(opts.runId)?.workspace_id) {
+    if (!pilot || opts.config.execution.profile !== 'trusted_local' || opts.config.git.checkpointMode !== 'ref' ||
+        pilot.row.id !== opts.store.getRun(opts.runId)?.workspace_id || pilot.row.task_set !== opts.taskSet ||
+        pilot.paths !== opts.paths || flags.baseline !== undefined || flags.replan) {
+      throw new UsageError('Missing or mismatched pilot workspace context');
+    }
+    pilot.assertCurrent();
+    if (pilot.row.pending_task && !opts.store.getTask(pilot.row.pending_task, opts.taskSet)?.finalizing_tree_sha) {
+      throw new UsageError('Incomplete pilot finalization intent');
+    }
+  }
   const computeProtectedPaths = (doc: ParsedGoalsDoc): string[] =>
-    resolveEffectiveProtectedPaths(opts.paths, opts.config, opts.store, opts.taskSet, doc);
+    pilot?.protectedPaths ?? resolveEffectiveProtectedPaths(opts.paths, opts.config, opts.store, opts.taskSet, doc);
 
   let goalsDoc = loadGoalsDoc(opts.paths.goals, { maxBytes: opts.config.goals.maxGoalsBytes });
   let manifest = buildDesignManifest(opts.paths, opts.config, goalsDoc);
@@ -312,7 +324,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     }
     initialBase = resolved;
   } else {
-    initialBase = headSha(ctx.paths.root) || EMPTY_TREE_SHA;
+    initialBase = pilot?.row.base_sha ?? (headSha(ctx.paths.root) || EMPTY_TREE_SHA);
   }
 
   const runner = makeRunner(ctx);
@@ -421,6 +433,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     currentDesignContextFor(activeGoals, role);
 
   const refreshPlanningDocs = () => {
+    pilot?.assertCurrent();
     goalsDoc = loadGoalsDoc(ctx.paths.goals, { maxBytes: ctx.config.goals.maxGoalsBytes });
     manifest = buildDesignManifest(ctx.paths, ctx.config, goalsDoc);
     protectedPaths = computeProtectedPaths(goalsDoc);
@@ -491,11 +504,21 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
 
     // 1. Crash reconciliation for Git-committed / DB-unfinalized task (`status === 'finalizing'`).
     if (ut.status === 'finalizing' && ctx.store.pendingSubtasks(ut.id, ctx.taskSet).length) {
+      if (pilot) throw new UsageError('Cannot recover pilot finalization with pending subtasks');
       // A prior version may have promoted this parent with an unfinished obligation.
       ctx.store.updateTask(ut.id, ctx.taskSet, { status: 'running', approved_tree_sha: null });
     } else if (ut.status === 'finalizing' && ut.finalizing_tree_sha) {
       const headTree = git(ctx.paths.root, ['rev-parse', 'HEAD^{tree}']).stdout;
-      if (headTree === ut.finalizing_tree_sha) {
+      if (pilot && (ut.branch !== pilot.row.branch || ut.base_sha !== pilot.row.current_sha ||
+        !ut.finalizing_non_protected_tree_sha || (pilot.row.pending_task && pilot.row.pending_task !== ut.id))) {
+        throw new UsageError('Mismatched pilot finalization intent');
+      }
+      const landed = !pilot || (!!pilot.row.pending_commit && headSha(ctx.paths.root) === pilot.row.pending_commit);
+      if (landed && headTree === ut.finalizing_tree_sha) {
+        if (pilot && (commitTreeRevision(ctx.paths.root, recoveryProtected)?.tree !== headTree ||
+            worktreeRevision(ctx.paths.root, ctx.exclude)?.tree !== ut.finalizing_non_protected_tree_sha)) {
+          throw new UsageError('Private candidate changed during finalization recovery');
+        }
         // Sync index atomically preserving staged protected edits (in case crash occurred between update-ref and index swap).
         if (recoveryProtected.length) {
           const swap = atomicReplaceIndexPreserving(ctx.paths.root, ut.finalizing_tree_sha, recoveryProtected, { runId: ctx.runId });
@@ -508,6 +531,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         const completedCount = allGoalTasks.filter((t) => ['done', 'accepted'].includes(t.status)).length + 1;
         const changed = changedFilesSince(ctx.paths.root, ut.base_sha ?? EMPTY_TREE_SHA, ctx.exclude);
         ctx.store.transaction(() => {
+          pilot?.finish(ut.id, effectiveSha!, ut.finalizing_tree_sha!, nonProt);
           ctx.store.updateTask(ut.id, ctx.taskSet, {
             status: 'done',
             ...(effectiveSha ? { final_commit_sha: effectiveSha } : {}),
@@ -538,7 +562,10 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         continue;
       }
       // Git commit had not landed yet; downgrade to `reviewing` for normal resumption/replan.
-      ctx.store.updateTask(ut.id, ctx.taskSet, { status: 'reviewing' });
+      ctx.store.transaction(() => {
+        pilot?.abandonIntent(ut.id);
+        ctx.store.updateTask(ut.id, ctx.taskSet, { status: 'reviewing' });
+      });
     }
 
     // 2. Explicit operator recovery via `--replan`: supersede unfinished task & safely restore non-protected code.
@@ -654,6 +681,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
   }
 
   // ── Step 0b: Complete all outstanding pending durable review_passes BEFORE Gap Analysis ──
+  if (pilot && ctx.control.pauseRequested) return { exitCode: 0, status: 'paused', processed: budgetState.processed };
   const revHalt = await drainPendingReviews();
   if (revHalt) return revHalt;
 

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { Config } from '../config.js';
 import { dirtyFiles, type ProtectedSnapshot } from '../git.js';
 import { rel, type Paths } from '../paths.js';
@@ -60,6 +60,7 @@ function walkDesignFiles(absTarget: string, root: string, out: Map<string, strin
 export function resolveProtectedPaths(paths: Paths, config: Config, goalsDoc?: ParsedGoalsDoc): string[] {
   const raw: string[] = [
     rel(paths.root, paths.goals),
+    ...(config.execution.profile === 'trusted_local' ? [rel(paths.root, join(dirname(paths.goals), 'GOALS.contract.json'))] : []),
     rel(paths.root, paths.designDir),
     ...config.goals.designDocs,
     ...(goalsDoc?.frontMatter.designDocs ?? []),

@@ -1,5 +1,7 @@
-import { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs';
 import type { Paths } from '../paths.js';
+import { dirname, join } from 'node:path';
+import { currentBranch } from '../git.js';
 import { UsageError, ensureDir, nowIso } from '../util.js';
 
 export interface DaemonLock {
@@ -7,6 +9,26 @@ export interface DaemonLock {
   pid: number;
   taskSet: string;
   startedAt: string;
+}
+
+export function assertControllerRoot(paths: Paths): void {
+  for (let p = paths.root; ; p = dirname(p)) {
+    const dotGit = lstatSync(join(p, '.git'), { throwIfNoEntry: false });
+    if (dotGit) {
+      if (existsSync(join(dirname(p), '.symphony-pilot')) || (dotGit.isFile() && currentBranch(p).startsWith('symphony/pilot/'))) {
+        throw new UsageError('Cannot start a controller from a managed worktree');
+      }
+      return;
+    }
+    if (p === dirname(p)) return;
+  }
+}
+
+export function assertControllerLock(paths: Paths, taskSet?: string): void {
+  const lock = readDaemonLock(paths);
+  if (!lock || lock.pid !== process.pid || (taskSet && lock.taskSet !== taskSet)) {
+    throw new UsageError('Workspace operation requires the controller lock');
+  }
 }
 
 export interface RecoveryLock {
@@ -114,6 +136,7 @@ function ambiguousLockError(paths: Paths): UsageError {
  * original lock re-read and revalidated before replacement.
  */
 export function acquireDaemonLock(paths: Paths, info: Omit<DaemonLock, 'startedAt'> & { startedAt?: string }, opts: AcquireLockOptions = {}): AcquireLockResult {
+  assertControllerRoot(paths);
   ensureDir(paths.symphony);
   const next: DaemonLock = { ...info, startedAt: info.startedAt ?? nowIso() };
   const content = `${JSON.stringify(next, null, 2)}\n`;

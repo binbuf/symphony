@@ -21,6 +21,7 @@ import {
   commitAll,
   commitExactTree,
   commitTreeRevision,
+  checkpointPrefix,
   createCheckpoint,
   currentBranch,
   diffProtectedSnapshots,
@@ -379,15 +380,17 @@ export function candidateTreeForReview(
 ): { tree: string; ref?: string } | undefined {
   if (config.git.checkpointMode === 'ref') {
     const refs: string[] = [];
+    const prefix = checkpointPrefix(taskId, paths.pilot?.row.id);
+    if (paths.pilot && !taskRow?.checkpoint_ref?.startsWith(prefix)) return undefined;
     if (taskRow?.checkpoint_ref) refs.push(taskRow.checkpoint_ref);
-    const prefix = `refs/symphony/checkpoints/${taskId.replace(/[^A-Za-z0-9._-]+/g, '-')}/`;
     const listed = git(paths.root, ['for-each-ref', '--sort=-creatordate', '--format=%(refname)', prefix]);
-    if (listed.code === 0 && listed.stdout) refs.push(...listed.stdout.split('\n').filter(Boolean));
+    if (!paths.pilot && listed.code === 0 && listed.stdout) refs.push(...listed.stdout.split('\n').filter(Boolean));
     for (const ref of refs) {
       const tree = git(paths.root, ['rev-parse', '--verify', `${ref}^{tree}`]);
       if (tree.code === 0 && tree.stdout) return { tree: tree.stdout, ref };
     }
   }
+  if (paths.pilot) return undefined;
   const rev = protectedPaths.length
     ? commitTreeRevision(paths.root, protectedPaths)
     : worktreeRevision(paths.root);
@@ -504,6 +507,7 @@ export function checkRunCeilings(ctx: SharedRunCtx, taskId?: string): RalphHalt 
 
 /** Check whether any protected human-authored document drifted mid-task. */
 export function checkProtectedDrift(ctx: SharedRunCtx, taskId: string): { drifted: boolean; files: string[]; checkpointRef?: string } {
+  ctx.paths.pilot?.assertCurrent();
   const row = ctx.store.getTask(taskId, ctx.taskSet);
   const pre = parsePersistedSnapshot(row?.pre_protected_snapshot_json);
   const effectiveProtected = unionProtectedPaths(ctx.protectedPaths, pre);
@@ -511,7 +515,7 @@ export function checkProtectedDrift(ctx: SharedRunCtx, taskId: string): { drifte
   const now = snapshotProtectedDocs(ctx.paths.root, effectiveProtected);
   const files = diffProtectedSnapshots(pre, now);
   if (!files.length) return { drifted: false, files: [] };
-  const cp = createCheckpoint(ctx.paths.root, taskId, 'protected-drift', { preserveHeadFor: effectiveProtected });
+  const cp = createCheckpoint(ctx.paths.root, taskId, 'protected-drift', { preserveHeadFor: effectiveProtected, workspaceId: ctx.paths.pilot?.row.id });
   const detail = `protected_docs_modified: ${files.join(', ')} changed during ${taskId}; refused to commit or revert protected docs${cp ? ` (non-protected code preserved at ${cp.ref})` : ''}. Run \`symphony run --replan\` to keep doc edits and replan, or revert doc edits and retry.`;
   ctx.store.updateTask(taskId, ctx.taskSet, { status: 'blocked', summary: detail });
   addEvent(ctx, { taskId, type: 'protected_docs_modified', level: 'error', message: detail, payload: { files, checkpointRef: cp?.ref ?? null } });
@@ -520,7 +524,11 @@ export function checkProtectedDrift(ctx: SharedRunCtx, taskId: string): { drifte
 
 /** Preserve unsuccessful edits before allowing a different task into this checkout. */
 export function isolateFailedWork(ctx: SharedRunCtx, task: Task): string | undefined {
+  ctx.paths.pilot?.assertCurrent();
   const row = ctx.store.getTask(task.id, ctx.taskSet);
+  if (ctx.paths.pilot && !row?.pre_task_ref?.startsWith(checkpointPrefix(task.id, ctx.paths.pilot.row.id))) {
+    return 'Missing or foreign pilot checkpoint';
+  }
   if (!row?.pre_task_ref || !row.branch || currentBranch(ctx.paths.root) !== row.branch) {
     return `Cannot establish checkout ownership for ${task.id}; leaving worktree untouched`;
   }
@@ -534,13 +542,14 @@ export function isolateFailedWork(ctx: SharedRunCtx, task: Task): string | undef
     }
   }
   const failed = createCheckpoint(ctx.paths.root, task.id, `failed-${stamp()}`, {
+    workspaceId: ctx.paths.pilot?.row.id,
     ...(effectiveProtected.length ? { preserveHeadFor: effectiveProtected } : {}),
   });
   if (!failed) return `Could not preserve failed work for ${task.id}; leaving worktree untouched`;
   const restored = restoreCheckpoint(ctx.paths.root, row.pre_task_ref, failed, row.branch, {
     ...(effectiveProtected.length ? { skipPaths: effectiveProtected, allowProtectedDrift: false, preProtectedSnapshot: preProtected } : {}),
     runId: ctx.runId,
-    allowHeadAdvance: true,
+    allowHeadAdvance: !ctx.paths.pilot,
   });
   ctx.store.addNote({
     taskSet: ctx.taskSet,
@@ -806,6 +815,7 @@ async function runExecutionWithTimeoutCheck(
             maxReruns: ctx.config.timeoutCheck.maxRerunsOnKill,
             blockOnly: block,
             checkpoint: () => createCheckpoint(ctx.paths.root, task.id, `timeout-${handle.id}`, {
+            workspaceId: ctx.paths.pilot?.row.id,
               ...(ctx.protectedPaths.length ? { preserveHeadFor: ctx.protectedPaths } : {}),
             })?.ref,
             kill: () => handle.kill(block ? 'interrupt' : 'timeout'),
@@ -890,6 +900,7 @@ function checkpointSlice(
 ): { commit?: CommitOutcome; checkpointRef?: string } {
   if (ctx.config.git.checkpointMode === 'ref') {
     const cp = createCheckpoint(ctx.paths.root, task.id, `slice-${sliceIndex}`, {
+      workspaceId: ctx.paths.pilot?.row.id,
       ...(ctx.protectedPaths.length ? { preserveHeadFor: ctx.protectedPaths } : {}),
     });
     if (cp) ctx.store.updateTask(task.id, ctx.taskSet, { checkpoint_ref: cp.ref });
@@ -1136,6 +1147,7 @@ function resolveEffectivePreReviewMode(config: Config, modeScope: ModeScope, ove
 // ── Shared single-task Ralph + Advisor execution engine ───────────────────────
 
 export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions = {}): Promise<TaskOutcome> {
+  ctx.paths.pilot?.assertCurrent();
   let row = ctx.store.getTask(task.id, ctx.taskSet)!;
   if (row.status === 'done' || row.status === 'accepted') return { kind: 'done' };
   if ((row.status === 'blocked' || row.status === 'failed') && !ctx.flags.retry) {
@@ -1158,6 +1170,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
   const preTaskRef = resumeReview
     ? row.pre_task_ref
     : createCheckpoint(ctx.paths.root, task.id, 'pre', {
+      workspaceId: ctx.paths.pilot?.row.id,
       captureIndex: true,
       ...(ctx.protectedPaths.length ? { preserveHeadFor: ctx.protectedPaths } : {}),
     })?.ref;
@@ -1767,6 +1780,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
         const cp = checkpointSlice(ctx, task, item, sessionCount, itemDone, expectedBranch);
         if (cp.commit?.status === 'committed') {
           const baseline = createCheckpoint(ctx.paths.root, task.id, 'pre', {
+            workspaceId: ctx.paths.pilot?.row.id,
             captureIndex: true,
             ...(ctx.protectedPaths.length ? { preserveHeadFor: ctx.protectedPaths } : {}),
           });
@@ -1867,6 +1881,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
     }
     if (ctx.config.git.checkpointMode === 'ref') {
       const cp = createCheckpoint(ctx.paths.root, task.id, `review-${stamp()}`, {
+        workspaceId: ctx.paths.pilot?.row.id,
         ...(ctx.protectedPaths.length ? { preserveHeadFor: ctx.protectedPaths } : {}),
       });
       if (!cp) return { kind: 'halted', halt: { category: 'git', reason: 'Could not checkpoint candidate', taskId: task.id } };
@@ -2032,6 +2047,7 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
   const message = renderCommitMessage(ctx.config.git.commitMessageTemplate, task.id, task.title, 'done');
   const commit = commitExactTree(ctx.paths.root, commitTreeSha, message, {
     expectedBranch,
+    beforeRef: ctx.paths.pilot ? sha => ctx.paths.pilot!.recordIntent(task.id, sha, commitTreeSha, nonProtectedTreeSha) : undefined,
     ...(ctx.protectedPaths.length ? { preserveIndexFor: ctx.protectedPaths, runId: ctx.runId } : {}),
   });
   if (commit.status === 'failed') {
@@ -2042,10 +2058,11 @@ export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOption
     return { kind: 'halted', halt: { category: 'git', reason: `final HEAD tree ${headTree.slice(0, 12)} does not match reviewed commit tree ${commitTreeSha.slice(0, 12)}`, taskId: task.id } };
   }
   // Handle `commitExactTree` returning `clean` (no new commit SHA) by resolving current `headSha`.
-  const effectiveCommitSha = commit.status === 'committed' ? commit.sha : (headSha(ctx.paths.root) ?? null);
+  const effectiveCommitSha = !ctx.paths.pilot && commit.status === 'committed' ? commit.sha : (headSha(ctx.paths.root) ?? null);
 
   // Phase 2: single atomic SQLite transaction marking task done AND invoking review scheduling hook.
   ctx.store.transaction(() => {
+    ctx.paths.pilot?.finish(task.id, effectiveCommitSha!, commitTreeSha, nonProtectedTreeSha);
     ctx.store.updateTask(task.id, ctx.taskSet, {
       status: 'done',
       ...(effectiveCommitSha ? { final_commit_sha: effectiveCommitSha } : {}),

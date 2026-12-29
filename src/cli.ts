@@ -15,6 +15,7 @@ import { migrateCommand } from './migrate.js';
 import { resolvePaths, taskSetOverrides, type PathOverrides } from './paths.js';
 import { runAttach } from './tui/attach.js';
 import { assertStandardExecution, PILOT_NOTICE } from './pilot/profile.js';
+import { assertControllerRoot } from './daemon/lock.js';
 import { UsageError, nowIso } from './util.js';
 
 const HELP = `symphony v2 — daemon-first, Ralph-loop + Advisor task runner (roadmap & goal-driven modes)
@@ -210,6 +211,7 @@ export async function main(argv: string[]): Promise<number> {
   if (v.version) { process.stdout.write(`${VERSION}\n`); return 0; }
   if (v.help || cmd === 'help') { process.stdout.write(HELP); return 0; }
   if (!COMMANDS.has(cmd)) throw new UsageError(`unknown command "${cmd}"\n\n${HELP}`);
+  assertControllerRoot(resolvePaths(v.root));
 
   const timeoutMin = numeric(v['timeout-min'], '--timeout-min', { positive: true });
   const maxTasks = numeric(v['max-tasks'], '--max-tasks', { min: 0 });

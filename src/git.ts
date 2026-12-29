@@ -17,7 +17,8 @@ export function gitWithEnv(root: string, args: string[], env: NodeJS.ProcessEnv,
     env: { ...process.env, ...env },
     ...(input !== undefined ? { input } : {}),
   });
-  return { code: r.status ?? (r.error ? 127 : 1), stdout: (r.stdout ?? '').trim(), stderr: (r.stderr ?? r.error?.message ?? '').trim() };
+  const stdout = r.stdout ?? '';
+  return { code: r.status ?? (r.error ? 127 : 1), stdout: stdout.includes('\0') ? stdout : stdout.trim(), stderr: (r.stderr ?? r.error?.message ?? '').trim() };
 }
 
 export function git(root: string, args: string[]): GitResult {
@@ -519,6 +520,11 @@ function checkpointPart(value: string): string {
   return value.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'checkpoint';
 }
 
+export function checkpointPrefix(taskId: string, workspaceId?: string): string {
+  if (workspaceId !== undefined && !/^[a-f0-9]{32}$/.test(workspaceId)) throw new UsageError('Invalid workspace ID');
+  return 'refs/symphony/' + (workspaceId ? 'pilots/' + workspaceId + '/' : '') + 'checkpoints/' + checkpointPart(taskId) + '/';
+}
+
 /**
  * Create an immutable snapshot of the full worktree under a namespaced Git ref, without moving HEAD
  * or changing the real index. Unlike a branch, this does not require checkout/merge work; restoring it
@@ -528,7 +534,7 @@ export function createCheckpoint(
   root: string,
   taskId: string,
   label: string,
-  opts: { exclude?: string[]; preserveHeadFor?: string[]; message?: string; captureIndex?: boolean } = {},
+  opts: { exclude?: string[]; preserveHeadFor?: string[]; message?: string; captureIndex?: boolean; workspaceId?: string } = {},
 ): GitCheckpoint | undefined {
   let dir: string | undefined;
   try {
@@ -542,14 +548,14 @@ export function createCheckpoint(
     args.push('-m', opts.message ?? `symphony ${taskId} checkpoint (${label})`);
     const commit = git(root, args);
     if (commit.code !== 0 || !commit.stdout) return undefined;
-    const ref = `refs/symphony/checkpoints/${checkpointPart(taskId)}/${checkpointPart(label)}-${Date.now().toString(36)}-${process.pid}`;
+    const ref = `${checkpointPrefix(taskId, opts.workspaceId)}${checkpointPart(label)}-${Date.now().toString(36)}-${process.pid}`;
     if (opts.captureIndex) {
       // Preserve staged content separately from the worktree so a rollback doesn't
       // silently unstage the operator's edits (or keep a failed worker's staging).
       const index = git(root, ['write-tree']);
-      if (index.code !== 0 || git(root, ['update-ref', ref.replace('refs/symphony/checkpoints/', 'refs/symphony/indexes/'), index.stdout]).code !== 0) return undefined;
+      if (index.code !== 0 || git(root, ['update-ref', ref.replace('/checkpoints/', '/indexes/'), index.stdout, '']).code !== 0) return undefined;
     }
-    if (git(root, ['update-ref', ref, commit.stdout]).code !== 0) return undefined;
+    if (git(root, ['update-ref', ref, commit.stdout, '']).code !== 0) return undefined;
     return { ref, sha: commit.stdout, tree: tree.stdout };
   } catch {
     return undefined;
@@ -631,7 +637,7 @@ export function restoreCheckpoint(
   const history = git(root, ['rev-list', '--parents', '-1', target.stdout]);
   const parent = history.stdout.split(' ')[1];
   if (history.code !== 0) return false;
-  const indexRef = ref.replace('refs/symphony/checkpoints/', 'refs/symphony/indexes/');
+  const indexRef = ref.replace('/checkpoints/', '/indexes/');
   const index = git(root, ['rev-parse', '--verify', `${indexRef}^{tree}`]);
   if (saved && (index.code !== 0 || !index.stdout || git(root, ['rev-parse', '--verify', saved.ref]).stdout !== saved.sha)) return false;
   const currentHead = headSha(root);
@@ -912,7 +918,7 @@ export function commitExactTree(
   root: string,
   tree: string,
   message: string,
-  opts: { expectedBranch?: string; preserveIndexFor?: string[]; runId?: string } = {},
+  opts: { expectedBranch?: string; preserveIndexFor?: string[]; runId?: string; beforeRef?: (sha: string) => void } = {},
 ): CommitOutcome {
   if (opts.expectedBranch !== undefined) {
     const branch = currentBranch(root);
@@ -927,6 +933,7 @@ export function commitExactTree(
   const headTree = head ? git(root, ['rev-parse', `${head}^{tree}`]).stdout : undefined;
   const preserveIdx = normalizeRelPaths(opts.preserveIndexFor);
   if (head && headTree === tree) {
+    opts.beforeRef?.(head);
     if (preserveIdx.length) {
       const swap = atomicReplaceIndexPreserving(root, tree, preserveIdx, { runId: opts.runId });
       if (!swap.ok) return { status: 'failed', detail: `atomic index sync failed: ${swap.error}` };
@@ -944,6 +951,8 @@ export function commitExactTree(
   const newSha = commit.stdout;
   const sym = git(root, ['symbolic-ref', '-q', 'HEAD']);
   const ref = sym.code === 0 && sym.stdout ? sym.stdout : 'HEAD';
+  if (opts.beforeRef && ref !== 'refs/heads/' + opts.expectedBranch) return { status: 'failed', detail: 'private branch changed' };
+  opts.beforeRef?.(newSha);
   const upd = head
     ? git(root, ['update-ref', ref, newSha, head])
     : git(root, ['update-ref', ref, newSha]);

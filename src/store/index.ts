@@ -82,6 +82,9 @@ export function assertSqliteCapabilities(): void {
 export type ModeScope = 'roadmap' | 'goals';
 
 export interface WorkspaceRow {
+  projection_json: string | null;
+  pending_commit: string | null;
+  pending_task: string | null;
   id: string;
   task_set: string;
   owner_root: string;

@@ -478,7 +478,7 @@ export function acceptanceExcludes(paths: Paths, extra: string[] = []): string[]
     rel(paths.root, paths.tasksDir),
     rel(paths.root, paths.logsDir),
     rel(paths.root, paths.index),
-    rel(paths.root, paths.stop),
+    paths.pilot ? '.stop' : rel(paths.root, paths.stop),
     ...extra,
   ].filter(Boolean))];
 }

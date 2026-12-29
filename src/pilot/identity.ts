@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { git } from '../git.js';
 import type { Paths } from '../paths.js';
@@ -53,10 +53,17 @@ function contains(parent: string, path: string): boolean {
 
 // Walk through the first missing component without mkdir. lstat catches
 // dangling symlinks and Windows junctions that existsSync would miss.
-function durableDirectory(path: string): string {
+export function durableDirectory(path: string): string {
   const missing: string[] = [];
   let canonical: string | undefined;
   for (let p = resolve(path); ; p = dirname(p)) {
+    // A mounted home or macOS system alias can be a legitimate anchor. Still
+    // inspect every component below that anchor, including the configured root.
+    if (process.platform !== 'win32' && p !== resolve(path) &&
+        (p === homedir() || (process.platform === 'darwin' && ['/var', '/tmp'].includes(p)))) {
+      canonical ??= join(realpathSync.native(p), ...missing);
+      break;
+    }
     const st = lstatSync(p, { throwIfNoEntry: false });
     if (!st) missing.unshift(basename(p));
     else {
@@ -70,7 +77,7 @@ function durableDirectory(path: string): string {
 }
 
 /** Read only. Repeat at creation under the controller lock, before writing any intent. */
-export function inspectRepository(paths: Paths) {
+export function inspectRepository(paths: Paths, managed: readonly string[] = []) {
   if (['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY'].some(k => process.env[k])) {
     throw new UsageError('Unset Git directory/index overrides before inspecting the pilot');
   }
@@ -83,8 +90,12 @@ export function inspectRepository(paths: Paths) {
   const commonGitDir = realpathSync.native(common);
   const workspacesDir = durableDirectory(paths.workspacesDir);
   const registered = git(ownerRoot, ['worktree', 'list', '--porcelain', '-z']);
-  if (registered.code) throw new UsageError('Cannot inspect registered Git worktrees');
-  const checkouts = registered.stdout.split('\0').filter(x => x.startsWith('worktree ')).map(x => resolve(x.slice(9)));
+  const listing = registered.code === 129 ? git(ownerRoot, ['-c', 'core.quotePath=false', 'worktree', 'list', '--porcelain']) : registered;
+  if (listing.code) throw new UsageError('Cannot inspect registered Git worktrees');
+  const checkouts = listing.stdout.split(registered.code ? /\r?\n/ : '\0').filter(x => x.startsWith('worktree ')).map(x => {
+    if (!isAbsolute(x.slice(9))) throw new UsageError('Ambiguous worktree registration');
+    return resolve(x.slice(9));
+  }).filter(p => !managed.includes(p));
   const hash = repoHash(commonGitDir);
   const repositoryDir = durableDirectory(join(workspacesDir, hash));
   const directories = [paths.runs, paths.symphony, paths.designDir, paths.docs, paths.logsDir, paths.progressDir, paths.tasksDir, paths.adrDir,
