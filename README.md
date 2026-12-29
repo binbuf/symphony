@@ -293,6 +293,10 @@ Roadmap imports compare human requirements and current dependencies with the pre
 
 Prompt and transcript expiry are separate opt-ins under `limits.promptRetentionDays` and `limits.transcriptRetentionDays`. Zero retains them. Scope is completed session files with exact recorded names in the active run directory. Store evidence and private workspaces separately and preserve them for the lifetime of an approval. Redaction covers common token patterns only. Keep secrets out of briefs, product files and logs and restrict access to controller storage.
 
+## Offline evaluation
+
+Use `npm run evaluate --silent -- replay` in this source checkout for the frozen controller checks. The [evaluation guide](docs/evaluation.md) covers decision packets, shadow counts, randomized trial plans, blind grading and guardrails. These local tools cannot spend money or start live runs. Keep per-task review enabled until independent trials support a change.
+
 ## SQLite memory & context
 
 `.symphony/symphony.db` uses Node's built-in `node:sqlite` in WAL mode with versioned migrations

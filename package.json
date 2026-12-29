@@ -13,6 +13,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "evaluate": "node --import tsx src/eval/cli.ts",
     "dev": "node --import tsx src/cli.ts",
     "mock": "node scripts/mock.mjs",
     "mock:clean": "node scripts/mock.mjs --clean",
