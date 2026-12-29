@@ -171,7 +171,6 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
   } else if (opts.config.execution.profile !== 'standard') {
     throw new UsageError('Pilot sessions require a recorded workspace');
   }
-  opts={...opts,prompt:redact(opts.prompt)};
   const spec = opts.spec ?? resolveSession(opts.config, {
     role: opts.role,
     cli: opts.cli,
@@ -205,8 +204,6 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
       throw new UsageError('Pilot session requires an active workspace budget');
     }
     if (provider.name !== 'fake') throw new UsageError('No credential-isolated provider route for ' + provider.name);
-    const parent = opts.taskId ? opts.store.getTask(opts.taskId, pilot.row.task_set)?.parent_id : null;
-    spec.budgetUsd = budget.reserve(id, spec, parent ?? opts.taskId ?? undefined, opts.kind);
     const scratch = join(pilot.layout.checks, 'session-' + id);
     replacementEnv = childEnvironment(scratch);
     publicPrompt = join(scratch, 'prompt.md');
@@ -225,65 +222,87 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
   try { writeFileSync(promptPath, opts.prompt,{encoding:'utf8',mode:0o600,flag:'wx'}); } catch { /* best effort */ }
 
   const effectiveSpec: SessionSpec = { ...spec, readOnly };
-  const providerCommand = provider.buildCommand({
-    bin: effectiveSpec.bin,attachments:opts.attachments,
-    prompt: opts.prompt,
-    promptFile: publicPrompt ?? promptPath,
-    taskId: taskIdForFake,
-    attempt: 1,
-    kind: opts.kind,
-    role: effectiveSpec.role,
-    model: effectiveSpec.model,
-    variant: effectiveSpec.variant,
-    autoApprove: readOnly ? false : effectiveSpec.autoApprove,
-    readOnly,
-    budgetUsd: effectiveSpec.budgetUsd,
-    extraArgs: effectiveSpec.extraArgs,
-    cwd,
-  });
-
-  if(opts.attachments?.length && JSON.stringify(providerCommand.delivered)!==JSON.stringify(opts.attachments.map(a=>a.sha256)))
-    throw new UsageError('Unassessed media. Adapter failed to attach the manifest.',4);
+  let isolated:ReturnType<typeof isolatedWorker>|undefined;
   let sessionIdRow: string | undefined;
-  if (opts.store && opts.runId) {
-    opts.store.createSession({
-      id,
-      runId: opts.runId,
-      taskSet: opts.taskSet ?? 'default',
-      taskId: opts.taskId ?? null,
+  const prepare = () => {
+    const providerCommand = provider.buildCommand({
+      bin: effectiveSpec.bin,attachments:opts.attachments,
+      prompt: opts.prompt,
+      promptFile: publicPrompt ?? promptPath,
+      taskId: taskIdForFake,
+      attempt: 1,
       kind: opts.kind,
-      role: effectiveSpec.role ?? null,
-      provider: effectiveSpec.providerName,
-      model: effectiveSpec.model ?? null,
-      variant: effectiveSpec.variant ?? null,
+      role: effectiveSpec.role,
+      model: effectiveSpec.model,
+      variant: effectiveSpec.variant,
+      autoApprove: readOnly ? false : effectiveSpec.autoApprove,
       readOnly,
-      status: 'running',
-      promptPath,
-      logPath,
-      jsonlPath,
-      startedAt: nowIso(),
+      budgetUsd: effectiveSpec.budgetUsd,
+      extraArgs: effectiveSpec.extraArgs,
+      cwd,
     });
-    sessionIdRow = id;
-    opts.store.addEvent({
-      runId: opts.runId,
-      taskSet: opts.taskSet ?? 'default',
-      taskId: opts.taskId ?? null,
-      sessionId: id,
-      type: 'status',
-      message: `${opts.kind} session started (${effectiveSpec.role ?? 'default'} · ${effectiveSpec.providerName}${effectiveSpec.model ? ` · ${effectiveSpec.model}` : ''}${readOnly ? ' · read-only' : ''})`,
-    });
-  }
 
+    if(opts.attachments?.length && JSON.stringify(providerCommand.delivered)!==JSON.stringify(opts.attachments.map(a=>a.sha256)))
+      throw new UsageError('Unassessed media. Adapter failed to attach the manifest.',4);
+    const requested = (opts.timeoutMin ?? effectiveSpec.timeoutMin)*60000;
+    if(pilot?.isolated) isolated=isolatedWorker(pilot,join(pilot.layout.checks,'w-'+id.slice(-16)),providerCommand,
+      budget!.deadline(requested),readOnly);
+    const register = () => {
+      if(budget && pilot && opts.store){
+        const parent=opts.taskId ? opts.store.getTask(opts.taskId,pilot.row.task_set)?.parent_id : null;
+        // Only the offline fixture driver is permitted here. It does not consume a budget argument.
+        effectiveSpec.budgetUsd=budget.reserve(id,spec,parent ?? opts.taskId ?? undefined,opts.kind);
+      }
+      if (opts.store && opts.runId) {
+        opts.store.createSession({
+          id,
+          runId: opts.runId,
+          taskSet: opts.taskSet ?? 'default',
+          taskId: opts.taskId ?? null,
+          kind: opts.kind,
+          role: effectiveSpec.role ?? null,
+          provider: effectiveSpec.providerName,
+          model: effectiveSpec.model ?? null,
+          variant: effectiveSpec.variant ?? null,
+          readOnly,
+          status: 'running',
+          promptPath,
+          logPath,
+          jsonlPath,
+          startedAt: nowIso(),
+        });
+        sessionIdRow = id;
+        opts.store.addEvent({
+          runId: opts.runId,
+          taskSet: opts.taskSet ?? 'default',
+          taskId: opts.taskId ?? null,
+          sessionId: id,
+          type: 'status',
+          message: `${opts.kind} session started (${effectiveSpec.role ?? 'default'} · ${effectiveSpec.providerName}${effectiveSpec.model ? ` · ${effectiveSpec.model}` : ''}${readOnly ? ' · read-only' : ''})`,
+        });
+      }
+
+      const ms=budget ? budget.deadline(requested) : Math.max(50,Math.round(requested));
+      if(isolated) isolated.spec.args[0]=String(ms);
+      return {providerCommand,timeoutMs:isolated ? ms+8000 : ms};
+    };
+    return budget ? opts.store!.transaction(register) : register();
+  };
+  const {providerCommand,timeoutMs}=(()=>{
+    try {return prepare();}
+    catch(e){
+      void sinks.close().catch(()=>{});
+      isolated?.release();
+      throw e;
+    }
+  })();
   let spawnedPid: number | undefined;
-  const isolated=pilot?.isolated ? isolatedWorker(pilot,join(pilot.layout.checks,'w-'+id.slice(-16)),providerCommand,
-    budget!.deadline((opts.timeoutMin ?? effectiveSpec.timeoutMin)*60000),readOnly) : undefined;
   const session = startSession({
     replacementEnv:isolated?.env ?? replacementEnv,
     spec: isolated?.spec ?? providerCommand,
     provider,
     cwd:isolated?.cwd ?? cwd,
-    timeoutMs: budget ? budget.deadline((opts.timeoutMin ?? effectiveSpec.timeoutMin) * 60000)
-      : Math.max(50, Math.round((opts.timeoutMin ?? effectiveSpec.timeoutMin) * 60_000)),
+    timeoutMs,
     idleTimeoutMs: readOnly ? 0 : (opts.config.timeoutCheck.enabled ? 0 : Math.max(50, Math.round(opts.config.timeoutCheck.idleFallbackMin * 60_000))),
     sinks,
     liveMaxChars: 400,
@@ -323,74 +342,76 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
   else opts.signal?.addEventListener('abort', abort, { once: true });
 
   const done = (async (): Promise<AgentSessionResult> => {
-    const outcome = await session.done.finally(() => opts.signal?.removeEventListener('abort', abort));
-    await sinks.close().catch(() => {});
-    if (budget && outcome.shutdownError) throw new UsageError('Unable to confirm pilot shutdown: ' + outcome.shutdownError);
-    const resultBlock = parseResultBlock(outcome.result.text || outcome.allText);
-    if (sessionIdRow && opts.store) {
-      const status = statusFromOutcome(outcome);
-      const summary = redact(resultBlock?.summary || squash(outcome.result.text || outcome.stderrTail || outcome.result.errorSubtype || status, 500));
-      opts.store.finishSession(id, {
-        status,
-        summary,
-        provider_sid: outcome.sessionId ?? null,
-        input_tokens: outcome.usage?.inputTokens ?? null,
-        cached_tokens: outcome.usage?.cachedInputTokens ?? null,
-        output_tokens: outcome.usage?.outputTokens ?? null,
-        reasoning_tokens: outcome.usage?.reasoningTokens ?? null,
-        cost_usd: outcome.costUsd ?? null,
-        duration_s: Math.round(outcome.durationMs / 1000),
-        model: outcome.model ?? effectiveSpec.model ?? null,
-      });
-      if (opts.runId) {
-        if (outcome.costUsd !== undefined) opts.store.addRunCost(opts.runId, outcome.costUsd);
-        const totalTokens = (outcome.usage?.inputTokens ?? 0) + (outcome.usage?.outputTokens ?? 0) + (outcome.usage?.reasoningTokens ?? 0);
-        const usageNote = outcome.costUsd !== undefined
-          ? ` ($${outcome.costUsd.toFixed(4)})`
-          : ` (unmetered${totalTokens > 0 ? `, ${totalTokens} tok` : ''})`;
-        opts.store.addEvent({
-          runId: opts.runId,
-          taskSet: opts.taskSet ?? 'default',
-          taskId: opts.taskId ?? null,
-          sessionId: id,
-          type: status === 'ok' ? 'status' : 'error',
-          level: status === 'ok' ? 'info' : 'error',
-          message: `${opts.kind} session finished: ${status}${usageNote}${summary ? ` — ${squash(summary, 200)}` : ''}`,
+    try {
+      const outcome = await session.done.finally(() => opts.signal?.removeEventListener('abort', abort));
+      await sinks.close().catch(() => {});
+      if (budget && outcome.shutdownError) throw new UsageError('Unable to confirm pilot shutdown: ' + outcome.shutdownError);
+      const resultBlock = parseResultBlock(outcome.result.text || outcome.allText);
+      if (sessionIdRow && opts.store) {
+        const status = statusFromOutcome(outcome);
+        const summary = redact(resultBlock?.summary || squash(outcome.result.text || outcome.stderrTail || outcome.result.errorSubtype || status, 500));
+        opts.store.finishSession(id, {
+          status,
+          summary,
+          provider_sid: outcome.sessionId ?? null,
+          input_tokens: outcome.usage?.inputTokens ?? null,
+          cached_tokens: outcome.usage?.cachedInputTokens ?? null,
+          output_tokens: outcome.usage?.outputTokens ?? null,
+          reasoning_tokens: outcome.usage?.reasoningTokens ?? null,
+          cost_usd: outcome.costUsd ?? null,
+          duration_s: Math.round(outcome.durationMs / 1000),
+          model: outcome.model ?? effectiveSpec.model ?? null,
         });
-        if (outcome.costUsd === undefined && (opts.config.limits.maxCostUsdPerRun > 0 || opts.config.limits.maxCostUsdPerTask > 0)) {
+        if (opts.runId) {
+          if (outcome.costUsd !== undefined) opts.store.addRunCost(opts.runId, outcome.costUsd);
+          const totalTokens = (outcome.usage?.inputTokens ?? 0) + (outcome.usage?.outputTokens ?? 0) + (outcome.usage?.reasoningTokens ?? 0);
+          const usageNote = outcome.costUsd !== undefined
+            ? ` ($${outcome.costUsd.toFixed(4)})`
+            : ` (unmetered${totalTokens > 0 ? `, ${totalTokens} tok` : ''})`;
           opts.store.addEvent({
             runId: opts.runId,
             taskSet: opts.taskSet ?? 'default',
             taskId: opts.taskId ?? null,
             sessionId: id,
-            type: 'unmetered_usage',
-            level: 'warning',
-            message: `provider "${effectiveSpec.providerName}" did not report USD cost for ${opts.kind} session ${id}${totalTokens > 0 ? ` (${totalTokens} tokens)` : ''}; dollar ceilings cannot bound unmetered providers — configure limits.maxSessionsPerRun or limits.maxTokensPerRun`,
+            type: status === 'ok' ? 'status' : 'error',
+            level: status === 'ok' ? 'info' : 'error',
+            message: `${opts.kind} session finished: ${status}${usageNote}${summary ? ` — ${squash(summary, 200)}` : ''}`,
           });
+          if (outcome.costUsd === undefined && (opts.config.limits.maxCostUsdPerRun > 0 || opts.config.limits.maxCostUsdPerTask > 0)) {
+            opts.store.addEvent({
+              runId: opts.runId,
+              taskSet: opts.taskSet ?? 'default',
+              taskId: opts.taskId ?? null,
+              sessionId: id,
+              type: 'unmetered_usage',
+              level: 'warning',
+              message: `provider "${effectiveSpec.providerName}" did not report USD cost for ${opts.kind} session ${id}${totalTokens > 0 ? ` (${totalTokens} tokens)` : ''}; dollar ceilings cannot bound unmetered providers — configure limits.maxSessionsPerRun or limits.maxTokensPerRun`,
+            });
+          }
         }
       }
-    }
-    budget?.settle(id, outcome.costUsd);
-    if(isolated){
-      const clean=outcome.exitCode===0 && !outcome.timedOut && !outcome.stalled && !outcome.interrupted;
-      isolated.finish(clean && outcome.result.ok);
-      if(!clean) throw new UsageError('Isolated worker did not complete cleanly',4);
-    }
-    pilot?.assertCurrent();
-    const logUsage = outcome.costUsd !== undefined
-      ? ` · $${outcome.costUsd.toFixed(4)}`
-      : ` · unmetered${outcome.usage ? ` (${(outcome.usage.inputTokens ?? 0) + (outcome.usage.outputTokens ?? 0) + (outcome.usage.reasoningTokens ?? 0)} tok)` : ''}`;
-    opts.log?.info(`${opts.kind} session ${id} finished: ${outcome.result.ok ? 'ok' : (outcome.result.errorSubtype ?? 'failed')}${logUsage}`);
-    return {
-      id,
-      outcome,
-      spec: effectiveSpec,
-      provider,
-      resultBlock,
-      logPath,
-      jsonlPath,
-      promptPath,
-    };
+      budget?.settle(id, !spawnedPid && outcome.spawnError ? 0 : outcome.costUsd);
+      if(isolated){
+        const clean=outcome.exitCode===0 && !outcome.timedOut && !outcome.stalled && !outcome.interrupted;
+        isolated.finish(clean && outcome.result.ok);
+        if(!clean) throw new UsageError('Isolated worker did not complete cleanly',4);
+      }
+      pilot?.assertCurrent();
+      const logUsage = outcome.costUsd !== undefined
+        ? ` · $${outcome.costUsd.toFixed(4)}`
+        : ` · unmetered${outcome.usage ? ` (${(outcome.usage.inputTokens ?? 0) + (outcome.usage.outputTokens ?? 0) + (outcome.usage.reasoningTokens ?? 0)} tok)` : ''}`;
+      opts.log?.info(`${opts.kind} session ${id} finished: ${outcome.result.ok ? 'ok' : (outcome.result.errorSubtype ?? 'failed')}${logUsage}`);
+      return {
+        id,
+        outcome,
+        spec: effectiveSpec,
+        provider,
+        resultBlock,
+        logPath,
+        jsonlPath,
+        promptPath,
+      };
+    } finally { isolated?.release(); }
   })();
 
   return { id, spec: effectiveSpec, provider, session, sinks, get pid() { return spawnedPid; }, done, kill };

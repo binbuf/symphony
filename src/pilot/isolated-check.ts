@@ -14,7 +14,15 @@ interface Options {
 /** Only controller code evaluates predicates. Each candidate subprocess gets
  * materialized product files, a single public or private input and declared state.
  * No process gets the controller evaluator or an authoritative output path. */
+class ShutdownFailure extends Error {}
 export async function isolatedCheck(o:Options):Promise<VerifyResult>{
+  try {return await execute(o);}
+  catch(e){
+    if(e instanceof ShutdownFailure)return {ok:false,code:null,output:e.message,shutdownError:e.message};
+    throw e;
+  }
+}
+async function execute(o:Options):Promise<VerifyResult>{
   const end=performance.now()+o.timeoutMs;
   const invoke=async(script:string,inputs:Record<string,Buffer>={})=>{
     const root=join(dirname(o.home),'b-'+randomUUID().slice(0,18));
@@ -28,6 +36,7 @@ export async function isolatedCheck(o:Options):Promise<VerifyResult>{
         for(const [name,bytes] of Object.entries(inputs)) writeFileSync(localFile(dir,name),bytes,{flag:'wx'});
       },
     });
+    if(run.shutdownError)throw new ShutdownFailure(run.shutdownError);
     return {...run,work};
   };
   const inconclusive=():VerifyResult=>({ok:false,code:null,output:'Isolated check failed to run or returned invalid evidence'});

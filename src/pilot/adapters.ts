@@ -135,7 +135,7 @@ export async function calibrate(root:string,id:AdapterId,isolated=false) {
     const result = id==='ui.confirmation'?await runJourney(product,out,45000,false):isolated
       ? await (await import('./isolated-check.js')).isolatedCheck({home:dir,product,output:out,command:adapterCommand,
           criterion:id,timeoutMs:15000,onSpawn:()=>{}})
-      : await runVerify(product,adapterCommand,15000,undefined,{replacementEnv:env});
+      : await runVerify(product,[join(out,'oracle.cjs')],15000,undefined,{replacementEnv:env});
     for(const [file,text] of inputs) if(readFileSync(file,'utf8')!==text) throw new Error('Calibration input drift');
     if(result.code===null)throw new Error('Inconclusive calibration. '+result.output);
     if(result.shutdownError) throw new Error('Calibration shutdown could not be confirmed');

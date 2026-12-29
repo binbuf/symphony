@@ -1286,6 +1286,14 @@ function reviewFixture() {
   return { opts, store, root, base };
 }
 
+test('a throwing review launch closes the pass as failed',async t=>{
+  const {store,opts,base}=reviewFixture();
+  t.after(()=>store.close());
+  const pass=store.createReviewPass(base);
+  await assert.rejects(executeReviewPass({...opts,pass,runSession:async()=>{throw Error('launch');}}),/launch/);
+  assert.equal(store.getReviewPass(pass.id)?.status,'failed');
+});
+
 test('review conflict gets one correction and a fresh transactional consistency check', async () => {
   const { store, opts, base } = reviewFixture();
   try {

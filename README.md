@@ -305,8 +305,13 @@ Use `npm run evaluate --silent -- replay` in this source checkout for the frozen
 pruned by `limits.streamRetentionDays` / `limits.maxStreamRows`; milestone events are retained.
 `PRAGMA wal_checkpoint(TRUNCATE)` runs on clean daemon exit.
 
-Tables: `runs`, `tasks`, `task_dependencies`, `sessions`, `knowledge_notes`, `decisions`,
-`gate_results`, `approvals`, `events`, `steering`, `control_queue`.
+SQLite schema version 17 groups records by purpose.
+
+- Execution uses `runs`, `tasks`, `task_dependencies`, `sessions`, `events`, `control_queue`, and `roadmap_imports`.
+- Planning and memory use `goal_set_state`, `goals`, `gap_assessments`, `goal_handoffs`, `knowledge_notes`, `decisions`, and `steering`.
+- Reviews and acceptance use `review_passes`, `review_findings`, `media_inspections`, `gate_results`, and `approvals`.
+- Pilots use `workspaces`, `pilot_reservations`, `pilot_attempts`, `pilot_contracts`, `pilot_ratifications`, `pilot_stops`, `pilot_decisions`, and `operator_decisions`.
+- Schema history and search use `schema_migrations`, `knowledge_fts`, and `decisions_fts`.
 
 ## Deterministic acceptance gates
 

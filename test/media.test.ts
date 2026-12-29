@@ -41,11 +41,24 @@ test('confirmation flow boots, retries and reopens, while an identical UI with a
       const out=join(root,name);mkdirSync(out);
       return runJourney(product,out,45000,true);
     };
+    writeFileSync(join(product,'node.cmd'),'@exit /b 93');
     const hidden=await run('hidden');
     assert.equal(hidden.code,0,hidden.output);
     const meta=JSON.parse(readFileSync(join(root,'hidden','observation.json'),'utf8'));
     assert.ok(meta.audio.lufs<0 && meta.audio.peak<0 && meta.events.length);
     for(const file of ['success.png','cue.wav','recording.webm'])assert.ok(readFileSync(join(root,'hidden',file)).length>100);
+    const app=controlSource('ui.confirmation');
+    for(const [name,html] of [
+      ['muted',app.replace('<audio ','<audio muted ')],
+      ['hidden-status',app.replace('<p role','<p style="opacity:0" role')],
+      ['paused',app.replace('cue.play();','cue.play().then(()=>cue.pause());')],
+      ['swap',app.replace('cue.play();',"{cue.src+='#changed';cue.play();}")],
+      ['silent',app.replace(/base64,([^"]+)/,(_,s)=>'base64,'+Buffer.from(s,'base64').fill(0,44).toString('base64'))],
+    ]){
+      writeFileSync(join(product,'confirmation.html'),html);
+      const result=await run(name);
+      assert.equal(result.code,7,name+' '+result.output);
+    }
     const old=process.env.SYMPHONY_FFPROBE;
     try{
       process.env.SYMPHONY_FFPROBE=join(root,'missing');

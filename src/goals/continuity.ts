@@ -10,7 +10,9 @@ import { GLOBAL_ACCEPTANCE_SCOPE_ID, type ParsedGoalsDoc } from './parser.js';
 
 export function planningPolicy(ctx:SharedRunCtx){
   const path=discoverConfig(ctx.paths.pilot?.controller ?? ctx.paths,ctx.cli?.configPath,ctx.env).path;
-  return digest(canonical({path,file:path?digest(readFileSync(path)):null,config:ctx.config,cli:ctx.cli}));
+  const {role,provider,model,modelProvider,variant,safe,noNudge}=ctx.cli ?? {};
+  const routing={role,provider,model,modelProvider,variant,safe:!!safe,noNudge:!!noNudge};
+  return digest(canonical({path,file:path?digest(readFileSync(path)):null,config:ctx.config,routing}));
 }
 
 export function gateLedger(store:SymphonyStore,set:string,doc:ParsedGoalsDoc,design:string,tree:string,prior:string[]=[]){
@@ -33,8 +35,12 @@ export function gateLedger(store:SymphonyStore,set:string,doc:ParsedGoalsDoc,des
       else unknown.push(key);
     }
   }
-  return {verified,failed,stale,unknown,pending,receipts,
-    added:verified.filter(k=>!prior.includes(k)),lost:prior.filter(k=>!verified.includes(k))};
+  // Carry a prior pass through an untested revision solely for regression comparison.
+  // It never enters verified or the prerequisites satisfied on this tree.
+  const baseline=[...verified,...prior.filter(k=>stale.includes(k))];
+  return {verified,failed,stale,unknown,pending,receipts,baseline,
+    added:verified.filter(k=>!prior.includes(k)),lost:prior.filter(k=>failed.includes(k) || pending.includes(k) ||
+      (unknown.includes(k) && receipts[k]?.length>0))};
 }
 
 export type Ledger=ReturnType<typeof gateLedger>;
@@ -86,15 +92,33 @@ export function steeringRevision(store:SymphonyStore,set:string){
   return digest(canonical(store.pendingSteering(set).filter(s=>s.task_id==='__global__'||s.task_id.startsWith('G'))));
 }
 
+export function undispatched(store:SymphonyStore,row:TaskRow){
+  return row.status==='pending' && !row.base_sha && !row.pre_task_ref &&
+    !store.db.prepare(`SELECT 1 FROM sessions WHERE task_set=? AND task_id=? AND started_at>=? LIMIT 1`)
+      .get(row.task_set,row.id,row.created_at);
+}
+
 export function discardSelection(store:SymphonyStore,h:TaskHandoff,reason:string){
-  store.transaction(()=>{
+  return store.transaction(()=>{
     const {set,task}=h.scope;
     const row=store.getTask(task,set);
-    if(row?.status!=='pending')throw new UsageError('Cannot discard active work',4);
+    if(!row || !undispatched(store,row))throw new UsageError('Cannot discard active work',4);
+    const assessment=store.db.prepare('SELECT progress_vector_json FROM gap_assessments WHERE id=? AND task_set=? AND selected_task_id=?')
+      .get(h.scope.assessment,set,task);
+    if(!assessment)throw new UsageError('Missing selected assessment',4);
+    const progress=JSON.parse(String(assessment.progress_vector_json));
+    for(const key of progress.keys ?? []){
+      if(progress.repeat[key]>1)progress.repeat[key]--;
+      else delete progress.repeat[key];
+    }
+    progress.keys=[];
+    progress.reviewFixes=progress.priorReviewFixes ?? Math.max(0,(progress.reviewFixes ?? 0)-1);
+    store.updateGapAssessment(h.scope.assessment,{selected_task_id:null,progress_vector_json:JSON.stringify(progress)});
     store.updateTask(task,set,{status:'superseded',summary:reason});
     for(const s of h.steering.filter(s=>s.duration==='once'))
       store.db.prepare("UPDATE steering SET consumed_at=NULL WHERE id=? AND task_set=? AND duration='once'").run(s.id,set);
     store.addDecision({taskSet:set,taskId:task,kind:'scope_change',summary:'Discarded undispatched proposal',rationale:reason});
+    return progress;
   });
 }
 

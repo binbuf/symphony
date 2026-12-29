@@ -156,9 +156,13 @@ test('pilot orphan recovery uses the dead run workspace before index handling ev
   store.db.prepare("INSERT INTO pilot_attempts(id,workspace_id,run_id,scenario,criterion,status,binding,created_at,pid) VALUES('interrupted',?,'dead','stop','C1','running','{}','now',?)")
     .run(w.row.id,process.pid);
   await assert.rejects(reconcileOrphans(store, resolvePaths(root), DEFAULTS), /live check/);
+  // The first reconciliation failed after the lock owner was replaced.
+  store.updateRun('dead',{status:'error',halt_category:'daemon_crash'});
+  store.db.prepare("UPDATE workspaces SET active_run='dead',heartbeat_at=datetime('now') || 'Z' WHERE id=?").run(w.row.id);
   store.db.prepare("UPDATE pilot_attempts SET pid=999999 WHERE id='interrupted'").run();
   const stats = await reconcileOrphans(store, resolvePaths(root), DEFAULTS);
   assert.equal(store.db.prepare("SELECT status FROM pilot_attempts WHERE id='interrupted'").get()?.status,'inconclusive');
+  assert.equal(store.getWorkspace(taskSet)?.active_run,null);
   assert.equal(stats.worktreesRecovered, 1);
   assert.equal(existsSync(indexLock), false);
   assert.equal(git(w.paths.root, 'diff', '--', 'README.md'), '');
@@ -254,7 +258,7 @@ test('pilot provider sees replacement environment and only a session-local promp
   const w = (await f.prepare())(f);
   const {store, config} = f;
   store.createRun({ id: runId, taskSet, mode: 'goals', workspaceId: w.row.id, pid: process.pid, branch: w.row.branch });
-  const session = {paths: w.paths, store, taskSet, runId, config, kind: 'execution' as const, taskId: 'D01', prompt: 'x'.repeat(128000)};
+  const session = {paths: w.paths, store, taskSet, runId, config, kind: 'execution' as const, taskId: 'D01', prompt: 'password: string\napi_key: config.key\n'+'x'.repeat(128000)};
   assert.throws(() => launchAgentSession(session), /budget/);
   w.budget = startBudget(store, w.row.id, runId, config);
   assert.throws(() => launchAgentSession({...session, cli:{provider:'codex'}}), /credential|route/);
@@ -265,6 +269,20 @@ test('pilot provider sees replacement environment and only a session-local promp
   const command = 'node -e "require(\'fs\').writeFileSync(\'received.json\',JSON.stringify([process.env.PILOT_AMBIENT,process.env.HOME]))"';
   writeFileSync(join(dir,'D01.execution.jsonl'), [JSON.stringify({type:'fake_run',command}),
     JSON.stringify({type:'result', result:'ok', total_cost_usd: 0.01})].join('\n'));
+  const original = w.paths.pilot!;
+  w.paths.pilot={...original,isolated:true,authorized:()=>({} as never)};
+  try {
+    assert.throws(()=>launchAgentSession(session),/fixture|isolated/i);
+    assert.equal(w.budget.summary().sessions,0);
+    assert.equal(store.listSessions({runId}).length,0);
+  } finally { w.paths.pilot=original; }
+  const deadline=w.budget.deadline;
+  try {
+    w.budget.deadline=()=>{throw Error('deadline after registration');};
+    assert.throws(()=>launchAgentSession(session),/deadline after registration/);
+    assert.equal(w.budget.summary().sessions,0);
+    assert.equal(store.listSessions({runId}).length,0);
+  }finally{w.budget.deadline=deadline;}
   const result = await launchAgentSession(session).done;
   assert.ok(result.outcome.result.ok, result.outcome.stderrTail);
   const [canary,home] = JSON.parse(readFileSync(join(w.paths.root,'received.json'),'utf8'));

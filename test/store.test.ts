@@ -147,6 +147,8 @@ test('pre-existing rows created before FTS5 migration become searchable via rebu
   const store = openStore(dbPath);
   try {
     assert.equal(store.searchNotes('rebuildable').length, 1);
+    assert.equal(store.searchNotes('rebuildable',{modeScope:'goals'}).length,1);
+    assert.equal(store.listNotes({modeScope:'roadmap'})[0]?.mode_scope,'project');
     assert.equal(store.searchDecisions('searchable').length, 1);
     const versions = store.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all() as Array<{ version: number }>;
     assert.deepEqual(versions.map((v) => v.version), MIGRATIONS.map((m) => m.version));

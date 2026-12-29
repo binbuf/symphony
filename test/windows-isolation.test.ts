@@ -17,6 +17,15 @@ test('isolated pilot rejects Git execution settings and custom hooks before chec
   git('init','-q');
   git('-c','user.name=test','-c','user.email=test@example.org','commit','--allow-empty','-qm','empty');
   assertPassiveGit(root);
+  for(const key of ['core.sshCommand','core.askPass','credential.helper','alias.some-command']){
+    git('config',key,'custom');
+    assert.throws(()=>assertPassiveGit(root),/Git/);
+    git('config','--unset',key);
+  }
+  mkdirSync(join(root,'plan'));
+  writeFileSync(join(root,'plan','.gitattributes'),'*.md filter=unknown');
+  assert.throws(()=>assertPassiveGit(root),/attributes/);
+  rmSync(join(root,'plan','.gitattributes'));
   git('config','core.hooksPath','custom');
   assert.throws(()=>assertPassiveGit(root),/Git/);
   git('config','--unset','core.hooksPath');
@@ -91,7 +100,7 @@ test('Windows isolated Node can write only staged data, without controller crede
       'const holdout='+JSON.stringify(outside)+';',
       'function denied(fn){try{fn();return false}catch(e){return ["EPERM","EACCES","ENOENT","ERR_ACCESS_DENIED"].includes(e.code)}}',
       'fs.writeFileSync("result","local");',
-      'const checks=[denied(()=>fs.readFileSync(holdout)),denied(()=>fs.writeFileSync(holdout,"edited")),',
+      'const checks=[(process.env.LOCALAPPDATA===process.cwd()||process.env.LOCALAPPDATA.startsWith(process.cwd()+require("node:path").sep)),process.env.APPDATA===process.cwd(),denied(()=>fs.readFileSync(holdout)),denied(()=>fs.writeFileSync(holdout,"edited")),',
       'denied(()=>fs.writeFileSync("../approval","fake")), !process.env.SYMPHONY_CANARY, !fs.existsSync(".git"),',
       'denied(()=>cp.spawnSync(process.execPath,["--version"],{timeout:1000}))];',
       'const s=require("node:net").connect({host:"127.0.0.1",port:'+port+'});',
@@ -103,7 +112,7 @@ test('Windows isolated Node can write only staged data, without controller crede
     t.after(()=>{delete process.env.SYMPHONY_CANARY;});
     const res=await containedNode(box,program,{timeoutMs:15000});
     assert.equal(res.code,0,res.output);
-    assert.deepEqual(JSON.parse(res.output),[true,true,true,true,true,true,true]);
+    assert.deepEqual(JSON.parse(res.output),[true,true,true,true,true,true,true,true,true]);
     assert.equal(connections,0);
     assert.equal(readFileSync(join(box,'work','result'),'utf8'),'local');
     assert.equal(readFileSync(outside,'utf8'),'frozen');

@@ -79,8 +79,22 @@ internal static class ContainedNode {
     static void Attribute(IntPtr list,int key,IntPtr value,int length) {
         Check(UpdateProcThreadAttribute(list,0,new IntPtr(key),value,new IntPtr(length),IntPtr.Zero,IntPtr.Zero));
     }
+    static void RemoveProfile(string profile) {
+        int hr=0;
+        for(int i=0;i<5;i++) {
+            hr=DeleteAppContainerProfile(profile);
+            if(hr>=0 || hr==unchecked((int)0x80070002) || hr==unchecked((int)0x80070003)) return;
+            System.Threading.Thread.Sleep(100);
+        }
+        Marshal.ThrowExceptionForHR(hr);
+    }
     static int Main(string[] args) {
-        string profile="Symphony."+Guid.NewGuid().ToString("N");
+        try { return Launch(args); }
+        catch(Exception e) { Console.Error.WriteLine("Windows isolation cleanup failed: "+e); return 125; }
+    }
+    static int Launch(string[] args) {
+        string profile="Symphony."+Guid.ParseExact(Environment.GetEnvironmentVariable("SYMPHONY_PROFILE"),"N").ToString("N");
+        if(args.Length==1 && args[0]=="cleanup") { RemoveProfile(profile); return 0; }
         bool created=false;
         try {
             if(args.Length!=1 || IntPtr.Size!=8) throw new InvalidOperationException("Expected 64-bit Windows");
@@ -133,7 +147,14 @@ internal static class ContainedNode {
                 "\"--allow-fs-read="+work+"\" \"--allow-fs-read="+runtime+"\" \"--allow-fs-write="+work+"\" \""+Path.Combine(runtime,"entry.cjs")+"\"");
             ProcessInfo info;
             // EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW
-            Check(CreateProcessW(exe,command,IntPtr.Zero,IntPtr.Zero,true,0x08080004,IntPtr.Zero,work,ref start,out info));
+            // CREATE_UNICODE_ENVIRONMENT. Never forward helper profile paths to the child.
+            string system=Environment.GetEnvironmentVariable("SystemRoot");
+            string[] vars={"APPDATA="+work,"HOME="+work,"LOCALAPPDATA="+work,"SystemRoot="+system,
+                "TEMP="+work,"TMP="+work,"USERPROFILE="+work,"WINDIR="+system};
+            IntPtr block=Marshal.StringToHGlobalUni(String.Join("\0",vars)+"\0\0");
+            try {
+                Check(CreateProcessW(exe,command,IntPtr.Zero,IntPtr.Zero,true,0x08080404,block,work,ref start,out info));
+            } finally { Marshal.FreeHGlobal(block); }
             try {
                 IntPtr token;
                 Check(OpenProcessToken(info.process,8,out token));
@@ -160,7 +181,7 @@ internal static class ContainedNode {
             Console.Error.WriteLine("Windows isolation unavailable: "+e);
             return 125;
         } finally {
-            if(created) Marshal.ThrowExceptionForHR(DeleteAppContainerProfile(profile));
+            if(created) RemoveProfile(profile);
         }
     }
 }

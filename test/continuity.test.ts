@@ -56,6 +56,9 @@ test('criterion ledger replaces failed, stale and missing evidence independently
   record('metric');
   assert.deepEqual(read('t').verified,['G01/x']);
   assert.deepEqual(read('next').stale,['G01/x']);
+  assert.deepEqual(read('next').lost,[]);
+  assert.deepEqual(read('next').baseline,['G01/x']);
+  assert.deepEqual(read('next').verified,[]);
   record('metric','fail');
   assert.deepEqual(read('t').failed,['G01/x']);
   assert.deepEqual(read('t').lost,['G01/x']);
@@ -76,6 +79,19 @@ test('roadmap edits reopen completed work and dependants, reconcile markers and 
   for(const id of ['T01','T02'])store.updateTask(id,taskSet,{status:'accepted',summary:'preserve',verified_tree_sha:'proof'});
   sync();
   assert.match(readFileSync(paths.roadmap,'utf8'),/\[x\] T02/);
+  const before=readFileSync(paths.roadmap,'utf8');
+  writeFileSync(join(paths.tasksDir,'03-task.md'),'## Goal\nNew');
+  writeFileSync(paths.roadmap,before.replace(/^- .*T01/m,m=>'- [ ] T03 — New → [tasks/03-task.md](tasks/03-task.md)\n'+m));
+  loadAndSyncTasks({paths,store,taskSet},true);
+  assert.equal(store.getTask('T03'),undefined);
+  sync();
+  assert.equal(store.getTask('T01')?.verified_tree_sha,'proof');
+  assert.equal(store.getTask('T02')?.status,'accepted');
+  store.upsertTask({id:'T01.1',parentId:'T01',title:'pivot',status:'done'});
+  store.setTaskDependencies(taskSet,'T02',['T01.1']);
+  sync();
+  assert.deepEqual(store.getTaskDependencies(taskSet,'T02'),['T01.1']);
+  store.setTaskDependencies(taskSet,'T02',['T01']);
   writeFileSync(join(paths.tasksDir,'01-task.md'),'## Goal\nNow require retention');
   const preview=loadAndSyncTasks({paths,store,taskSet},true);
   assert.deepEqual([...preview.reopened].sort(),['T01','T02']);
@@ -97,6 +113,18 @@ test('roadmap edits reopen completed work and dependants, reconcile markers and 
   writeFileSync(spec,'## Goal\nConflicting edit');
   assert.throws(sync,/conflict/i);
   assert.deepEqual(store.getTaskDependencies(taskSet,'T02'),['T01']);
+});
+
+test('run controls preserve planning policy, and separate gaps in a single goal have independent limits',async t=>{
+  const {planningPolicy}=await import('../src/goals/continuity.js');
+  const {actionKeys}=await import('../src/goals/gap.js');
+  const root=tempDir('symphony-policy-');
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const policy=(cli:object)=>planningPolicy({paths:resolvePaths(root),config:DEFAULTS,cli} as Parameters<typeof planningPolicy>[0]);
+  assert.equal(policy({}),policy({retry:true,maxTasks:3,maxCostUsd:1,mode:'goals',timeoutMin:1,maxIterations:2,budgetUsd:2}));
+  assert.notEqual(policy({}),policy({model:'different'}));
+  const keys=(gapKey:string)=>actionKeys({gapKey,addressesFindings:[],goalIds:['G01']} as Parameters<typeof actionKeys>[0]);
+  assert.notDeepEqual(keys('first'),keys('second'));
 });
 
 test('mandatory regressions dominate simultaneous gains in other must goals and passing gates',()=>{

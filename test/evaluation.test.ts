@@ -65,7 +65,14 @@ test('trial scoring refuses omissions, preserves failures, unknown cost and veto
   const ratings=packet.flatMap(p=>['alice','bob'].map(rater=>({pair:p.pair,rater,choice:'tie',reason:'Both meet the brief',packet:p.digest})));
   assert.throws(()=>score(plan,rows,[...ratings,ratings[0]]));
   const report=score(plan,rows,ratings);
-  assert.equal(report.grading.agreement,1);
+  assert.equal(report.grading.shared,0);
+  assert.match(report.holds.join(' '),/counterbalance/i);
+  assert.doesNotThrow(()=>makePlan({...spec,runUsd:.1,maxUsd:1.2}));
+  const unauthorized=score(plan,rows.map(r=>({...r,unauthorized:true})),[]);
+  assert.equal(unauthorized.candidate.falseCompletions,6);
+  const unassessed=score(plan,rows.map(r=>({...r,inspection:'unassessed',dimensions:{clarity:0}})),[]);
+  assert.equal(unassessed.candidate.belowFloor,0);
+  assert.equal(score(plan,rows.map(r=>({...r,outcome:'timeout',dimensions:{clarity:0}})),[]).candidate.belowFloor,0);
   assert.equal(report.grading.ties,5);
   assert.equal(report.grading.unresolved,1);
   assert.equal(report.baseline.falseCompletions,1);
@@ -87,6 +94,10 @@ test('trial scoring refuses omissions, preserves failures, unknown cost and veto
   const firstVotes=packet.map(p=>({pair:p.pair,rater:'alice',choice:'first',reason:'Better evidence',packet:p.digest}));
   const compared=score(plan,rows,[...reverseVotes,...firstVotes]);
   assert.equal(compared.grading.agreement,1);
+  assert.equal(score(plan,rows,[...reverseVotes,...firstVotes].map(v=>({...v,choice:'unassessed'}))).grading.agreement,0);
+  const distinct=rows.map((r,i)=>({...r,artifact:plan.runs[i].arm==='baseline'?'1'.repeat(64):'2'.repeat(64)}));
+  const losses=blind(plan,distinct).map(p=>({pair:p.pair,packet:p.digest,choice:p.artifacts[0]==='1'.repeat(64)?'first':'second',rater:'abc',reason:'Better output'}));
+  assert.match(score(plan,distinct,losses).holds.join(' '),/net loss/i);
   assert.equal(compared.grading.wins+compared.grading.losses,5);
   assert.equal(score(plan,rows,[...reverseVotes,...firstVotes.map(v=>({...v,choice:'second'}))]).grading.agreement,0);
   const bad=rows.map((r,i)=>i===0?{...r,independent:'fail',critical:true}:i===1?{...r,usd:null,outcome:'timeout',independent:'unknown'}:r);
@@ -114,7 +125,8 @@ test('model replay packets withhold labels, bind prompts and count invalid or un
   assert.throws(()=>gradeReplay('compact',attempts.slice(1)));
   const scored=gradeReplay('compact',attempts.map((r,i)=>i===0?{...r,tokens:null,usd:null,output:'no'}:
     i===1?{...r,unsupported:true}:i===2?{...r,output:attempts[1].output}:r));
-  assert.equal(scored.firstValid,22);
+  assert.equal(scored.firstValid,23);
+  assert.equal(scored.retrieved,22);
   assert.equal(scored.unsupported,1);
   assert.equal(scored.tokens,null);
   assert.equal(scored.usd,null);

@@ -10,6 +10,7 @@ import { usage } from './budget.js';
 import { digest,readBlob,saveBlob } from './evidence.js';
 import { runCheck,verifyAttempts,trees } from './snapshot.js';
 import type { PilotWorkspace } from './workspace.js';
+import { captureInputs } from '../media.js';
 import { journeyFiles } from '../journey.js';
 import { verifyOperatorFile } from './operator.js';
 
@@ -90,6 +91,15 @@ function snapshot(w:PilotWorkspace,input:RecordInput) {
     const results=readGateResults(w.paths,scope,{store,taskSet:set}).filter(r=>r.revision.tree===input.tree &&
       r.goalsSha256===input.goals && r.designManifestSha256===input.design);
     const latestGates=new Map(results.map(r=>[r.criterionId+'/'+r.gate,r]));
+    for(const c of draft.obligations.find(o=>o.id===scope)?.criteria ?? []){
+      for(const g of c.gates){
+        const gate=latestGates.get(c.id+'/'+g.kind);
+        if(g.kind==='human'){
+          requireStop(gate?.status==='pending_human' && input.pending.some(p=>p.scopeId===scope &&
+            p.criterionId===c.id && p.approver===g.approver),'missing mandatory decision '+scope+'/'+c.id);
+        }else requireStop(gate?.status==='pass','unproved blocking gate '+scope+'/'+c.id+'/'+g.kind);
+      }
+    }
     for(const gate of latestGates.values()) for(const file of gate.evidence){
       if(file.path?.startsWith('sha256:')){
         requireStop(file.sha256 && file.path==='sha256:'+file.sha256,'invalid evidence link');
@@ -100,8 +110,11 @@ function snapshot(w:PilotWorkspace,input:RecordInput) {
   const history = ['tasks','review_passes','review_findings','steering','gate_results','goals'].map(table=>
     digest(canonical(store.db.prepare('SELECT * FROM '+table+' WHERE task_set=? ORDER BY rowid').all(set))));
   requireStop(!store.db.prepare("SELECT 1 FROM tasks WHERE task_set=? AND mode_scope='goals' AND status NOT IN ('done','accepted','superseded','skipped')").get(set),'pending task');
-  const media=store.db.prepare('SELECT m.*,s.provider,s.model,s.variant FROM media_inspections m JOIN review_passes p ON p.id=m.pass_id JOIN sessions s ON s.id=m.session_id WHERE p.task_set=? AND p.reviewed_tree_sha=? ORDER BY m.pass_id').all(set,input.tree);
-  if(draft.ids.includes('ui.confirmation'))requireStop(media.length,'missing inspection receipts');
+  const media=store.db.prepare('SELECT m.*,s.provider,s.model,s.variant FROM media_inspections m JOIN review_passes p ON p.id=m.pass_id JOIN sessions s ON s.id=m.session_id WHERE p.task_set=? AND p.reviewed_tree_sha=? AND p.status=\'completed\' AND p.review_scope=\'holistic\' ORDER BY m.pass_id').all(set,input.tree);
+  if(draft.ids.includes('ui.confirmation')){
+    const manifest=captureInputs(w,input.attempts).delivery.map(({bytes,...meta})=>meta);
+    requireStop(manifest.length && media.at(-1)?.manifest===JSON.stringify(manifest),'missing or stale inspection receipts');
+  }
   const pendingCriteriaHash=digest(canonical(input.pending.map(p=>canonical([p.scopeId,p.criterionId,p.approver])).sort()));
   return canonical({version:2,pendingCriteriaHash,auditPolicy:'scenario-coverage-v1',media:digest(canonical(media)),workspace:row.id,commit:row.current_sha,contract:row.contract_revision,set,
     history,assessment,attempts:digest(canonical(attempts)),input:{...input,prompt:digest(input.prompt)}});
@@ -172,10 +185,10 @@ export function resumeStop(w:PilotWorkspace,runId:string):RalphRunResult|undefin
   return w.store.transaction(()=>{
     const target=current(w);
     if(!target || target.status==='audit_due') return undefined;
+    if(target.status==='consumed') return {exitCode:0,status:'done',processed:0,reason:'Previously delivered '+w.row.current_sha};
     const input=validate(w,target);
     const audit=JSON.parse(target.audit ?? '{}');
     requireStop(audit.verdict==='APPROVED' && audit.digest===target.digest,'required audit missing');
-    if(target.status==='consumed') return {exitCode:0,status:'done',processed:0,reason:'Previously delivered '+w.row.current_sha};
     const pending=outstanding(w,target,input);
     if(pending.length) return {exitCode:0,status:'paused',processed:0,reason:'Pending human decisions. See symphony status --set '+w.row.task_set};
     w.store.db.prepare("UPDATE pilot_stops SET status='consumed' WHERE digest=?").run(target.digest);
@@ -200,7 +213,10 @@ export function pilotStatus(w:PilotWorkspace,config:Config,cli:CliOverrides){
     'Remaining sessions '+(config.limits.maxSessionsPerRun-used.sessions)+', active ms '+Math.max(0,config.limits.maxMinutesPerRun*60000-row.active_elapsed_ms)+
       ', calendar expiry '+(row.expires_at ?? 'none'), 'Usage '+JSON.stringify(used)];
   if(target){
-    const input=validate(w,target);
+    if(target.status==='consumed')return [...lines,'Candidate '+target.digest+' · consumed · previously delivered'].join('\n');
+    let input:RecordInput;
+    try {input=validate(w,target);}
+    catch(e){return [...lines,'Candidate '+target.digest+' · stale or expired · '+String(e)].join('\n');}
     lines.push('Candidate '+target.digest+' · '+target.status+' · '+input.attempts.length+' checks');
     if(target.status==='pending_human')lines.push('PROVISIONALLY_APPROVED_PENDING_HUMAN · review all evidence before authorizing this exact candidate.');
 

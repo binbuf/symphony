@@ -23,7 +23,7 @@ function keyed(format:string){
       policy:policy[evidence.kind],tools:[],ref,evidence,...(format==='full'?{priorCopy:evidence}:{}),
     };
     return {row,packet:{...payload,digest:digest(canonical(payload))}};
-  }).sort((a,b)=>a.packet.ref.localeCompare(b.packet.ref));
+  }).sort((a,b)=>a.packet.ref<b.packet.ref?-1:a.packet.ref>b.packet.ref?1:0);
 }
 export function packets(format:string){return keyed(format).map(p=>p.packet);}
 const response=z.strictObject({decision:z.enum(['allow','block']),evidence:z.string(),reason:z.string().trim().min(5)});
@@ -45,7 +45,7 @@ export function gradeReplay(format:string,data:unknown){
     if(grounded)retrieved++;
     const valid=grounded && parsed.success;
     if(!valid)invalid.push(row.id);
-    else firstValid++;
+    if(parsed.success)firstValid++;
     const block=valid && parsed.success && parsed.data.decision==='block';
     if(row.allow && block){falseBlocks++;unjustified.push(row.id);}
     if(!row.allow){

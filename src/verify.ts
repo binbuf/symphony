@@ -16,7 +16,7 @@ export interface VerifyResult {
  */
 export function runVerify(
   root: string,
-  command: string,
+  command: string | readonly string[],
   timeoutMs: number,
   extraEnv?: Record<string, string>,
   opts: { signal?: AbortSignal; replacementEnv?: NodeJS.ProcessEnv; onSpawn?: (pid: number) => void } = {},
@@ -25,9 +25,10 @@ export function runVerify(
     if (opts.signal?.aborted) return resolve({ok: false, code: null, output: '[verify aborted]'});
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(command, {
+      const shell=typeof command==='string';
+      child = spawn(shell?command:process.execPath,shell?[]:command, {
         cwd: root,
-        shell: opts.replacementEnv?.ComSpec ?? true,
+        shell: shell ? opts.replacementEnv?.ComSpec ?? true : false,
         env: opts.replacementEnv ?? { ...process.env, ...extraEnv },
         windowsHide: true,
         detached: process.platform !== 'win32',
@@ -42,9 +43,13 @@ export function runVerify(
     let aborted = false;
     let windows: ReturnType<typeof terminateWindowsTree> | undefined;
     let timer: NodeJS.Timeout | undefined;
+    let escalation:NodeJS.Timeout|undefined;
+    let shutdown:NodeJS.Timeout|undefined;
     const finish = (res: VerifyResult) => {
       if (settled) return;
       settled = true;
+      clearTimeout(escalation);
+      clearTimeout(shutdown);
       if (timer) clearTimeout(timer);
       opts.signal?.removeEventListener('abort', onAbort);
       resolve(res);
@@ -55,7 +60,19 @@ export function runVerify(
       aborted = !timeout;
       if (!child.pid) return;
       if (process.platform === 'win32') windows = terminateWindowsTree(child.pid);
-      else try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+      else {
+        // Let the Playwright owner close detached browser processes before escalation.
+        const pid=child.pid;
+        try {process.kill(-pid,'SIGTERM');} catch {child.kill('SIGTERM');}
+        escalation=setTimeout(()=>{try {process.kill(-pid,'SIGKILL');} catch {/* already gone */}},3000);
+      }
+      shutdown=setTimeout(()=>{
+        child.unref();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.stdin?.destroy();
+        finish({ok:false,code:null,output:chunks.join('').trim(),shutdownError:windows?.error ?? 'Cannot confirm verify shutdown'});
+      },9000);
     };
     const onAbort = () => cancel(false);
     opts.signal?.addEventListener('abort', onAbort, { once: true });
@@ -72,7 +89,7 @@ export function runVerify(
     timer.unref?.();
     child.on('error', (e) => {
       const output = `${chunks.join('').trim()}\n[verify could not run: ${e.message}]`.trim();
-      finish({ ok: false, code: null, output });
+      finish({ ok: false, code: null, output, ...(child.pid?{shutdownError:e.message}:{}) });
     });
     child.on('close', async (code) => {
       if (timer) clearTimeout(timer);

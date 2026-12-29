@@ -400,7 +400,7 @@ export function parseAndValidateGapResponse(
 
 export function actionKeys(nt:SynthesizedNextTask){
   return [...new Set(nt.addressesFindings.length ? nt.addressesFindings.map(f=>'finding/'+f) :
-    nt.targets?.length ? nt.targets : nt.goalIds)].sort();
+    nt.targets?.length ? nt.targets : ['gap/'+JSON.stringify([nt.gapKey,[...nt.goalIds].sort()])])].sort();
 }
 
 export interface GapPromptOptions {

@@ -55,6 +55,8 @@ export function captureInputs(w:PilotWorkspace,attempts:string[]){
     if(!row || !String(row.scenario).endsWith('/public'))continue;
     const files=JSON.parse(String(row.receipt)).artifacts;
     const report=JSON.parse(readBlob(w,files['observation.json']).toString());
+    if(![report.audio?.seconds,report.durationMs].every(n=>Number.isFinite(n)&&n>0) ||
+       !Number.isFinite(report.audio.seconds*1000)) throw new UsageError('Invalid capture duration',4);
     measures.push(report);
     for(const [file,modality,mimeType,durationMs] of [
       ['failure.png','image','image/png'],['success.png','image','image/png'],

@@ -41,7 +41,7 @@ import { UsageError, atomicWriteSync, ensureDir, nowIso, squash, stamp } from '.
 import { runCheck } from '../pilot/snapshot.js';
 import { dueAudit, recordAudit, resumeStop } from '../pilot/stop.js';
 import { buildDesignManifest, renderDesignContext, resolveEffectiveProtectedPaths, summarizeGoalChanges } from './design.js';
-import { discardSelection,steeringRevision,gateLedger, inputRevision, planningPolicy, readHandoff, saveHandoff, taskInput, type Ledger, type TaskHandoff } from './continuity.js';
+import { undispatched,discardSelection,steeringRevision,gateLedger, inputRevision, planningPolicy, readHandoff, saveHandoff, taskInput, type Ledger, type TaskHandoff } from './continuity.js';
 import { actionKeys,buildGapAnalysisPrompt, runLiveGapAnalysis } from './gap.js';
 import { loadGoalsDoc, type ParsedGoalsDoc } from './parser.js';
 import { enqueuePostTaskReviewsInTx, executeReviewPass, openBlockingFindings } from './review.js';
@@ -50,12 +50,18 @@ import { resolveGoalVerifyPlan } from './verify.js';
 
 export const GLOBAL_STEERING_KEY = '__global__';
 
+function targetsGoal(key:string,goal:string){
+  if(key.startsWith('gap/'))return (JSON.parse(key.slice(4))[1] as string[]).includes(goal);
+  return key===goal || key.startsWith(goal+'/');
+}
+
 export interface ProgressVector {
   version?:1;
   ledger?:Ledger;
   repeat?:Record<string,number>;
   noProgress?:number;
   reviewFixes?:number;
+  priorReviewFixes?:number;
   keys?:string[];
   policy?:string;
   mustIds?: string[];
@@ -640,17 +646,18 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
 
     // 3. Stale synthesized plan invalidation when requirements changed without --replan.
     const saved=readHandoff(ctx.store,ut);
+    const fresh=undispatched(ctx.store,ut);
     const reqChanged = (saved && (saved.basis.policy!==initialPolicy ||
-      (ut.status==='pending' && saved.basis.tree!==worktreeRevision(ctx.paths.root,ctx.exclude)?.tree))) ||
+      (fresh && saved.basis.tree!==worktreeRevision(ctx.paths.root,ctx.exclude)?.tree))) ||
       (ut.planning_goals_sha256 && ut.planning_goals_sha256 !== goalsDoc.sha256)
       || (ut.planning_design_sha256 && ut.planning_design_sha256 !== manifest.sha256);
-    if(saved && ut.status==='pending' && (reqChanged || saved.steeringRevision!==steeringRevision(ctx.store,ctx.taskSet))){
+    if(saved && fresh && (reqChanged || saved.steeringRevision!==steeringRevision(ctx.store,ctx.taskSet))){
       discardSelection(ctx.store,saved,'Inputs changed before the first worker session');
       continue;
     }
     if (reqChanged) {
       const dirtyNonProt = nonProtectedDirtyFiles(ctx.paths.root, recoveryProtected);
-      if (ut.status === 'pending' && dirtyNonProt.length === 0) {
+      if (fresh && dirtyNonProt.length === 0) {
         ctx.store.updateTask(ut.id, ctx.taskSet, { status: 'superseded', summary: 'superseded automatically: requirements changed before execution' });
         addEvent(ctx, { taskId: ut.id, type: 'goals_changed', message: `superseded stale pending task ${ut.id} because GOALS.md/design docs changed` });
         continue;
@@ -812,11 +819,18 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     visitedTrees.add(planTree);
     const planHead=headSha(ctx.paths.root)??null;
     const planInputs=inputRevision(ctx.store,ctx.taskSet);
-    const ledger=gateLedger(ctx.store,ctx.taskSet,goalsDoc,manifest.sha256,planTree,previousProgress?.ledger?.verified);
+    const ledger=gateLedger(ctx.store,ctx.taskSet,goalsDoc,manifest.sha256,planTree,previousProgress?.ledger?.baseline ?? previousProgress?.ledger?.verified);
     const repeats=new Map(Object.entries(previousProgress?.repeat ?? {}));
     const consecutiveReviewFixCycles=previousProgress?.reviewFixes ?? 0;
+    // A fresh proof resets that criterion and any gap addressing the goal.
+    for(const key of repeats.keys()){
+      if(ledger.added.some(k=>key===k || (key.startsWith('gap/') && targetsGoal(key,k.split('/')[0]))))repeats.delete(key);
+    }
+    // The planner reports the outcome of the last action in this same response.
+    // Defer its limit until the new status is known. The transaction still enforces it.
+    const assessing=new Set(previousTask?previousProgress?.keys:[]);
     const parked=new Set([...repeats].filter(([key,count])=>ctx.config.goals.maxSameGapRepeats>0 &&
-      count>ctx.config.goals.maxSameGapRepeats && !ledger.added.includes(key)).map(([key])=>key));
+      count>ctx.config.goals.maxSameGapRepeats && !assessing.has(key)).map(([key])=>key));
     const satisfied=new Set(ledger.verified);
     for(const goal of goalsDoc.goals){
       const criteria=goal.acceptance?.criteria.filter(c=>c.blocking) ?? [];
@@ -936,7 +950,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         if(last && (last.status!=='superseded'||last.summary?.startsWith('Strategy rejected'))){
           progress.noProgress=result.improved?0:(previousProgress.noProgress ?? 0)+1;
           for(const key of previousProgress.keys ?? []){
-            if(result.improved && (result.advancedGoals.some(g=>g.id===key) || ledger.added.includes(key) ||
+            if(result.improved && (result.advancedGoals.some(g=>targetsGoal(key,g.id)) || ledger.added.includes(key) ||
               (key.startsWith('finding/') && !openFindings.some(f=>'finding/'+f.finding_key===key))))repeats.delete(key);
           }
           ctx.store.addDecision({taskSet:ctx.taskSet,taskId:last.id,sessionId:gapRes.sessionId,kind:'prediction',
@@ -961,6 +975,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
       const select=next && !refuse && !finalAssessment;
       if(select){
         for(const key of keys)repeats.set(key,(repeats.get(key)??0)+1);
+        progress.priorReviewFixes=consecutiveReviewFixCycles;
         progress.keys=keys;
         progress.reviewFixes=fix?consecutiveReviewFixCycles+1:0;
       }
@@ -1081,7 +1096,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         goalSetBaseSha: goalSetState.base_sha,
         completedTasks: ctx.store.listTasks(ctx.taskSet, { modeScope: 'goals' }).filter((t) => !t.parent_id && ['done', 'accepted'].includes(t.status)),
       });
-      progress.ledger=gateLedger(ctx.store,ctx.taskSet,goalsDoc,manifest.sha256,currentTree,ledger.verified);
+      progress.ledger=gateLedger(ctx.store,ctx.taskSet,goalsDoc,manifest.sha256,currentTree,ledger.baseline);
       progress.passingGatesCount=progress.ledger.verified.length;
       if (stopRes.verifySummary) {
         latestVerifySummary = `After stop verification (assessment #${assessmentNum}, status=${stopRes.verifyStatus}):\n${stopRes.verifySummary}`;
@@ -1180,7 +1195,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     if(treeBeforeTask!==handoff.basis.tree || planningPolicy(ctx)!==initialPolicy || finalDocs.sha256!==handoff.basis.goals ||
         buildDesignManifest(ctx.paths,ctx.config,finalDocs).sha256!==handoff.basis.design ||
         steeringRevision(ctx.store,ctx.taskSet)!==handoff.steeringRevision){
-      discardSelection(ctx.store,handoff,'Inputs changed between selection and dispatch');
+      previousProgress=discardSelection(ctx.store,handoff,'Inputs changed between selection and dispatch');
       previousTask=null;
       continue;
     }

@@ -55,16 +55,18 @@ export function pilotChecks(paths: Paths, config: Config, mode: string, set = ''
   if (cli.budgetUsd !== undefined && (!Number.isFinite(cli.budgetUsd) || cli.budgetUsd <= 0)) fail('--budget must be finite and positive');
   if (mode !== 'goals') fail('trusted_local requires goals mode');
   if (cli.baseline !== undefined || cli.replan) fail('Cannot use --baseline or --replan with trusted_local');
+  let managed:string[]=[];
   try {
     assertPilotSet(set);
     const matches = config.taskSets.filter(s => s.name.toLowerCase() === set.toLowerCase());
     if (matches.length !== 1 || matches[0].name !== set) fail('Select one unambiguous named task set');
     const state = inspectTaskSet(paths, set, true);
+    managed = state.managed;
     if (state.workspace) fail('Task set ' + set + ' already bound to workspace ' + state.workspace.id);
     if (state.nonempty) fail('Cannot reuse nonempty task set ' + set);
   } catch (e) { fail((e as Error).message); }
   try {
-    const repo = inspectRepository(paths);
+    const repo = inspectRepository(paths, managed);
     ok('workspace', `Proposed private worktree under ${repo.repositoryDir} from ${repo.baseSha}. No merge or publication.`);
   } catch (e) { fail((e as Error).message); }
 
@@ -111,6 +113,7 @@ export function routeChecks(paths: Paths, config: Config, cli: CliOverrides): Ch
       const policy = spendPolicy(provider);
       policies.add(policy);
       const route = `${auxiliary ? 'read-only' : 'worker'} ${role} → ${provider.name} ${spec.model ?? ''}`;
+      if (provider.name !== 'fake') fail(route + ' unavailable in fixture-only pilot profiles');
       if (!spec.model?.trim()) fail(route + ' requires a specific model');
       if (!resolvedBins.has(spec.bin)) {
         resolvedBins.add(spec.bin);

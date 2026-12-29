@@ -1,5 +1,4 @@
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
 import { isAbsolute,join } from 'node:path';
 import { copyFileSync,mkdtempSync,readFileSync,realpathSync,rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -34,11 +33,10 @@ export async function runJourney(product:string,out:string,ms:number,hidden:bool
     scratch=mkdtempSync(join(realpathSync.native(tmpdir()),'sy-ui-'));
     const env=childEnvironment(join(scratch,'runtime'));
     Object.assign(env,{SYMPHONY_CHROMIUM:tools.browser,SYMPHONY_FFMPEG:tools.decoder,SYMPHONY_FFPROBE:tools.probe,
-      PLAYWRIGHT_BROWSERS_PATH:tools.cache,SYMPHONY_OUTPUT_DIR:scratch,SYMPHONY_VIEW: hidden?'compact':'regular',
-      SYMPHONY_JOURNEY:pathToFileURL(helper).href});
+      PLAYWRIGHT_BROWSERS_PATH:tools.cache,SYMPHONY_OUTPUT_DIR:scratch,SYMPHONY_VIEW: hidden?'compact':'regular'});
     const remaining=Math.floor(ms-(performance.now()-start));
     if(remaining<1)throw new Error('Runtime deadline expired');
-    const result=await runVerify(product,'node -e "import(process.env.SYMPHONY_JOURNEY)"',remaining,undefined,
+    const result=await runVerify(product,[helper],remaining,undefined,
       {replacementEnv:env,onSpawn,signal});
     release=!result.shutdownError;
     if(result.code===0 || result.code===7){
@@ -52,7 +50,10 @@ export async function runJourney(product:string,out:string,ms:number,hidden:bool
     return {...result,ok:false,code:null,output:'Runtime unassessed. '+result.output};
   }catch(e){return {ok:false,code:null,output:'Runtime unassessed. '+String(e)};}
   finally{
-    if(release && scratch && realpathSync.native(scratch)===scratch)rmSync(scratch,{recursive:true,maxRetries:3});
+    if(release && scratch)try {
+      if(realpathSync.native(scratch)!==scratch)throw new Error('Scratch location changed');
+      rmSync(scratch,{recursive:true,force:true,maxRetries:3});
+    }catch(e){process.emitWarning('Journey cleanup failed: '+String(e));}
   }
 }
 

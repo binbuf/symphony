@@ -211,7 +211,8 @@ test('continuity fault injection rolls back handoff, then reopens with original 
   writeStandardTaskFixtures(dir,'D01',{writePath:'src/app.ts'});
   const run=(id:string)=>{
     store.createRun({id,pid:process.pid,mode:'goals'});
-    return runGoalLoop({paths,config,store,runId:id,taskSet:'default',log,flags:{maxTasks:1}});
+    return runGoalLoop({paths,config,store,runId:id,taskSet:'default',log,flags:{maxTasks:1,retry:id==='resume'},
+      cli:id==='resume'?{mode:'goals',maxTasks:1,timeoutMin:30}:undefined});
   };
   try{
     store.addSteering({taskId:'G01',note:'unique-restart-direction'});
@@ -232,6 +233,19 @@ test('continuity fault injection rolls back handoff, then reopens with original 
     assert.equal(assessment.selected_task_id,'D01');
     assert.ok(assessment.session_id);
     assert.equal(store.getTask('D01')!.status,'pending');
+    const {discardSelection,readHandoff}=await import('../src/goals/continuity.js');
+    const saved=readHandoff(store,store.getTask('D01')!)!;
+    assert.throws(()=>store.transaction(()=>{
+      const refunded=discardSelection(store,saved,'steering changed');
+      assert.deepEqual(refunded.repeat,{});
+      assert.equal(refunded.reviewFixes,0);
+      assert.equal(store.pendingSteering('default').length,2);
+      throw Error('rollback test');
+    }),/rollback test/);
+    // Commit-mode crash recovery returns active work to pending with a dirty tree.
+    store.updateTask('D01','default',{base_sha:saved.basis.head});
+    assert.throws(()=>discardSelection(store,saved,'active'),/active work/);
+    writeFileSync(join(dir,'interrupted.txt'),'work in progress');
     const res=await run('resume');
     assert.equal(res.status,'paused',res.reason);
     const sessions=store.listSessions({runId:'resume'});
@@ -241,6 +255,15 @@ test('continuity fault injection rolls back handoff, then reopens with original 
     assert.match(prompt('gap_analysis'),/unique-follow-up/);
     assert.equal(store.getTask('D01')?.status,'done');
     assert.equal(store.listTasks().length,1);
+    const {resetCommand}=await import('../src/commands.js');
+    assert.equal(resetCommand(paths,'D01',{revert:false,log}),0);
+    assert.equal(store.nextDynamicTaskId(),'D01');
+    assert.equal(store.db.prepare('SELECT 1 FROM goal_handoffs').get(),undefined);
+    const reopened=store.addEvent.bind(store);
+    store.addEvent=(input)=>{if(input.type==='gap_analysis')throw new Error('reselected');return reopened(input);};
+    await assert.rejects(run('after-reset'),/reselected/);
+    assert.equal(store.latestGapAssessment()!.selected_task_id,'D01');
+    assert.ok(readHandoff(store,store.getTask('D01')!));
   }finally{store.close();}
 });
 
@@ -2819,6 +2842,14 @@ test('repeated gap escalation reaches a child session while an explicit operator
       const fixture = (name: string) => readFileSync(join(dir, '.symphony/fixtures', name + '.jsonl'), 'utf8');
       writeFileSync(join(dir, '.symphony/fixtures/gap_3.gap_analysis.jsonl'), fixture('gap_2.gap_analysis'));
       writeFileSync(join(dir, '.symphony/fixtures/gap_2.gap_analysis.jsonl'), fixture('gap_1.gap_analysis').replaceAll('D01', 'D02'));
+      if(!role){
+        // D02 was the escalation. A real status gain permits the same gap again.
+        writeFileSync(join(dir,'.symphony/fixtures/gap_4.gap_analysis.jsonl'),fixture('gap_3.gap_analysis'));
+        writeFileSync(join(dir,'.symphony/fixtures/gap_3.gap_analysis.jsonl'),
+          fixture('gap_1.gap_analysis').replaceAll('D01','D03').replaceAll('unmet','partial'));
+        writeStandardTaskFixtures(dir,'D03',{writePath:'src/app.ts',writeContent:'export const greet=()=>42;'});
+        writeFakeFixture(dir,'D03.code_review.jsonl',JSON.stringify({verdict:'clean',summary:'checked'}));
+      }
       writeStandardTaskFixtures(dir, 'D02');
       writeFakeFixture(dir, 'D02.ralph_start.jsonl', JSON.stringify({
         recommendedRole: 'workhorse', brief: 'fix greet', sliceComplete: false,
@@ -2830,6 +2861,7 @@ test('repeated gap escalation reaches a child session while an explicit operator
       ]);
       writeFakeFixture(dir, 'D02.code_review.jsonl', JSON.stringify({ verdict: 'clean', summary: 'checked' }));
       const result = await run(role ? { role } : undefined);
+      if(!role)assert.equal(store.getTask('D03')?.assigned_role,'workhorse',result.reason);
       assert.equal(store.getTask('D02')?.assigned_role, 'escalation', result.reason);
       assert.equal(store.getTask('D02.1')?.assigned_role, 'escalation', result.reason);
       const session = store.listSessions({ taskId: 'D02.1' }).find(s => s.kind === 'execution');

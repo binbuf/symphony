@@ -182,6 +182,8 @@ export async function runCheck(paths:Paths,command:string,timeoutMs:number,scope
         SYMPHONY_VISUAL_DIFF:vars.diff,SYMPHONY_VISUAL_THRESHOLD:vars.threshold,SYMPHONY_VISUAL_ARTIFACT_DIR:output});
     }
     env.SYMPHONY_OUTPUT_DIR = output;
+    // Controller adapters never use the shell. Keep cmd from looking up tools in the product for custom checks.
+    env.NoDefaultCurrentDirectoryInExePath='1';
     validate();
     const onSpawn=(pid:number)=>{db.prepare('UPDATE pilot_attempts SET pid=? WHERE id=?').run(pid,id);};
     if(w.isolated && scope.visual) throw new Error('Visual inspection is unavailable in this isolated runtime');
@@ -191,7 +193,7 @@ export async function runCheck(paths:Paths,command:string,timeoutMs:number,scope
       : w.isolated
       ? await isolatedCheck({home,product,output,command,criterion:scope.criterion,
           timeoutMs:budget.deadline(timeoutMs),signal:scope.signal,onSpawn})
-      : await runVerify(product,command,budget.deadline(timeoutMs),undefined,{replacementEnv:env,signal:scope.signal,onSpawn});
+      : await runVerify(product,command===adapterCommand?[join(output,'oracle.cjs')]:command,budget.deadline(timeoutMs),undefined,{replacementEnv:env,signal:scope.signal,onSpawn});
     shutdownError = result.shutdownError;
     if(shutdownError) throw new Error('Cannot confirm check shutdown: '+shutdownError);
     budget.heartbeat();

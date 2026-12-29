@@ -10,7 +10,7 @@ import { resolvePaths } from '../src/paths.js';
 import { openStore } from '../src/store/index.js';
 import { writePilotProject } from './helpers.js';
 
-function fixture(t:TestContext,defect:boolean,sessions=3,media=false,partial=false) {
+function fixture(t:TestContext,defect:boolean,sessions=3,media=false,partial=false,mixed=false) {
   const tmp = (parent:string)=>mkdtempSync(join(realpathSync.native(parent),'symphony-pilot-e2e-'));
   const root = tmp(tmpdir());
   const dir = tmp(process.env.SYMPHONY_TEST_DURABLE_PARENT ?? homedir());
@@ -18,12 +18,16 @@ function fixture(t:TestContext,defect:boolean,sessions=3,media=false,partial=fal
   const paths = resolvePaths(root,{docs:'plan',workspacesDir:dir});
   writePilotProject(root);
   const config = readFileSync(paths.rootConfig,'utf8')
+    .replace('taskSets: [','taskSets: [{name: second, mode: goals, paths: {docs: plan}}, ')
     .replace('maxSessionsPerRun: 9','maxSessionsPerRun: '+sessions)
     .replace('node --test','node -e "process.exit(0)"'.replaceAll('"','\\"'));
   writeFileSync(paths.rootConfig,config+'\npaths: {workspacesDir: '+JSON.stringify(dir)+'}\ngoals: {maxConsecutiveStopAttempts: 1}\n');
   const goal = '# Goals\n## Goals\n### G01 [must] Import transactions\nPersist transactions.\n\n' +
     '\x60\x60\x60symphony-acceptance\n'+JSON.stringify({version:2,criteria:[
-      {id:'signoff',text:'Check public import example',blocking:true,gates:[{kind:'human',approver:'operator'}]},
+      {id:'signoff',text:'Check public import example',blocking:true,gates:[
+        ...(mixed?[{kind:'metric',command:'node -e "console.log(false)"',samples:1,target:500,operator:'>='}]:[]),
+        {kind:'human',approver:'operator'},
+      ]},
       ...(partial?[{id:'release',text:'Authorize handoff',blocking:true,gates:[{kind:'human',approver:'operator'}]}]:[]),
     ]})+'\n\x60\x60\x60\n';
   writeFileSync(paths.goals,goal);
@@ -64,7 +68,7 @@ function fixture(t:TestContext,defect:boolean,sessions=3,media=false,partial=fal
   response('goal_stop_audit',approval);
   if(media)writeFileSync(join(fixtures,'default.art_pass.jsonl'),JSON.stringify({type:'fake_inspect'})+'\n');
   const cli=(...args:string[])=>{
-    const p=spawnSync(process.execPath,['dist/cli.js',...args,'--set','pilot','--root',root],{
+    const p=spawnSync(process.execPath,['dist/cli.js',...args,...(args.includes('--set')?[]:['--set','pilot']),'--root',root],{
       env:{...process.env,SYMPHONY_FAKE_FIXTURES:fixtures},encoding:'utf8',windowsHide:true,timeout:240000});
     assert.ifError(p.error);
     return {code:p.status,out:p.stdout+'\n'+p.stderr};
@@ -82,6 +86,21 @@ function fixture(t:TestContext,defect:boolean,sessions=3,media=false,partial=fal
   assert.equal(ratify.code,0,ratify.out);
   return {paths,cli,companion,git,base,response,approval};
 }
+
+test('inconclusive mandatory metric and a pending human decision cannot stage or deliver a pilot',{timeout:240000},t=>{
+  const {paths,cli}=fixture(t,false,3,false,false,true);
+  const result=cli('run','--foreground');
+  const store=openStore(paths);
+  try{
+    const rows=store.db.prepare('SELECT gate_kind,status FROM gate_results').all();
+    assert.equal(result.code,2,result.out);
+    assert.ok(rows.some(r=>r.gate_kind==='metric' && r.status==='inconclusive'));
+    assert.ok(rows.some(r=>r.gate_kind==='human' && r.status==='pending_human'));
+    assert.equal(store.db.prepare('SELECT 1 FROM pilot_stops').get(),undefined);
+    assert.equal(store.db.prepare('SELECT 1 FROM runs WHERE goals_approved_tree_sha IS NOT NULL').get(),undefined);
+    assert.doesNotMatch(cli('status').out,/symphony approve|PROVISIONALLY_APPROVED/);
+  }finally{store.close();}
+});
 
 test('runtime captures are delivered, independently recorded, and bound to provisional approval',
   {skip:!process.env.SYMPHONY_CHROMIUM,timeout:170000},t=>{
@@ -119,7 +138,14 @@ test('pilot CLI refuses a duplicate importer despite green baseline and clean fa
     assert.equal(run.code,2,run.out);
     assert.ok(store.db.prepare("SELECT 1 FROM pilot_attempts WHERE status='failed' AND criterion='csv.import-once'").get());
     assert.equal(store.db.prepare("SELECT COUNT(*) n FROM runs WHERE goals_approved_tree_sha IS NOT NULL").get()?.n,0);
-    assert.equal(git('rev-parse','HEAD'),base);
+    const doctor=cli('doctor','--set','second');
+  assert.equal(doctor.code,0,doctor.out);
+  const check=cli('contract','check','--set','second');
+  const hash=check.out.match(/Checked digest ([a-f0-9]{64})/)?.[1];
+  assert.ok(hash,check.out);
+  const second=cli('contract','ratify','--set','second','--digest',hash);
+  assert.equal(second.code,0,second.out);
+  assert.equal(git('rev-parse','HEAD'),base);
   }finally{store.close();}
 });
 
@@ -162,6 +188,12 @@ test('pilot detached human pause, candidate binding, zero session resume and com
     assert.match(status.out,/signoff/);
     const w=store.getWorkspace('pilot')!;
     assert.equal(w.active_since,null);
+    store.db.prepare("UPDATE workspaces SET expires_at='2000-01-01T00:00:00Z'").run();
+    const expired=cli('status');
+    assert.equal(expired.code,0,expired.out);
+    assert.match(expired.out,/stale or expired/);
+    assert.doesNotMatch(expired.out,/symphony approve/);
+    store.db.prepare("UPDATE workspaces SET expires_at=?").run(w.expires_at);
     const count=()=>store.listSessions({taskSet:'pilot'}).length;
     assert.equal(count(),3,diagnostics());
     const approve=(hash:string,who='operator')=>cli('approve','G01','signoff','--by',who,'--digest',hash);
@@ -178,7 +210,10 @@ test('pilot detached human pause, candidate binding, zero session resume and com
     const done=cli('run','--foreground');
     assert.equal(done.code,0,done.out);
     assert.equal(count(),3);
-    assert.equal(store.db.prepare("SELECT COUNT(*) n FROM runs WHERE status='done' AND goals_approved_tree_sha IS NOT NULL").get()?.n,1);
+    store.db.prepare("UPDATE workspaces SET expires_at='2000-01-01T00:00:00Z'").run();
+  assert.match(cli('status').out,/consumed/);
+  assert.equal(cli('run','--foreground').code,0);
+  assert.equal(store.db.prepare("SELECT COUNT(*) n FROM runs WHERE status='done' AND goals_approved_tree_sha IS NOT NULL").get()?.n,1);
     assert.equal(git('rev-parse','HEAD'),base);
     assert.equal(readFileSync(join(paths.root,'README.md'),'utf8'),'owner edits');
     assert.equal(existsSync(join(w.worktree_path,'.symphony','symphony.db')),false);

@@ -77,6 +77,8 @@ export function loadContract(paths:Paths,config:Config){
       requireContract(c,'unknown criterion '+id);
       return c;
     });
+    if(criteria.some(c=>c.blocking && c.gates.some(g=>g.kind==='human')) || ['human','ui.confirmation'].includes(s.checkId))
+      requireContract(scope.required,'human inspection requires a must goal or global acceptance for '+k);
     if(s.checkId==='human' || s.checkId==='ui.confirmation'){
       requireContract(criteria.some(c=>c.blocking && c.gates.some(g=>g.kind==='human' && g.approver===s.owner)),
         'requires a matching named human gate for '+k);
@@ -104,7 +106,8 @@ export function loadContract(paths:Paths,config:Config){
   requireContract(ids.size && contract.scenarios.some(s=>s.checkId!=='human' &&
     scopes.some(scope=>scope.required && scope.id===s.scopeId)),'uncovered deterministic behavior');
   const references = scopes.flatMap(s=>s.criteria.flatMap(c=>c.gates.flatMap(g=>g.baseline?[g.baseline]:[])));
-  return {...contract,companion:digest(raw),ids:[...ids].sort(),references:[...new Set(references)].sort()};
+  const obligations=scopes.filter(s=>s.required).map(s=>({id:s.id,criteria:s.criteria.filter(c=>c.blocking)}));
+  return {...contract,obligations,companion:digest(raw),ids:[...ids].sort(),references:[...new Set(references)].sort()};
 }
 
 export function canonical(value:unknown):string {
@@ -194,7 +197,7 @@ export async function contractCommand(req:ContractRequest,action:string,hash:str
         store.transaction(()=>{
           checkedContract(req,store,hash!,false);
           if(config.execution.profile==='windows_appcontainer'){
-            const repo=inspectRepository(paths);
+            const repo=inspectRepository(paths,store.db.prepare('SELECT worktree_path FROM workspaces').all().map(r=>String(r.worktree_path)));
             verifyOperatorFile(paths,store,{repo:repo.repoHash,taskSet,purpose:'ratify',workspace:'unbound',
               scope:'contract',criterion:'v1',digest:hash!,principal:req.principal ?? ''},hash!,req.decisionFile);
           }

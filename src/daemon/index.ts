@@ -64,10 +64,16 @@ export async function reconcileOrphans(
   const out: ReconcileResult = { sessionsInterrupted: 0, tasksReset: 0, worktreesRecovered: 0 };
   const runs = new Map(store.listActiveRuns().map(r => [r.id, r]));
   const ids = new Set(store.orphanSessions().map(s => s.run_id));
+  // Lock rotation can precede a failed reconciliation or a failed final pause.
+  // Durable claims survive either failure, even when the run is already terminal.
+  const claims = new Set(store.db.prepare(`
+    SELECT active_run AS id FROM workspaces WHERE active_run IS NOT NULL
+    UNION SELECT run_id FROM pilot_attempts WHERE status='running'`).all().map(r=>String(r.id)));
+  for (const id of claims) ids.add(id);
   if (recoveredRunId) ids.add(recoveredRunId);
   for (const id of ids) {
     const run = store.getRun(id);
-    if (run && (run.halt_category === 'daemon_crash' || id === recoveredRunId)) runs.set(id, run);
+    if (run && (claims.has(id) || run.halt_category === 'daemon_crash' || id === recoveredRunId)) runs.set(id, run);
   }
   // Resolve every dead run before touching any index. A different task set's
   // launcher must never restore a private checkpoint into the owner checkout.

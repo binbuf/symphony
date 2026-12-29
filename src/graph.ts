@@ -99,7 +99,7 @@ export function contractsFor(tasks: Task[], bodies: Map<string, string | undefin
 export interface ContractIssue { taskId: string; message: string }
 
 /** Validate the graph against the known task ids: unknown references and cycles. */
-export function validateContracts(tasks: Task[], contracts: Map<string, TaskContract>): ContractIssue[] {
+export function validateContracts(tasks: Pick<Task,'id'>[], contracts: Map<string, TaskContract>): ContractIssue[] {
   const issues: ContractIssue[] = [];
   const known = new Set(tasks.map((t) => t.id));
   for (const t of tasks) {

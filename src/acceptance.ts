@@ -9,7 +9,7 @@ import type { Task } from './tasks.js';
 import { ensureDir, headAndTailBytes, isRecord, nowIso, sleep, squash, stamp } from './util.js';
 import type { VerifyResult } from './verify.js';
 import { runCheck, verifyAttempt, type CheckScope } from './pilot/snapshot.js';
-import { admitFile, readBlob, saveBlob } from './pilot/evidence.js';
+import { digest, readRegular, admitFile, readBlob, saveBlob } from './pilot/evidence.js';
 
 /**
  * Structured acceptance.
@@ -568,7 +568,7 @@ export function completeApprovalEvidence(criterion: AcceptanceCriterion, current
       try {
         if (gate.kind.startsWith('visual-')) {
           const baseline = files.filter(e=>e.kind==='image')[1];
-          if (baseline.sha256!==admitFile(w,w.controller.root,gate.baseline ?? '')) return false;
+          if (baseline.sha256!==digest(readRegular(w.controller.root,gate.baseline ?? ''))) return false;
         }
         return files.every(e=>{
           if (!e.sha256 || e.path!=='sha256:'+e.sha256) return false;
@@ -698,10 +698,10 @@ export function decideAcceptance(spec: AcceptanceSpec, results: readonly GateRes
     }
     const status: GateStatus = statuses.includes('fail')
       ? 'fail'
-      : statuses.includes('pending_human')
-        ? 'pending_human'
-        : statuses.includes('inconclusive')
-          ? 'inconclusive'
+      : statuses.includes('inconclusive')
+        ? 'inconclusive'
+        : statuses.includes('pending_human')
+          ? 'pending_human'
           : 'pass';
     if (status !== 'pass') reasons.push(...localReasons);
     decisions.push({ ...criterion, status, results: criterionResults, ...(localReasons.length ? { reason: localReasons.join('; ') } : {}) });
@@ -710,10 +710,10 @@ export function decideAcceptance(spec: AcceptanceSpec, results: readonly GateRes
   const blocking = decisions.filter((d) => d.blocking);
   const status: AcceptanceStatus = blocking.some((d) => d.status === 'fail')
     ? 'failed'
-    : blocking.some((d) => d.status === 'pending_human')
-      ? 'pending_human'
-      : blocking.some((d) => d.status === 'inconclusive')
-        ? 'inconclusive'
+    : blocking.some((d) => d.status === 'inconclusive')
+      ? 'inconclusive'
+      : blocking.some((d) => d.status === 'pending_human')
+        ? 'pending_human'
         : 'accepted';
   return {
     status,

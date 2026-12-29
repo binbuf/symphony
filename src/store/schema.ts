@@ -570,6 +570,9 @@ CREATE TABLE media_inspections(
   created_at TEXT NOT NULL
 );
 ` },
+  {version:17,name:'restore-project-memory',sql:`
+UPDATE knowledge_notes SET mode_scope='project' WHERE mode_scope IS NULL;
+` },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

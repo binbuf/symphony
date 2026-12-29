@@ -121,10 +121,10 @@ function hasHistory(db: DatabaseSync, set: string): boolean {
 }
 
 /** Inspect without opening a writable store, creating a database or applying migrations. */
-export function inspectTaskSet(paths: Paths, set: string, checkHistory = false): { workspace?: WorkspaceRow; nonempty: boolean } {
+export function inspectTaskSet(paths: Paths, set: string, checkHistory = false): { workspace?: WorkspaceRow; nonempty: boolean; managed: string[] } {
   const file = paths.db;
   const before = statSync(file, { bigint: true, throwIfNoEntry: false });
-  if (!before) return { nonempty: false };
+  if (!before) return { nonempty: false, managed: [] };
   // Even readOnly creates -shm/-wal on a closed WAL database. Use immutable
   // only for a quiet preview. Never ignore a live WAL or use a preview to bind.
   const quiet = () => !['-wal', '-shm', '-journal'].some(s => existsSync(file + s));
@@ -144,7 +144,9 @@ export function inspectTaskSet(paths: Paths, set: string, checkHistory = false):
         throw new UsageError('Controller changed during inspection. Retry doctor.');
       }
     }
-    return { workspace, nonempty };
+    const managed = migrated && checkHistory
+      ? db.prepare('SELECT worktree_path FROM workspaces').all().map(r=>String(r.worktree_path)) : [];
+    return { workspace, nonempty, managed };
   } finally { db.close(); }
 }
 
@@ -1193,7 +1195,11 @@ export class SymphonyStore {
   }
 
   deleteTask(id: string, taskSet = 'default'): void {
-    this.db.prepare('DELETE FROM tasks WHERE task_set = ? AND id = ?').run(taskSet, id);
+    this.transaction(()=>{
+      this.db.prepare('DELETE FROM goal_handoffs WHERE task_set=? AND task_id=?').run(taskSet,id);
+      this.db.prepare('DELETE FROM roadmap_imports WHERE task_set=? AND task_id=?').run(taskSet,id);
+      this.db.prepare('DELETE FROM tasks WHERE task_set = ? AND id = ?').run(taskSet, id);
+    });
   }
 
   setTaskDependencies(taskSet: string, taskId: string, dependsOn: string[]): void {

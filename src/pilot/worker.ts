@@ -38,11 +38,13 @@ export function isolatedWorker(w:PilotWorkspace,root:string,spec:SpawnSpec,ms:nu
   const script='process.argv[2]=require("node:path").join(__dirname,"fixture.jsonl");import("./driver.mjs");';
   mkdirSync(root);
   const launch=prepareContainedNode(root,script,{timeoutMs:ms});
-  copyFileSync(driver,join(root,'runtime','driver.mjs'));
-  writeFileSync(join(root,'runtime','fixture.jsonl'),contents,{flag:'wx'});
+  try {
+    copyFileSync(driver,join(root,'runtime','driver.mjs'));
+    writeFileSync(join(root,'runtime','fixture.jsonl'),contents,{flag:'wx'});
+  } catch(e){launch.release();throw e;}
   return {
     spec:{bin:launch.helper,args:[String(ms)],stdinPayload:spec.stdinPayload},
-    cwd:root,env:launch.env,
+    cwd:root,env:launch.env,release:launch.release,
     finish(ok:boolean){
       launch.release();
       if(!ok || !allowed.size) return;

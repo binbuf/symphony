@@ -54,7 +54,9 @@ export function loadAndSyncTasks(ctx: Pick<RoadmapCtx, 'paths' | 'store' | 'task
     }
   }
   const contracts = contractsFor(tasks, bodies);
-  const errors=validateContracts(tasks,contracts);
+  const children=store.listTasks(taskSet,{modeScope:'roadmap'}).filter(t=>t.parent_id && t.status!=='superseded');
+  const universe=[...tasks,...children];
+  const errors=validateContracts(universe,contracts);
   if(errors.length)throw new UsageError(errors.map(e=>e.taskId+' '+e.message).join('; '),4);
   const markers=new Map<string,'pending'|'done'|'accepted'>();
   const changed=new Set<string>();
@@ -75,13 +77,17 @@ export function loadAndSyncTasks(ctx: Pick<RoadmapCtx, 'paths' | 'store' | 'task
       const marker=roadmap.bullets.find(b=>b.id===t.id);
       const status=marker?statusFromMarkers(marker):'pending';
       const deps=contracts.get(t.id)!.dependsOn.slice().sort();
-      const body=canonical({title:t.title,phase:t.phase,meta:t.meta,body:bodies.get(t.id),file:t.taskFileRel,deps,order:t.order});
-      const hash=digest(body);
+      const meaning={title:t.title,phase:t.phase,meta:t.meta,body:bodies.get(t.id),file:t.taskFileRel,deps};
+      const body=canonical({...meaning,order:t.order});
+      const hash=digest(canonical(meaning));
       const old=imports.find(i=>i.task_id===t.id);
       const prior=old ? JSON.parse(String(old.contract)) : undefined;
       const live=store.getTaskDependencies(taskSet,t.id).sort();
-      const humanEdit=!!old && old.hash!==hash;
-      const pivoted=seeded && (prior ? (canonical(prior.deps)!==canonical(live) || existing.sort_order!==prior.order) : live.length>0);
+      // Compare the previous meaning directly so older hashes that included order upgrade quietly.
+      const {order:priorOrder,...previousMeaning}=prior ?? {};
+      const humanEdit=!!old && digest(canonical(previousMeaning))!==hash;
+      const reordered=seeded && prior && existing.sort_order!==priorOrder;
+      const pivoted=seeded && (prior ? (canonical(prior.deps)!==canonical(live) || reordered) : live.length>0);
       if(humanEdit && pivoted && (canonical(deps)!==canonical(live) || t.order!==existing.sort_order))
         throw new UsageError('Roadmap conflict for '+t.id+'. Reconcile the applied pivot with the human task before continuing.',4);
       if(humanEdit && seeded && !['pending','done','accepted','failed','blocked'].includes(existing.status))
@@ -90,14 +96,16 @@ export function loadAndSyncTasks(ctx: Pick<RoadmapCtx, 'paths' | 'store' | 'task
       if(pivoted && !humanEdit)merged.set(t.id,{...contracts.get(t.id)!,dependsOn:live});
       store.upsertTask({
         id:t.id,taskSet,modeScope:'roadmap',origin:'roadmap',title:t.title,phase:t.phase,
-        sortOrder:seeded && !humanEdit ? existing.sort_order : t.order,
+        sortOrder:reordered && !humanEdit ? existing.sort_order : t.order,
         status:seeded?existing.status:(status==='accepted'||status==='done'?status:'pending'),
         taskFile:t.taskFileRel ?? null,humanOverride:extractHumanOverride(t),
       });
-      if(!old || humanEdit)store.db.prepare('INSERT OR REPLACE INTO roadmap_imports VALUES(?,?,?,?,?)')
+      if(!old || old.hash!==hash || prior.order!==t.order)store.db.prepare('INSERT OR REPLACE INTO roadmap_imports VALUES(?,?,?,?,?)')
         .run(taskSet,t.id,hash,body,new Date().toISOString());
     }
-    const conflicts=validateContracts(tasks,merged);
+    // Children are valid pivot targets. Their own edges belong to the subtask
+    // scheduler, which records the blocked parent and its deadlock diagnostic.
+    const conflicts=validateContracts(universe,merged);
     if(conflicts.length)throw new UsageError('Stored roadmap dependency deadlock. '+conflicts.map(e=>e.taskId+' '+e.message).join('; '),2);
     for(const [id,contract] of merged)store.setTaskDependencies(taskSet,id,contract.dependsOn);
     for(let size=-1;size!==changed.size;){
@@ -105,7 +113,7 @@ export function loadAndSyncTasks(ctx: Pick<RoadmapCtx, 'paths' | 'store' | 'task
       for(const [id,contract] of merged)if(contract.dependsOn.some(d=>changed.has(d)))changed.add(id);
     }
     if(dryRun){
-      if(changed.size)store.db.exec('ROLLBACK TO roadmap_preview');
+      if(imports.length || changed.size)store.db.exec('ROLLBACK TO roadmap_preview');
       store.db.exec('RELEASE roadmap_preview');
       return;
     }

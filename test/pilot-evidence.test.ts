@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { readdirSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -107,6 +107,13 @@ test('pilot gate samples and visual handoff each use clean checks and digest-bac
   assert.ok(result.decision.accepted,JSON.stringify(result.results));
   assert.equal(store.db.prepare("SELECT COUNT(*) n FROM pilot_attempts WHERE status='passed'").get()?.n,6);
   assert.ok(completeApprovalEvidence(criterion,result.results,w.paths));
+  const before=readdirSync(w.layout.evidence);
+  const baseline=join(w.controller.root,'README.md');
+  const original=readFileSync(baseline);
+  writeFileSync(baseline,'drifted reference');
+  assert.equal(completeApprovalEvidence(criterion,result.results,w.paths),false);
+  assert.deepEqual(readdirSync(w.layout.evidence),before);
+  writeFileSync(baseline,original);
   const image = result.results.flatMap(r=>r.evidence).find(e=>e.kind==='image')!;
   unlinkSync(join(w.layout.evidence,image.sha256!));
   assert.equal(completeApprovalEvidence(criterion,result.results,w.paths),false);

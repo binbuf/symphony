@@ -53,7 +53,7 @@ test('pilot doctor discloses least guarantee, effective overrides, strict reject
   config.limits.strictPerCallBudget = true;
   assert.match(report(), /fail .*strictPerCallBudget/);
   const override = report({ provider: 'claude', model: 'explicit' });
-  assert.doesNotMatch(override, /^fail /m);
+  assert.match(override, /fail .*fixture-only/);
   assert.match(override, /advisor.*claude.*explicit.*capped/i);
   config.limits.strictPerCallBudget = false;
   const cli = { provider: 'codex', model: 'code', variant: 'high' };
@@ -61,7 +61,7 @@ test('pilot doctor discloses least guarantee, effective overrides, strict reject
   config.limits.acknowledgeUnmeteredRoutes = [{ provider: 'codex', model: 'code', variant: 'high' }];
   config.limits.maxCostUsdPerRun = 0;
   const unknown = report(cli);
-  assert.doesNotMatch(unknown, /^fail /m);
+  assert.match(unknown, /fail .*fixture-only/);
   assert.match(unknown, /least.*unmetered.*no dollar guarantee/i);
   assert.match(report({ ...cli, variant: 'low' }), /fail .*acknowledgeUnmeteredRoutes/);
   config.limits.strictPerCallBudget = true;
@@ -83,7 +83,7 @@ test('pilot inspects flex fallback, operator caps and read-only args without inv
   const failures = (cli = {}) => runDoctor({ ...input, cli }).filter(c => c.level === 'fail').map(c => c.detail).join('\n');
   assert.match(failures(), /m#high.*acknowledgeUnmeteredRoutes/);
   config.limits.acknowledgeUnmeteredRoutes.push({ provider: 'codex', model: 'm', variant: 'high' });
-  assert.equal(failures(), '');
+  assert.match(failures(), /fixture-only/);
   assert.match(failures({ maxCostUsd: 0 }), /max-cost/);
   config.providers.claude.extraArgs = ['--max-budget-usd=1000'];
   assert.match(failures({ provider: 'claude' }), /budget/);

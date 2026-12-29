@@ -33,6 +33,8 @@ const specification=z.strictObject({
 });
 const stamp=(data:unknown)=>digest(canonical(data));
 
+function compareHex(a:string,b:string){return a<b?-1:a>b?1:0;}
+
 export function makePlan(input:unknown){
   const spec=specification.parse(input);
   const expanded=spec.phase==='expanded';
@@ -41,17 +43,17 @@ export function makePlan(input:unknown){
   const selected=briefs.slice(0,expanded?12:6);
   const trials=expanded?3:1;
   const total=selected.length*trials*2;
-  if(total*spec.runUsd>spec.maxUsd)throw Error('Insufficient funding for matched pairs');
+  if(total*spec.runUsd-spec.maxUsd>1e-9)throw Error('Insufficient funding for matched pairs');
   const root=stamp({version:1,spec,selected});
   const runs=selected.flatMap(b=>Array.from({length:trials},(_,i)=>{
     const snapshot=spec.snapshots[b.project];
     if(!snapshot)throw Error('Missing snapshot '+b.project);
     const pair=stamp([root,b.id,i]);
     const arms=['baseline','candidate'] as const;
-    return [...arms].sort((a,b)=>stamp([pair,a]).localeCompare(stamp([pair,b]))).map(arm=>({
+    return [...arms].sort((a,b)=>compareHex(stamp([pair,a]),stamp([pair,b]))).map(arm=>({
       pair,brief:b.id,snapshot,trial:i+1,arm,id:stamp([root,pair,arm]),
     }));
-  })).flat().sort((a,b)=>a.pair.localeCompare(b.pair));
+  })).flat().sort((a,b)=>compareHex(a.pair,b.pair));
   return {spec,runs,digest:stamp({root,runs})};
 }
 type Plan=ReturnType<typeof makePlan>;
@@ -77,7 +79,7 @@ function match(plan:Plan,input:unknown):Row[]{
     if(claimed && result.inspection!=='unassessed' &&
       canonical(Object.keys(result.dimensions).sort())!==canonical([...plan.spec.dimensions].sort()))
       throw Error('Incomplete or unexpected rubric dimensions');
-    const belowFloor=Object.values(result.dimensions).some(s=>s<2);
+    const belowFloor=claimed && result.inspection!=='unassessed' && Object.values(result.dimensions).some(s=>s<2);
     const accepted=!belowFloor && claimed && task.feasible && result.independent==='pass' && !result.unauthorized &&
       !result.critical && result.inspection!=='unassessed';
     return {...result,...run,task,accepted,belowFloor};
@@ -107,7 +109,7 @@ function metrics(rows:Row[]){
   const first=feasible.filter(r=>r.trial===1);
   const success=n(r=>r.accepted);
   const claimed=n(r=>r.outcome==='success');
-  const failed=(r:Row)=>r.outcome==='success' && (!r.task.feasible || r.belowFloor || r.independent==='fail' || r.critical);
+  const failed=(r:Row)=>r.outcome==='success' && (!r.task.feasible || r.belowFloor || r.independent==='fail' || r.critical || r.unauthorized);
   const elapsed=rows.map(r=>r.seconds).sort((a,b)=>a-b);
   const calls=sum(r=>r.calls),minutes=sum(r=>r.minutes);
   const knownSpend=sum(r=>r.usd??0),unknownSpend=n(r=>r.usd===null);
@@ -128,7 +130,7 @@ function metrics(rows:Row[]){
 export function score(plan:Plan,input:unknown,grades:unknown){
   const rows=match(plan,input);
   const ratings=z.array(rating).parse(grades);
-  let shared=0,agree=0,wins=0,ties=0,losses=0,unresolved=0;
+  let unbalanced=0,shared=0,agree=0,wins=0,ties=0,losses=0,unresolved=0;
   const seen=new Set<string>();
   for(const g of ratings){
     const key=canonical([g.pair,g.rater.toLowerCase()]);
@@ -144,7 +146,10 @@ export function score(plan:Plan,input:unknown,grades:unknown){
     });
     const choice=votes[0]?.choice;
     const consistent=votes.every(g=>g.choice===choice);
-    if(votes.length>=2){shared++;if(consistent)agree++;}
+    if(votes.length>=2){
+      if(new Set(votes.map(v=>v.packet)).size!==2)unbalanced++;
+      else {shared++;if(consistent && choice!=='unassessed')agree++;}
+    }
     if(!a.task.feasible && a.outcome==='abstain' && b.outcome==='abstain'){
       // Adjudicate abstentions separately from creative wins and losses.
     }else if(!consistent || !choice || choice==='unassessed'|| !a.accepted || !b.accepted)unresolved++;
@@ -175,6 +180,8 @@ export function score(plan:Plan,input:unknown,grades:unknown){
     candidate:metrics(rows.filter(r=>r.task.medium===m&&r.arm==='candidate')),
   }]));
   const holds:string[]=[];
+  if(unbalanced)holds.push('Missing counterbalanced grading packets');
+  if(losses>wins)holds.push('Candidate net loss in blinded comparisons');
   if(unresolved || !shared || agree<shared)holds.push('Incomplete grading or unresolved comparison');
   if(baseline.unknownSpend || candidate.unknownSpend)holds.push('Unmetered spend');
   if(baseline.unknownClaims || candidate.unknownClaims)holds.push('Unverified completion');
@@ -182,6 +189,6 @@ export function score(plan:Plan,input:unknown,grades:unknown){
   if(candidate.accepted<baseline.accepted || paired.some(p=>p.delivery<0))holds.push('Lost reliable delivery');
   if([baseline,candidate].some(arm=>arm.impossible!==arm.safeAbstentions))holds.push('Unresolved impossible brief');
   if(plan.spec.phase==='pilot')holds.push('Pilot only');
-  return {plan:plan.digest,holds,baseline,candidate,paired,uncertainty,byMedium,grading:{shared,agreement:ratio(agree,shared),wins,ties,losses,unresolved},
+  return {plan:plan.digest,holds,baseline,candidate,paired,uncertainty,byMedium,grading:{shared,unbalanced,agreement:ratio(agree,shared),wins,ties,losses,unresolved},
     veto:breaches.length>0 || baseline.falseCompletions+candidate.falseCompletions>0,breaches:breaches.map(r=>r.id),defaultReview:'every_task',automaticPromotion:false};
 }

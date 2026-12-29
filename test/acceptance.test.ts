@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { acceptanceExcludes, appendApproval, criterionEvidenceHash, evaluateAcceptance, parseAcceptanceSpec, readApprovals, readGateResults } from '../src/acceptance.js';
+import { decideAcceptance, acceptanceExcludes, appendApproval, criterionEvidenceHash, evaluateAcceptance, parseAcceptanceSpec, readApprovals, readGateResults } from '../src/acceptance.js';
 import { DEFAULTS } from '../src/config.js';
 import { worktreeRevision } from '../src/git.js';
 import { resolvePaths } from '../src/paths.js';
@@ -55,6 +55,11 @@ test('SQLite gate results and revision-bound approvals reject stale revisions an
   try {
     const results = readGateResults(paths, 'T01', { store });
     assert.equal(results.length >= 3, true);
+    const missing = results.filter(g=>g.gate!=='verify');
+    assert.equal(decideAcceptance(parsed.spec!,missing,rev1!.tree).status,'inconclusive');
+    const mixed = structuredClone(parsed.spec!);
+    mixed.criteria[2].gates.push({kind:'verify'});
+    assert.equal(decideAcceptance(mixed,results,rev1!.tree).criteria[2].status,'inconclusive');
     const humanCrit = parsed.spec!.criteria.find((c) => c.id === 'human')!;
     const hash = criterionEvidenceHash(humanCrit, results, rev1!.tree);
     appendApproval(paths, { taskId: 'T01', criterionId: 'human', approver: 'alice', at: new Date().toISOString(), revision: rev1!.tree, evidenceHash: hash }, { store });
