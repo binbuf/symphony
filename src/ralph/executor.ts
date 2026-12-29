@@ -58,6 +58,7 @@ import type { ModeScope, SymphonyStore, TaskRow } from '../store/index.js';
 import { parseFrontMatter, type Task } from '../tasks.js';
 import { UsageError, sleep, squash, stamp } from '../util.js';
 import { runCheck } from '../pilot/snapshot.js';
+import { OperatorStop, checkInterruption } from '../quit.js';
 import {
   buildExecutionPrompt,
   buildFinishBoundaryPrompt,
@@ -76,6 +77,8 @@ export interface RunControl {
   stopRequested: boolean;
   forceStopRequested: boolean;
   pauseAtTask?: string;
+  poll?: () => void;
+  retryWait?: AbortController;
   active?: AgentSessionHandle | null;
   onWatchEvent?: (type: string, message: string) => void;
 }
@@ -235,7 +238,7 @@ export async function slackNotify(ctx: SharedRunCtx, event: SlackEvent, title: s
       lines,
       project: slackProject(ctx.config.slack, ctx.paths.root),
       ...(taskId ? { taskId } : {}),
-    } as never, {}, (m) => ctx.log.warn(m));
+    } as never, { signal: ctx.signal }, (m) => ctx.log.warn(m));
   } catch (e) {
     ctx.log.warn(`slack ${event}: ${(e as Error).message}`);
   }
@@ -309,7 +312,9 @@ export function makeRunner(ctx: SharedRunCtx, opts: { retry?: boolean } = {}): A
     for (let attempt = 1; attempt <= attempts; attempt++) {
       let res;
       try {
+        ctx.control.poll?.();
         res = await runAgentSession({
+          signal: ctx.signal,
           paths: ctx.paths,
           config: ctx.config,
           store: ctx.store,
@@ -345,8 +350,16 @@ export function makeRunner(ctx: SharedRunCtx, opts: { retry?: boolean } = {}): A
   };
 }
 
-function waitForRetry(ctx: SharedRunCtx, ms: number): Promise<void> {
-  return ctx.paths.pilot?.budget?.wait(ms, ctx.signal) ?? sleep(ms, ctx.signal);
+async function waitForRetry(ctx: SharedRunCtx, ms: number): Promise<void> {
+  const wait = ctx.control.retryWait = new AbortController();
+  const signal = ctx.signal ? AbortSignal.any([ctx.signal, wait.signal]) : wait.signal;
+  try {
+    if (!ctx.control.pauseRequested) await (ctx.paths.pilot?.budget?.wait(ms, signal) ?? sleep(ms, signal));
+    checkInterruption(ctx.signal);
+    if (ctx.control.pauseRequested) throw new OperatorStop('boundary');
+  } finally {
+    ctx.control.retryWait = undefined;
+  }
 }
 
 export function evidenceMode(config: Config, role: ModelRoleName, overrides: Pick<SharedRunCtx, 'cli' | 'env'> = {}): boolean {
@@ -579,18 +592,24 @@ export function isolateFailedWork(ctx: SharedRunCtx, task: Task): string | undef
   return undefined;
 }
 
+/** Also used between reviews and after planning, where budget checks differ. */
+export function quitAtBoundary(ctx: SharedRunCtx, processed: number, nextTaskId?: string): RalphRunResult | undefined {
+  ctx.control.poll?.();
+  checkInterruption(ctx.signal);
+  const c = ctx.control;
+  if (c.forceStopRequested) return { exitCode: 0, status: 'stopped', processed };
+  if (c.pauseRequested || c.stopRequested || c.wrapUpRequested || (nextTaskId && nextTaskId === c.pauseAtTask))
+    return { exitCode: 0, status: 'paused', processed };
+}
+
 /** Unified pre-task control & budget checks shared by roadmap and goals loops. */
 export async function checkLoopControlsAndBudgets(
   ctx: SharedRunCtx,
   state: LoopBudgetState,
   opts: { nextTaskId?: string; enforceMaxTasks?: boolean } = {},
 ): Promise<RalphRunResult | undefined> {
-  if (ctx.control.forceStopRequested) return { exitCode: 0, status: 'stopped', processed: state.processed };
-  if (ctx.control.pauseRequested || ctx.control.stopRequested) return { exitCode: 0, status: 'paused', processed: state.processed };
-  if (ctx.control.pauseAtTask && opts.nextTaskId && ctx.control.pauseAtTask === opts.nextTaskId) {
-    ctx.control.pauseAtTask = undefined;
-    return { exitCode: 0, status: 'paused', processed: state.processed };
-  }
+  const quit = quitAtBoundary(ctx, state.processed, opts.nextTaskId);
+  if (quit) return quit;
   if (opts.enforceMaxTasks !== false && state.maxTasks > 0 && state.processed >= state.maxTasks) {
     return { exitCode: 0, status: 'paused', processed: state.processed, reason: `maxTasksPerRun (${state.maxTasks}) reached` };
   }
@@ -613,7 +632,8 @@ export async function finalizeTaskOutcome(
     return haltResult(ctx, outcome.halt!, 3, state.processed);
   }
   if (outcome.kind === 'paused') {
-    return { exitCode: 0, status: 'paused', processed: state.processed, ...(outcome.summary ? { reason: outcome.summary } : {}) };
+    return { exitCode: 0, status: ctx.control.forceStopRequested ? 'stopped' : 'paused', processed: state.processed,
+      ...(outcome.summary ? { reason: outcome.summary } : {}) };
   }
   state.processed += 1;
   if(outcome.kind==='pivot'){
@@ -662,7 +682,7 @@ export async function finalizeTaskOutcome(
       await slackNotify(ctx, 'budgetClose', `Approaching run budget ($${run.total_cost_usd.toFixed(4)})`, [`maxCostUsdPerRun=${ctx.config.limits.maxCostUsdPerRun}`]);
     }
   }
-  return undefined;
+  return quitAtBoundary(ctx, state.processed);
 }
 
 // ── Task body & timeoutCheck-wrapped execution ───────────────────────────────
@@ -734,6 +754,8 @@ async function runExecutionWithTimeoutCheck(
       const drift = checkProtectedDrift(ctx, task.id);
       if (drift.drifted) throw new RepairDrift('protected_docs_modified: ' + drift.files.join(', '));
     };
+    // A fresh writable nudge, repair or timeout rerun is another work unit.
+    if (quitAtBoundary(ctx, 0)) throw new OperatorStop('boundary');
     guardRepair();
     opts.reserve();
     if (ctx.modeScope === 'goals') {
@@ -742,6 +764,7 @@ async function runExecutionWithTimeoutCheck(
       if (item.id !== task.id) ctx.store.updateTask(item.id, ctx.taskSet, reset);
     }
     const handle = launchAgentSession({
+      signal: ctx.signal,
       paths: ctx.paths,
       config: ctx.config,
       store: ctx.store,
@@ -788,7 +811,7 @@ async function runExecutionWithTimeoutCheck(
               taskId: item.id,
               fixtureTaskId: 'timeout_check',
               ...(ctx.paths.pilot ? {cli: ctx.cli, env: ctx.env} : {}),
-              signal: checkAbort.signal,
+              signal: ctx.signal ? AbortSignal.any([checkAbort.signal, ctx.signal]) : checkAbort.signal,
               kind: 'timeout_check',
               role: ctx.config.timeoutCheck.role,
               prompt: evidenceMode(ctx.config, ctx.config.timeoutCheck.role)
@@ -956,7 +979,7 @@ async function runSingleVerifyWithRepair(
   planBudget?: { remaining: number },
 ): Promise<{ ok: boolean; summary: string; restart?: boolean }> {
   const timeoutMs = Math.max(1000, Math.round(timeoutMin * 60_000));
-  const verify = () => runCheck(ctx.paths,command,timeoutMs,{exclude:ctx.exclude,scenario:item.id,criterion:command});
+  const verify = () => runCheck(ctx.paths,command,timeoutMs,{signal:ctx.signal,exclude:ctx.exclude,scenario:item.id,criterion:command});
   let res = await verify();
   if (ctx.paths.pilot && res.code===null) throw new RepairBlocked('Check inconclusive: '+res.output);
   if (!res.ok && ctx.config.verify.repair && ctx.config.verify.repairAttempts > 0) {
@@ -1062,7 +1085,7 @@ async function verifyAndGate(
   // Keep the successful roadmap verification tied to its reviewed candidate.
   const verifySpec = resolveVerify(ctx.config, task, ctx.paths.root);
   const runVerifyFn = (cmd: string, timeoutMs: number, env?: Record<string, string>) =>
-    runCheck(ctx.paths,cmd,timeoutMs,{exclude:ctx.exclude,scenario:item.id,criterion:'acceptance'},env);
+    runCheck(ctx.paths,cmd,timeoutMs,{signal:ctx.signal,exclude:ctx.exclude,scenario:item.id,criterion:'acceptance'},env);
   if (verifySpec) {
     const stepRes = await runSingleVerifyWithRepair(ctx, task, item, verifySpec.command, verifySpec.timeoutMin, sessionId, baseSha, opts.reserve, opts.variantOverride);
     verifyOk = stepRes.ok;
@@ -1087,6 +1110,7 @@ async function verifyAndGate(
     const revision = worktreeRevision(ctx.paths.root, ctx.exclude);
     if (!revision) throw new UsageError('could not snapshot worktree revision for acceptance gates');
     const evaluation = await evaluateAcceptance({
+      signal: ctx.signal,
       paths: ctx.paths,
       task,
       spec: read.spec,
@@ -1339,12 +1363,48 @@ function protectedBlock(ctx: SharedRunCtx, id: string): TaskOutcome {
 
 export async function runTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions = {}): Promise<TaskOutcome> {
   try {
-    return await executeTask(ctx, task, opts);
+    const outcome = await executeTask(ctx, task, opts);
+    if (outcome.kind === 'paused') pauseTask(ctx, task, false);
+    return outcome;
   } catch (e) {
+    if (e instanceof OperatorStop) {
+      pauseTask(ctx, task, e.mode === 'wrap_up' && !ctx.control.forceStopRequested);
+      throw e;
+    }
     if (!(e instanceof StaleDecision)) throw e;
     if (checkProtectedDrift(ctx, task.id).drifted) return protectedBlock(ctx, task.id);
     return { kind: 'halted', halt: { category: 'review_unavailable', reason: e.message, taskId: task.id } };
   }
+}
+
+/** Interrupted work is resumable, never evidence of task success or failure.
+ * Keep reviewing/finalizing and any bound disputes at their exact stage. */
+function pauseTask(ctx: SharedRunCtx, task: Task, wrap: boolean): void {
+  const row = ctx.store.getTask(task.id, ctx.taskSet);
+  if (!row || !['running', 'advising', 'verifying'].includes(row.status)) return;
+  const pivot = pending(ctx.store, ctx.taskSet, 'pivot', task.id);
+  let ref: string | undefined;
+  if (wrap && !pivot && row.status !== 'advising') {
+    ctx.paths.pilot?.assertCurrent();
+    if (row.branch && row.branch !== currentBranch(ctx.paths.root))
+      throw new UsageError('Cannot checkpoint wrap-up after a branch change', 3);
+    if (checkProtectedDrift(ctx, task.id).drifted) return;
+    ref = createCheckpoint(ctx.paths.root, task.id, 'wrap-up', {
+      workspaceId: ctx.paths.pilot?.row.id, preserveHeadFor: ctx.protectedPaths,
+    })?.ref;
+    if (!ref) throw new UsageError('Cannot save wrap-up checkpoint for ' + task.id, 3);
+    addEvent(ctx, { type: 'status', taskId: task.id, message: 'Saved unfinished work at ' + ref });
+  }
+  ctx.store.transaction(() => {
+    for (const t of [row, ...pendingSubtasks(ctx, task.id)]) {
+      if (!['running', 'advising', 'verifying'].includes(t.status)) continue;
+      ctx.store.updateTask(t.id, ctx.taskSet, {
+        status: 'pending',
+        ...(!pivot && (wrap || ctx.control.forceStopRequested) ? { verification_state: 'unverified', verified_tree_sha: null } : {}),
+        ...(ref && t.id === task.id ? { checkpoint_ref: ref } : {}),
+      });
+    }
+  });
 }
 
 async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions): Promise<TaskOutcome> {
@@ -1406,8 +1466,10 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
     if (change.outcome) return change.outcome;
     subtasksCreated = change.created;
   }
+  // Never promote a partial worktree to the rollback baseline on resume.
+  const pausedWork = row.status === 'pending' && !!row.pre_task_ref && !!row.base_sha;
   const preTaskRef =
-    resumeReview || unfinishedPivot
+    resumeReview || unfinishedPivot || pausedWork
       ? row.pre_task_ref
       : createCheckpoint(ctx.paths.root, task.id, 'pre', {
           workspaceId: ctx.paths.pilot?.row.id,
@@ -1420,7 +1482,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
       halt: { category: 'git', reason: 'Could not establish a safe recovery baseline', taskId: task.id },
     };
 
-  const persistedProtected = unfinishedPivot
+  const persistedProtected = unfinishedPivot || pausedWork
     ? row.pre_protected_snapshot_json
     : ctx.protectedPaths.length
     ? resumeReview && row.pre_protected_snapshot_json
@@ -1556,12 +1618,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
           return { kind: 'blocked', summary: 'maxMinutesPerTask exceeded' };
         }
       }
-      if (ctx.control.forceStopRequested) return { kind: 'paused' };
-      if (ctx.control.pauseRequested || ctx.control.stopRequested) return { kind: 'paused' };
-      if (ctx.control.wrapUpRequested) {
-        ctx.control.wrapUpRequested = false;
-        return { kind: 'paused', summary: 'wrap-up requested' };
-      }
+      if (quitAtBoundary(ctx, 0)) return { kind: 'paused' };
       const runCeiling = checkRunCeilings(ctx, task.id);
       if (runCeiling) {
         return { kind: 'halted', halt: runCeiling };
@@ -1651,6 +1708,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
         }
       }
 
+      if (quitAtBoundary(ctx, 0)) return { kind: 'paused' };
       if (selection.pending.length && !selection.ready.length) {
         const detail = selection.waiting.map((w) => `${w.id} waits on ${w.unmet.join(', ')}`).join('; ');
         const summary = `subtask dependency deadlock: ${detail}`;
@@ -1698,6 +1756,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
         }
       }
 
+      if (quitAtBoundary(ctx, 0)) return { kind: 'paused' };
       const preExecCeiling = checkRunCeilings(ctx, task.id);
       if (preExecCeiling) return { kind: 'halted', halt: preExecCeiling };
 
@@ -2025,6 +2084,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
       }
     }
 
+    if (quitAtBoundary(ctx, 0)) return { kind: 'paused' };
     if (!readyForReview) {
       ctx.store.updateTask(task.id, ctx.taskSet, { status: 'blocked', summary: `maxSessionsPerTask (${ctx.config.ralph.maxSessionsPerTask}) reached without completion` });
       addEvent(ctx, { taskId: task.id, type: 'blocked', level: 'error', message: `task ${task.id} blocked: maxSessionsPerTask reached` });
@@ -2104,6 +2164,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
       ctx.store.updateTask(task.id, ctx.taskSet, { checkpoint_ref: cp.ref });
     }
     if (ctx.config.advisor.enabled && ctx.config.advisor.postReview) {
+      if (quitAtBoundary(ctx, 0)) return { kind: 'paused' };
       const prePostCeiling = checkRunCeilings(ctx, task.id);
       if (prePostCeiling) return { kind: 'halted', halt: prePostCeiling };
       const current = ctx.store.getTask(task.id, ctx.taskSet)!;
@@ -2198,6 +2259,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
         [post.feedback],
         task.id,
       );
+      checkInterruption(ctx.signal);
       if (post.verdict === 'APPROVED') {
         ctx.store.transaction(() => {
           post.revalidate?.();
@@ -2331,6 +2393,10 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
     break;
   }
 
+  // Finish a completed review atomically, but honor an immediate interruption
+  // before starting Git finalization.
+  ctx.control.poll?.();
+  checkInterruption(ctx.signal);
   // Finalize: strictly separate `commitTreeSha` (full tree preserving tracked protectedPaths)
   // from `nonProtectedTreeSha` (assessment/review/approval tree).
   if (currentBranch(ctx.paths.root) !== expectedBranch) {

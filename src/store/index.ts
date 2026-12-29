@@ -2215,6 +2215,17 @@ export class SymphonyStore {
     return Number(res.changes ?? 0);
   }
 
+  /** Wrap-up and force are irreversible. Only a boundary pause can be cancelled.
+   * Ignore unrelated controls, including any number of later watch requests. */
+  quitControl(runId: string): ControlRow | undefined {
+    const row = this.db.prepare(`SELECT * FROM control_queue
+      WHERE target_run_id = ? AND status IN ('pending', 'done')
+        AND action IN ('pause', 'stop', 'resume', 'wrap_up', 'force_stop')
+      ORDER BY CASE action WHEN 'force_stop' THEN 2 WHEN 'wrap_up' THEN 1 ELSE 0 END DESC, id DESC LIMIT 1`)
+      .get(runId) as Row | undefined;
+    return row ? hydrateControl(row) : undefined;
+  }
+
   nextPendingControl(runId: string): ControlRow | undefined {
     const row = this.db.prepare("SELECT * FROM control_queue WHERE target_run_id = ? AND status = 'pending' ORDER BY id LIMIT 1").get(runId) as Row | undefined;
     return row ? hydrateControl(row) : undefined;

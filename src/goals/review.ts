@@ -1,3 +1,4 @@
+import { OperatorStop } from '../quit.js';
 import {loadGoalsDoc} from './parser.js';
 import {buildDesignManifest} from './design.js';
 import {adjudicate,consume,pending,StaleDecision} from '../advisor/adjudication.js';
@@ -456,7 +457,10 @@ export async function executeReviewPass(opts: {
         validate,
       ),
   ).catch((error) => {
-    store.updateReviewPass(pass.id, { status: 'failed', summary: 'Review session could not complete' });
+    if (error instanceof OperatorStop) {
+      if (store.getReviewPass(pass.id)?.status === 'running')
+        store.updateReviewPass(pass.id, { status: 'pending', summary: error.message });
+    } else store.updateReviewPass(pass.id, { status: 'failed', summary: 'Review session could not complete' });
     throw error;
   });
   deliveredPrompt = res.reviewPrompt ?? deliveredPrompt;

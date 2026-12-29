@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { OperatorStop } from './quit.js';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Config } from './config.js';
@@ -724,6 +725,7 @@ export function decideAcceptance(spec: AcceptanceSpec, results: readonly GateRes
 }
 
 export interface EvaluateAcceptanceOptions {
+  signal?: AbortSignal;
   paths: Paths;
   task: Task;
   spec: AcceptanceSpec;
@@ -1107,7 +1109,7 @@ export async function evaluateAcceptance(o: EvaluateAcceptanceOptions): Promise<
     const check = async (command:string,ms:number,options:Partial<CheckScope>={})=>{
       const res = await runCheck(parent.paths,command,ms,{
         exclude:acceptanceExcludes(parent.paths,w!.protectedPaths),expectedTree:parent.revision.tree,
-        scenario:parent.task.id+'/'+gate.kind,criterion:criterion.id,...options,
+        scenario:parent.task.id+'/'+gate.kind,criterion:criterion.id,signal:parent.signal,...options,
       });
       if(res.ok && res.artifacts?.log) {
         const sha256 = res.artifacts.log;
@@ -1174,6 +1176,7 @@ export async function evaluateAcceptance(o: EvaluateAcceptanceOptions): Promise<
         result = makeResult(criterion.id, 'human', runHumanGate(o, criterion, gate, results));
       }
     } catch (e) {
+      if (e instanceof OperatorStop || o.signal?.reason instanceof OperatorStop) throw e;
       result = makeResult(criterion.id, gate.kind, {
         status: 'inconclusive',
         evidence: [],

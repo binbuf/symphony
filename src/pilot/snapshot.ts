@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { checkInterruption, OperatorStop } from '../quit.js';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -136,8 +137,20 @@ export function verifyAttempts(w:PilotWorkspace,ids:string[]) {
 
 export async function runCheck(paths:Paths,command:string,timeoutMs:number,scope:CheckScope,
     extraEnv?:Record<string,string>):Promise<VerifyResult> {
-  const w = paths.pilot;
-  if(!w) return runVerify(paths.root,command,timeoutMs,extraEnv);
+  checkInterruption(scope.signal);
+  const result = paths.pilot
+    ? await pilotCheck(paths,command,timeoutMs,scope,extraEnv)
+    : await runVerify(paths.root,command,timeoutMs,extraEnv,{signal:scope.signal});
+  // Close any pilot attempt before unwinding out of the verification loop.
+  if (scope.signal?.reason instanceof OperatorStop && result.shutdownError)
+    throw new Error('Cannot confirm check shutdown: ' + result.shutdownError);
+  checkInterruption(scope.signal);
+  return result;
+}
+
+async function pilotCheck(paths:Paths,command:string,timeoutMs:number,scope:CheckScope,
+    extraEnv?:Record<string,string>):Promise<VerifyResult> {
+  const w = paths.pilot!;
   const id = randomUUID();
   const db = w.store.db;
   let started = false;

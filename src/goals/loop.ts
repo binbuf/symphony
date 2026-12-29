@@ -30,6 +30,7 @@ import {
   haltResult,
   makeRunner,
   newRunControl,
+  quitAtBoundary,
   parsePersistedSnapshot,
   runTask,
   slackNotify,
@@ -359,6 +360,8 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
   let recoveredRejection: number | undefined;
   try {
     if (due || dispute) {
+      const quit = quitAtBoundary(ctx, 0);
+      if (quit) return quit;
       if (!ctx.config.goals.requireAdvisorStopApproval || (pilot && !due) || flags.replan || flags.dryRun)
         throw new UsageError('Pending stop audit requires unchanged approval policy and normal resume', 4);
       const saved = dispute && JSON.parse(dispute.original);
@@ -530,6 +533,8 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
     const liveCommitTree = commitTreeRevision(ctx.paths.root, ctx.protectedPaths)?.tree;
     const pending = ctx.store.listReviewPasses({ taskSet: ctx.taskSet, status: 'pending' });
     for (const pass of pending) {
+      const quit = quitAtBoundary(ctx, budgetState.processed);
+      if (quit) return quit;
       if (!liveNonProtected || pass.reviewed_tree_sha !== liveNonProtected ||
           pass.goals_sha256 !== goalsDoc.sha256 || pass.design_manifest_sha256 !== manifest.sha256) {
         ctx.store.transaction(()=>{
@@ -585,7 +590,7 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
         await slackNotify(ctx, 'artPass', `Art pass ${ran.pass.verdict}: ${pass.source_task_id ?? 'repo'}`, [ran.pass.summary ?? ''], pass.source_task_id ?? undefined);
       }
     }
-    return undefined;
+    return quitAtBoundary(ctx, budgetState.processed);
   };
 
   // ── Step 0a: Unfinished synthesized tasks (finalizing reconciliation, --replan, stale-plan check, resume) ──
@@ -785,7 +790,8 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
   }
 
   // ── Step 0b: Complete all outstanding pending durable review_passes BEFORE Gap Analysis ──
-  if (pilot && ctx.control.pauseRequested) return { exitCode: 0, status: 'paused', processed: budgetState.processed };
+  const beforeReviews = quitAtBoundary(ctx, budgetState.processed);
+  if (beforeReviews) return beforeReviews;
   const revHalt = await drainPendingReviews();
   if (revHalt) return revHalt;
 
@@ -797,7 +803,9 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
       const lines: string[] = [];
       for (const step of basePlan.baseline) {
         const r = await runCheck(ctx.paths, step.command, Math.max(1000, Math.round(step.timeoutMin * 60_000)),
-          {exclude:ctx.exclude,scenario:'startup',criterion:step.label});
+          {signal:ctx.signal,exclude:ctx.exclude,scenario:'startup',criterion:step.label});
+        const quit = quitAtBoundary(ctx, budgetState.processed);
+        if (quit) return quit;
         if (ctx.paths.pilot && r.code === null) throw new UsageError('Startup verification inconclusive: '+r.output);
 
         lines.push(`[${step.label}] ${step.command}: ${r.ok ? 'pass' : `fail (exit ${r.code ?? 'none'})`}${r.output ? ` — ${squash(r.output, 240)}` : ''}`);
@@ -1126,6 +1134,9 @@ export async function runGoalLoop(opts: RalphRunOptions): Promise<RalphRunResult
       message: `Assessment #${assessmentNum}: ${decision.decision}${decision.nextTask ? ` -> "${decision.nextTask.title}" (${decision.nextTask.origin})` : ''} — ${squash(decision.rationale, 180)}`,
     });
     await slackNotify(ctx, 'gapAnalysis', `Gap analysis #${assessmentNum}: ${decision.decision}`, [decision.rationale]);
+
+    const afterPlan = quitAtBoundary(ctx, budgetState.processed, snapshot.selected?.taskId);
+    if (afterPlan) return afterPlan;
 
     // ── Branch 1: BLOCKED ────────────────────────────────────────────────────
     if (decision.decision === 'blocked') {

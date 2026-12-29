@@ -1,3 +1,4 @@
+import { OperatorStop } from '../quit.js';
 import { pruneSessionFiles } from '../retention.js';
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync } from 'node:fs';
 import { confirmTreeExit, terminateWindowsTree } from '../process-tree.js';
@@ -260,6 +261,8 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
   let controlPoll: ReturnType<typeof setInterval> | undefined;
   let watch: WatchMonitor | undefined;
   const control: RunControl = newRunControl();
+  const interrupt = new AbortController();
+  const signal = opts.signal ? AbortSignal.any([interrupt.signal, opts.signal]) : interrupt.signal;
   try {
     // Live PID locks are never reclaimed, even with a stale heartbeat. Compute heartbeat age for diagnostics.
     const existing = readDaemonLock(paths);
@@ -337,6 +340,7 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
           taskId: req.taskId ?? 'watch',
           fixtureTaskId: 'watch',
           kind: 'watch',
+          signal,
           role: req.role as never,
           prompt: req.prompt,
           readOnly: true,
@@ -354,7 +358,8 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
         intervalMin: config.watch.intervalMin,
         eventCooldownMin: config.watch.eventCooldownMin,
         onDigest: async (reason, trigger) => {
-          await runWatchDigest({ store, config, runId, taskSet, reason, trigger, runSession: watchRunner, log });
+          if (!control.pauseRequested && !signal.aborted)
+            await runWatchDigest({ store, config, runId, taskSet, reason, trigger, runSession: watchRunner, log });
         },
       });
       if (config.watch.onCriticalEvents) {
@@ -364,7 +369,9 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
     }
 
     // Run-scoped SQLite control queue poller.
-    controlPoll = setInterval(async () => {
+    // Also drain synchronously at dispatch boundaries. Git work can occupy the
+    // event loop longer than a poll interval. Never await a digest in this loop.
+    control.poll = () => {
       try {
         let row = store.nextPendingControl(runId);
         while (row) {
@@ -373,13 +380,15 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
           try {
             switch (row.action) {
               case 'pause':
+              case 'stop':
                 control.pauseRequested = true;
+                control.retryWait?.abort();
                 message = 'pause requested; will stop at next boundary';
                 break;
               case 'resume':
+                if (interrupt.signal.aborted) throw new UsageError('Interruption already in progress');
                 control.pauseRequested = false;
-                control.stopRequested = false;
-                message = 'resume requested';
+                message = 'boundary pause cancelled';
                 break;
               case 'pause_at':
                 control.pauseAtTask = typeof row.args?.id === 'string' ? row.args.id : undefined;
@@ -387,20 +396,18 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
                 message = control.pauseAtTask ? `will pause before ${control.pauseAtTask}` : 'pause target cleared';
                 break;
               case 'wrap_up':
-                control.wrapUpRequested = true;
-                control.active?.kill('interrupt');
-                message = 'wrap-up requested';
-                break;
-              case 'stop':
-                control.stopRequested = true;
                 control.pauseRequested = true;
-                message = 'graceful stop requested; will stop at next boundary';
+                if (!control.forceStopRequested) {
+                  control.wrapUpRequested = true;
+                  interrupt.abort(new OperatorStop('wrap_up'));
+                }
+                message = control.forceStopRequested ? 'force stop already requested' : 'wrap-up requested';
                 break;
               case 'force_stop':
                 control.forceStopRequested = true;
-                control.stopRequested = true;
                 control.pauseRequested = true;
-                control.active?.kill('force');
+                if (interrupt.signal.aborted) control.active?.kill('force');
+                interrupt.abort(new OperatorStop('force_stop'));
                 message = 'force stop requested';
                 break;
               case 'accept': {
@@ -415,7 +422,7 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
                 message = 'halt cleared';
                 break;
               case 'watch_now':
-                await watch?.triggerNow('manual');
+                void watch?.triggerNow('manual').catch(e => log.warn(String(e)));
                 message = 'watch digest requested';
                 break;
               default:
@@ -430,7 +437,9 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
           row = store.nextPendingControl(runId);
         }
       } catch { /* control polling must never crash the daemon */ }
-    }, 200);
+    };
+    control.poll();
+    controlPoll = setInterval(control.poll, 200);
     controlPoll.unref?.();
 
     let result;
@@ -445,7 +454,7 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
         flags: opts.flags,
         log,
         control,
-        signal: opts.signal,
+        signal,
       };
       if(workspace) {
         const {resumeStop}=await import('../pilot/stop.js');
@@ -458,24 +467,29 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<number> {
         }
       } else result = mode === 'goals' ? await runGoalLoop(loopOpts) : await runRalphLoop(loopOpts);
     } catch (e) {
-      if (e instanceof RunCeilingError) {
+      if (e instanceof OperatorStop) {
+        result = { status: control.forceStopRequested ? 'stopped' as const : 'paused' as const,
+          reason: control.forceStopRequested ? 'Force stop immediately' : e.message, exitCode: 0, processed: 0 };
+      } else if (e instanceof RunCeilingError) {
         store.updateRun(runId, { status: 'halted', halt_category: 'budget', halt_reason: e.message, ended_at: nowIso(), exit_code: 3 });
         store.addEvent({ runId, taskSet, taskId: e.taskId ?? null, type: 'halt', level: 'error', message: `budget: ${e.message}` });
         return 3;
-      }
-      if (e instanceof UsageError) {
+      } else if (e instanceof UsageError) {
         if(workspace) log.error(e.message);
         store.updateRun(runId, { status: 'error', halt_category: 'preflight', halt_reason: e.message, ended_at: nowIso(), exit_code: e.exitCode });
         store.addEvent({ runId, taskSet, type: 'error', level: 'error', message: e.message });
         return e.exitCode;
+      } else {
+        const msg = (e as Error).stack ?? String(e);
+        store.updateRun(runId, { status: 'error', halt_category: 'error', halt_reason: (e as Error).message, ended_at: nowIso(), exit_code: 1 });
+        store.addEvent({ runId, taskSet, type: 'error', level: 'error', message: msg });
+        log.error(`daemon error: ${msg}`);
+        return 1;
       }
-      const msg = (e as Error).stack ?? String(e);
-      store.updateRun(runId, { status: 'error', halt_category: 'error', halt_reason: (e as Error).message, ended_at: nowIso(), exit_code: 1 });
-      store.addEvent({ runId, taskSet, type: 'error', level: 'error', message: msg });
-      log.error(`daemon error: ${msg}`);
-      return 1;
     }
 
+    if ((control.pauseRequested || result.status === 'paused') && watch?.isRunning)
+      interrupt.abort(new OperatorStop('boundary'));
     const finalStatus = result.status === 'error' && result.halt ? 'halted' : result.status;
     store.updateRun(runId, {
       status: finalStatus,
@@ -728,6 +742,24 @@ export async function startCommand(paths: Paths, forwarded: string[], log: Logge
   return 0;
 }
 
+/** Last resort for explicit force requests when synchronous work starves the poller.
+ * Never follow the lock to a newer run or terminate an in-process caller. */
+export async function forceStopFallback(paths: Paths, runId: string, pid: number, waitMs: number, log?: Logger): Promise<void> {
+  if (pid === process.pid) return;
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const owner = readDaemonLock(paths);
+    if (owner?.runId !== runId || owner.pid !== pid || !pidAlive(pid)) return;
+    if (Date.now() >= deadline) break;
+    await sleep(50);
+  }
+  log?.warn(`daemon pid ${pid} still alive after force_stop; terminating process tree`);
+  killProcessTree(pid);
+  const shutdown = Date.now() + 3000;
+  while (pidAlive(pid) && Date.now() < shutdown) await sleep(50);
+  if (pidAlive(pid)) throw new UsageError('Could not confirm force stop of daemon pid ' + pid, 1);
+}
+
 /** `symphony stop`: graceful pause at next boundary (default), `--wrap-up`, or `--force`. */
 export async function stopCommand(paths: Paths, log: Logger, opts: { wrapUp?: boolean; force?: boolean } = {}): Promise<number> {
   const lock = readDaemonLock(paths);
@@ -743,19 +775,16 @@ export async function stopCommand(paths: Paths, log: Logger, opts: { wrapUp?: bo
     // Wait briefly for the daemon to process the command and ack it.
     const deadline = Date.now() + 4000;
     while (Date.now() < deadline) {
-      const latest = store.listControl({ targetRunId: lock.runId, limit: 5 }).find((c) => c.id === row.id);
-      if (latest && latest.status !== 'pending') break;
+      const latest = store.db.prepare('SELECT status, response_msg FROM control_queue WHERE id=? AND target_run_id=?')
+        .get(row.id, lock.runId);
+      if (latest?.status === 'error' || latest?.status === 'expired') {
+        log.warn(String(latest.response_msg ?? 'Stop request expired'));
+        return 1;
+      }
+      if (latest?.status === 'done' || readDaemonLock(paths)?.runId !== lock.runId) break;
       await sleep(50);
     }
-    if (opts.force) {
-      // Force stop is explicit user intent: terminate the daemon tree immediately if still alive.
-      const deadline2 = Date.now() + 500;
-      while (Date.now() < deadline2 && pidAlive(lock.pid)) await sleep(50);
-      if (pidAlive(lock.pid)) {
-        log.warn(`daemon pid ${lock.pid} still alive after force_stop; terminating process tree`);
-        killProcessTree(lock.pid);
-      }
-    }
+    if (opts.force) await forceStopFallback(paths, lock.runId, lock.pid, 500, log);
     return 0;
   } finally {
     store.close();

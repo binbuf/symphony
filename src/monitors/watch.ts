@@ -1,4 +1,5 @@
 import type { AdvisorSessionRunner } from '../advisor/index.js';
+import { OperatorStop } from '../quit.js';
 import type { Config } from '../config.js';
 import type { Logger } from '../logger.js';
 import type { SymphonyStore } from '../store/index.js';
@@ -242,6 +243,7 @@ export async function runWatchDigest(opts: {
     });
     summary = res.ok ? res.text.trim() : `watch session failed: ${res.error ?? 'unknown error'}`;
   } catch (e) {
+    if (e instanceof OperatorStop) return e.message;
     summary = `watch session failed: ${(e as Error).message}`;
   }
   if (!summary) summary = 'watch digest returned no summary';

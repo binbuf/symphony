@@ -18,7 +18,7 @@ function requireStop(value:unknown,message:string):asserts value {
   if(!value) throw new UsageError('Pilot stop: '+message,4);
 }
 
-export async function runContractChecks(w:PilotWorkspace,exclude:string[],tree:string){
+export async function runContractChecks(w:PilotWorkspace,exclude:string[],tree:string,signal?:AbortSignal){
   const draft=w.authorized?.();
   requireStop(draft,'missing ratified contract');
   const ids:string[]=[];
@@ -32,7 +32,7 @@ export async function runContractChecks(w:PilotWorkspace,exclude:string[],tree:s
         .map(([name,bytes])=>[name,saveBlob(w,Buffer.from(bytes))]));
       const ui=criterion==='ui.confirmation';
       const result=await runCheck(w.paths,adapterCommand,ui?45000:15000,
-        {exclude,scenario:scope,criterion,inputs,expectedTree:tree,...(ui?{outputs:journeyFiles}:{})});
+        {signal,exclude,scenario:scope,criterion,inputs,expectedTree:tree,...(ui?{outputs:journeyFiles}:{})});
       if(!result.attempt || !matchesControl(criterion,result)){
         const blocked=result.code===null;
         // Never return raw evaluator text, private paths, rows or logs to the worker.

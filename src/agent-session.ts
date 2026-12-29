@@ -1,3 +1,4 @@
+import { OperatorStop, checkInterruption } from './quit.js';
 import { requireInputs,verifyDelivery } from './media.js';
 import { redact } from './retention.js';
 import { writeFileSync } from 'node:fs';
@@ -164,6 +165,7 @@ function eventMessage(ev: NormalizedEvent): string {
  * available) a sessions row and stream events in SQLite. Read-only auxiliary sessions fail closed.
  */
 export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHandle {
+  checkInterruption(opts.signal);
   if (opts.paths.pilot) {
     if(opts.config.execution.profile==='windows_appcontainer' && !opts.paths.pilot.isolated)
       throw new UsageError('An isolated session cannot use the host runtime',4);
@@ -339,7 +341,7 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
     session.kill(reason);
   };
 
-  const abort = () => kill('interrupt');
+  const abort = () => kill(opts.signal?.reason instanceof OperatorStop && opts.signal.reason.mode === 'force_stop' ? 'force' : 'interrupt');
   if (opts.signal?.aborted) abort();
   else opts.signal?.addEventListener('abort', abort, { once: true });
 
@@ -396,9 +398,14 @@ export function launchAgentSession(opts: LaunchSessionOptions): AgentSessionHand
       if(isolated){
         const clean=outcome.exitCode===0 && !outcome.timedOut && !outcome.stalled && !outcome.interrupted;
         isolated.finish(clean && outcome.result.ok);
-        if(!clean) throw new UsageError('Isolated worker did not complete cleanly',4);
+        if(!clean && !(outcome.interrupted && opts.signal?.reason instanceof OperatorStop))
+          throw new UsageError('Isolated worker did not complete cleanly',4);
       }
       pilot?.assertCurrent();
+      if (opts.signal?.reason instanceof OperatorStop) {
+        if (outcome.shutdownError) throw new UsageError('Cannot confirm provider shutdown: ' + outcome.shutdownError, 3);
+        checkInterruption(opts.signal);
+      }
       const logUsage = outcome.costUsd !== undefined
         ? ` · $${outcome.costUsd.toFixed(4)}`
         : ` · unmetered${outcome.usage ? ` (${(outcome.usage.inputTokens ?? 0) + (outcome.usage.outputTokens ?? 0) + (outcome.usage.reasoningTokens ?? 0)} tok)` : ''}`;

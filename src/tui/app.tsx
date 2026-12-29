@@ -1,12 +1,38 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, useApp, useInput, useStdout } from 'ink';
 import type { Paths } from '../paths.js';
-import { readDaemonLock } from '../daemon/lock.js';
+import { forceStopFallback, pidAlive, readDaemonLock } from '../daemon/index.js';
 import { progressView,progressSummary } from '../progress.js';
 import type { EventRow, GapAssessmentRow, GoalRow, ReviewFindingRow, ReviewPassRow, RunRow, SymphonyStore, TaskRow } from '../store/index.js';
 import { fmtCost, fmtDuration, fmtTime, squash } from '../util.js';
 
 export type StopAction = 'pause' | 'wrap_up' | 'force_stop';
+
+const stopOptions: Array<{ action: StopAction; label: string }> = [
+  { action: 'pause', label: 'Pause at next boundary' },
+  { action: 'wrap_up', label: 'Wrap up now' },
+  { action: 'force_stop', label: 'Force stop daemon immediately' },
+];
+
+function live(run?: RunRow): boolean {
+  return !!run && !run.ended_at && ['starting', 'running'].includes(run.status);
+}
+
+function quitLabel(store: SymphonyStore, run: RunRow, paths: Paths): string {
+  const control = store.quitControl(run.id);
+  const action = control?.action === 'stop' ? 'pause' : control?.action;
+  const option = stopOptions.find(o => o.action === action);
+  if (option && control) {
+    if (live(run)) {
+      if (action === 'force_stop' && run.pid && readDaemonLock(paths)?.runId === run.id && !pidAlive(run.pid))
+        return 'Force stop · daemon exited before cleanup';
+      return option.label + (control.status === 'pending' ? ' · queued' : ' · active');
+    }
+    if (control.status === 'done' && ['paused', 'stopped'].includes(run.status)) return option.label + ' · complete';
+  }
+  if (live(run) && run.pause_at_task) return 'Pause before ' + run.pause_at_task + ' · active';
+  return '';
+}
 
 export interface AppProps {
   store: SymphonyStore;
@@ -80,6 +106,8 @@ export function App(props: AppProps): React.ReactElement {
   const { stdout } = useStdout();
   const [run, setRun] = useState<RunRow | undefined>(initial?.run);
   const [progress,setProgress]=useState('');
+  const [quit, setQuit] = useState('');
+  const [forceError, setForceError] = useState(false);
   const [tasks, setTasks] = useState<TaskRow[]>(initial?.tasks ?? []);
   const [events, setEvents] = useState<EventRow[]>(initial?.events ?? []);
   const [goals, setGoals] = useState<GoalRow[]>(initial?.goals ?? []);
@@ -115,6 +143,7 @@ export function App(props: AppProps): React.ReactElement {
     if (r) {
       runIdRef.current = r.id;
       setRun(r);
+      setQuit(quitLabel(s, r, paths));
       const modeScope = r.mode === 'goals' ? 'goals' : 'roadmap';
       setTasks(s.listTasks(r.task_set, { modeScope }));
       setProgress(progressSummary(progressView(s,r.task_set,modeScope)));
@@ -159,7 +188,7 @@ export function App(props: AppProps): React.ReactElement {
   }, [events, filter, selectedTask]);
   const rows = Math.max(10, (stdout as unknown as { rows?: number }).rows ?? 24);
   const taskLinesBudget = Math.max(3, Math.min(8, rows - 14));
-  const outputLinesBudget = Math.max(3, rows - taskLinesBudget - 11);
+  const outputLinesBudget = Math.max(3, rows - taskLinesBudget - 11 - (quit ? 1 : 0));
   const maxOffset = Math.max(0, filteredEvents.length - outputLinesBudget);
   const clampedOffset = Math.max(0, Math.min(outputOffset, maxOffset));
   const visibleEvents = follow
@@ -175,15 +204,21 @@ export function App(props: AppProps): React.ReactElement {
   const chooseStop = (action: StopAction) => {
     const id = activeRunId();
     if (onStop) onStop(action, id);
-    else if (id) storeRef.current.enqueueControl({ targetRunId: id, taskSet: run?.task_set ?? 'default', action });
+    else if (id && live(storeRef.current.getRun(id))) {
+      storeRef.current.enqueueControl({ targetRunId: id, taskSet: run?.task_set ?? 'default', action });
+      refresh();
+      if (action === 'force_stop' && run?.id === id && run.pid) {
+        setForceError(false);
+        void forceStopFallback(paths, id, run.pid, 4500).catch(() => setForceError(true));
+      }
+    }
     setStopMenu(false);
   };
 
   useInput((input, key) => {
-    // StopModal owns input while the stop menu is open.
-    if (stopMenu) return;
     if (input === 'q' || (key.ctrl && input === 'c')) { detach(); return; }
-    if (input === 'S') { setStopMenu(true); return; }
+    if (stopMenu) return;
+    if (input === 'S' && live(run)) { setStopMenu(true); return; }
     if (input === '?') { setHelpOpen((v) => !v); return; }
     if (input === 'g' && isGoalsMode) { setGoalsOpen((v) => !v); return; }
     if (key.escape) { setHelpOpen(false); setGoalsOpen(false); return; }
@@ -207,7 +242,12 @@ export function App(props: AppProps): React.ReactElement {
     if (input === 'N') { setSelected((i) => Math.max(0, i - 1)); return; }
     if (input === 'p') {
       const id = activeRunId();
-      if (id) storeRef.current.enqueueControl({ targetRunId: id, taskSet: run?.task_set ?? 'default', action: run?.status === 'paused' ? 'resume' : 'pause' });
+      if (!id || !live(storeRef.current.getRun(id))) return;
+      const active = storeRef.current.quitControl(id)?.action;
+      if (active === 'force_stop' || active === 'wrap_up') return;
+      const action = active === 'pause' || active === 'stop' ? 'resume' : 'pause';
+      storeRef.current.enqueueControl({ targetRunId: id, taskSet: run?.task_set ?? 'default', action });
+      refresh();
       return;
     }
     if (input === 'a') {
@@ -247,6 +287,7 @@ export function App(props: AppProps): React.ReactElement {
     <Box flexDirection="column">
       <Box borderStyle="single" paddingX={1} flexDirection="column">
         <Text bold>Symphony v2{isGoalsMode ? ' [GOALS]' : ''} · {project} (run {run?.id ?? 'none'} · pid {run?.pid ?? '-'} · {(run?.status ?? 'offline').toUpperCase()} · {fmtDuration(elapsed)} · {fmtCost(run?.total_cost_usd ?? 0)})</Text>
+        {quit ? <Text bold color="yellow">Quit mode: {quit}{forceError && live(run) ? ' · shutdown unconfirmed' : ''}</Text> : null}
         {progress ? <Text dimColor>{progress}</Text> : null}
         {isGoalsMode ? (
           <Text color="green">
@@ -317,12 +358,12 @@ export function App(props: AppProps): React.ReactElement {
       {helpOpen ? (
         <Box borderStyle="single" paddingX={1} flexDirection="column">
           <Text bold>Keys</Text>
-          <Text>[q] Detach · [S] Stop Menu · [p] Pause/Resume · [a] Accept · [w] Watch · {isGoalsMode ? '[g] Goals · ' : ''}[f/F] Filter · [t] Follow · [z] Wrap · [Tab] Focus · [n/N] Next/Prev · [?] Help</Text>
+          <Text>[q] Detach · [S] Stop Menu · [p] Request/cancel boundary pause · [a] Accept · [w] Watch · {isGoalsMode ? '[g] Goals · ' : ''}[f/F] Filter · [t] Follow · [z] Wrap · [Tab] Focus · [n/N] Next/Prev · [?] Help</Text>
           <Text dimColor>Detaching never stops the daemon or active LLM session.</Text>
         </Box>
       ) : null}
 
-      <Text dimColor>[q] Detach  [S] Stop Menu  [p] Pause  [a] Accept  [w] Watch  {isGoalsMode ? '[g] Goals  ' : ''}[f] Filter  [t] Follow  [Tab] Focus  [PgUp/PgDn] Scroll  [?] Help</Text>
+      <Text dimColor>[q] Detach  {live(run) ? '[S] Stop Menu  [p] Pause/cancel  ' : run?.status === 'paused' ? 'Resume with symphony run  ' : ''}[a] Accept  [w] Watch  {isGoalsMode ? '[g] Goals  ' : ''}[f] Filter  [t] Follow  [Tab] Focus  [PgUp/PgDn] Scroll  [?] Help</Text>
     </Box>
   );
 }
@@ -336,11 +377,7 @@ export interface StopModalProps {
 /** Standalone stop confirmation modal exported for component tests. */
 export function StopModal(props: StopModalProps): React.ReactElement {
   const [choice, setChoice] = useState(0);
-  const options: Array<{ action: StopAction; label: string }> = [
-    { action: 'pause', label: 'Pause at next boundary' },
-    { action: 'wrap_up', label: 'Wrap up now' },
-    { action: 'force_stop', label: 'Force stop daemon immediately' },
-  ];
+  const options = stopOptions;
   useInput((input, key) => {
     if (key.escape) { props.onCancel(); return; }
     if (key.upArrow) { setChoice((i) => Math.max(0, i - 1)); return; }

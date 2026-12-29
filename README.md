@@ -160,8 +160,24 @@ The TUI is **attach-only**: `q`, `Ctrl-C`, or closing the terminal detaches the 
 daemon and active LLM session continue. Stopping requires explicit intent (`S` Stop menu or
 `symphony stop`).
 
-Run-scoped control commands and live stream events live in SQLite (`control_queue`, `events`); stale
-commands targeting a dead run are marked `expired` when a new daemon starts.
+The TUI header shows the **Quit mode** for the attached run, including requests made from
+another terminal. It distinguishes queued requests, active requests and completed stops.
+
+| Stop menu | CLI | What happens |
+|---|---|---|
+| `S` then `1` | `symphony stop` | Pause at the next safe boundary. Let the current slice finish verification and checkpoint successful work. Pause between planning, review or audit steps. |
+| `S` then `2` | `symphony stop --wrap-up` | Interrupt current work and pause. Save unfinished task edits in a private Git checkpoint without advancing the branch or approving the task. |
+| `S` then `3` | `symphony stop --force` | Terminate active workers and checks immediately. Skip the wrap-up checkpoint and stop the daemon. Partial edits may remain in the worktree. |
+
+Press `p` to request or cancel a boundary pause while the run is active. You can escalate
+to wrap-up or force-stop. Once interruption begins, it cannot be cancelled. A paused run
+exits the daemon. Start `symphony run` again with the same task set to resume. Interrupted
+work does not consume a failed task attempt. Required verification and reviews still apply.
+If a daemon cannot process a force request, the client checks lock ownership again before
+terminating its process tree. The next run performs crash recovery in that case.
+
+Run-scoped control commands and live stream events live in SQLite (`control_queue`, `events`).
+A new daemon expires stale commands targeting a dead run.
 
 ## Ralph loop, Advisor mode & read-only enforcement
 

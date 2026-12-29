@@ -140,6 +140,7 @@ export function startSession(o: SessionOpts): Session {
   let killRequested = false;
   const kill = (reason: KillReason) => {
     if (reason === 'force') {
+      flags.interrupted = true;
       // Second Ctrl-C: kill the whole tree immediately, no grace period. Signal the process group
       // even if the leader already exited, so descendants cannot survive an interrupted session.
       killRequested = true;

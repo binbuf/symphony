@@ -17,7 +17,8 @@ import {
 } from '../git.js';
 import type { Logger } from '../logger.js';
 import type { Paths } from '../paths.js';
-import { addEvent, evidenceMode, slackNotify, type SharedRunCtx } from '../ralph/executor.js';
+import { addEvent, evidenceMode, quitAtBoundary, slackNotify, type SharedRunCtx } from '../ralph/executor.js';
+import { OperatorStop } from '../quit.js';
 import type { GoalRow, ReviewPassRow, SymphonyStore, TaskRow } from '../store/index.js';
 import type { Task } from '../tasks.js';
 import { nowIso, squash } from '../util.js';
@@ -249,6 +250,11 @@ export async function runStopProtocol(opts: {
   const { ctx, goalsDoc, designSha256, activeGoals, assessment, goalSetBaseSha } = opts;
   const { store, config, paths, taskSet } = ctx;
   let passingGatesCount = 0;
+  // An operator pause must never be interpreted as evidence for GOALS_MET
+  // or as a rejected audit. Finish the current gate before yielding.
+  const boundary = () => {
+    if (quitAtBoundary(ctx, opts.tasksExecuted)) throw new OperatorStop('boundary');
+  };
 
   // ── Gate 1: Scorecard, drift & clean non-protected worktree pre-check ───────
   const liveGoals = loadGoalsDoc(paths.goals, { maxBytes: config.goals.maxGoalsBytes });
@@ -341,8 +347,9 @@ export async function runStopProtocol(opts: {
   const verifyLogs: string[] = [];
   const attempts:string[]=[];
   for (const step of verifyPlan.all) {
+    boundary();
     const res = await runCheck(paths, step.command, Math.max(1000, Math.round(step.timeoutMin * 60_000)),
-      {exclude:ctx.exclude,scenario:'stop',criterion:step.label,expectedTree:nonProtectedTreeSha});
+      {signal:ctx.signal,exclude:ctx.exclude,scenario:'stop',criterion:step.label,expectedTree:nonProtectedTreeSha});
     if (paths.pilot && res.code===null) return {outcome:'blocked',reason:'Stop check inconclusive: '+res.output,verifyStatus:'fail',passingGatesCount};
     if(res.attempt) attempts.push(res.attempt);
     if (worktreeRevision(paths.root, ctx.exclude)?.tree !== nonProtectedTreeSha) {
@@ -372,7 +379,7 @@ export async function runStopProtocol(opts: {
   // Collect ALL pending human approvals across every evaluated scope so the operator receives
   // one complete approval checklist instead of N stop-start interruptions.
   const runVerifyFn = (cmd: string, timeoutMs: number, env?: Record<string, string>) =>
-    runCheck(paths,cmd,timeoutMs,{exclude:ctx.exclude,scenario:'stop',criterion:'acceptance',expectedTree:nonProtectedTreeSha},env);
+    runCheck(paths,cmd,timeoutMs,{signal:ctx.signal,exclude:ctx.exclude,scenario:'stop',criterion:'acceptance',expectedTree:nonProtectedTreeSha},env);
   const gateSummaries: string[] = [];
   const pendingApprovals: PendingHumanApprovalItem[] = [];
 
@@ -383,7 +390,9 @@ export async function runStopProtocol(opts: {
     spec: NonNullable<ParsedGoalsDoc['globalAcceptance']>,
     optsSpec: { countsForStopVerification: boolean },
   ): Promise<{ ok: boolean; pendingItems: PendingHumanApprovalItem[]; reason?: string }> => {
+    boundary();
     const ev = await evaluateAcceptance({
+      signal: ctx.signal,
       paths,
       task: syntheticGateTask(scopeId, title),
       spec,
@@ -485,7 +494,8 @@ export async function runStopProtocol(opts: {
 
   // ── Gate 3: Durable Final Code Review & Art Pass Coverage ──────────────────
   if(paths.pilot) {
-    const checks=await runContractChecks(paths.pilot,ctx.exclude,nonProtectedTreeSha);
+    boundary();
+    const checks=await runContractChecks(paths.pilot,ctx.exclude,nonProtectedTreeSha,ctx.signal);
     if(checks.failure) {
       store.addNote({modeScope:'goals',taskSet,category:'blocker',title:'Required behavior unproved',content:checks.failure,
         tags:['stop_gate','contract'],importance:3});
@@ -595,6 +605,7 @@ export async function runStopProtocol(opts: {
   };
 
   for (const kind of ['code_review', 'art_pass'] as const) {
+    boundary();
     const cov = await ensurePassCoverage(kind);
     if (cov.pass) covered.push(cov.pass);
     if (!cov.ok) {
@@ -602,6 +613,7 @@ export async function runStopProtocol(opts: {
     }
   }
 
+  boundary();
   const blockingFindings = openBlockingFindings(store, taskSet, config);
   if (blockingFindings.length) {
     const detail = `Cannot accept GOALS_MET: ${blockingFindings.length} open blocking review finding(s): ${blockingFindings.slice(0, 5).map((f) => `${f.finding_key}[${f.severity}]`).join(', ')}`;

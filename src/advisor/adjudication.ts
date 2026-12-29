@@ -1,3 +1,4 @@
+import { OperatorStop } from '../quit.js';
 import { z } from 'zod';
 import { resolveSession, type CliOverrides, type Config } from '../config.js';
 import type { SymphonyStore } from '../store/index.js';
@@ -392,7 +393,7 @@ export async function adjudicate(
     });
     return { ...result, revalidate: assertFresh };
   } catch (e) {
-    if (launching) throw e;
+    if (launching || e instanceof OperatorStop) throw e;
     return { ok: false, error: String(e), text: '', costUsd: cost, haltCategory: 'review_unavailable' };
   }
 }

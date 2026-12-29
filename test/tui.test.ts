@@ -51,6 +51,50 @@ test('Ink TUI q detaches without stopping the daemon and S opens the stop modal'
   }
 });
 
+test('quit label follows the run queue, cancellation and escalation across attaches', async () => {
+  const store = openMemoryStore();
+  const paths = resolvePaths(tempDir());
+  store.createRun({ id: 'r1', pid: 12345, status: 'running' });
+  const attach = () => render(React.createElement(App, { store, paths, runId: 'r1', pollMs: 25 }));
+  let app = attach();
+  try {
+    const frame = async () => { await sleep(100); return app.lastFrame() ?? ''; };
+    store.enqueueControl({ targetRunId: 'other', action: 'force_stop' });
+    assert.doesNotMatch(await frame(), /Quit mode/);
+    app.stdin.write('p');
+    assert.match(await frame(), /Quit mode: Pause at next boundary.*queued/);
+    store.finishControl(store.nextPendingControl('r1')!.id, 'done');
+    app.unmount();
+    app = attach();
+    assert.match(await frame(), /Quit mode: Pause at next boundary.*active/);
+    app.stdin.write('p');
+    await frame();
+    const resume = store.nextPendingControl('r1')!;
+    assert.equal(resume.action, 'resume');
+    store.finishControl(resume.id, 'done');
+    assert.doesNotMatch(await frame(), /Quit mode/);
+    store.updateRun('r1', { pause_at_task: 'T02' });
+    assert.match(await frame(), /Quit mode: Pause before T02/);
+    const stop = store.enqueueControl({ targetRunId: 'r1', action: 'stop' });
+    store.finishControl(stop.id, 'done');
+    assert.match(await frame(), /Quit mode: Pause at next boundary/);
+    app.stdin.write('S');
+    await frame();
+    app.stdin.write('2');
+    assert.match(await frame(), /Quit mode: Wrap up now.*queued/);
+    const force = store.enqueueControl({ targetRunId: 'r1', action: 'force_stop' });
+    store.finishControl(force.id, 'done');
+    store.enqueueControl({ targetRunId: 'r1', action: 'pause' });
+    assert.match(await frame(), /Quit mode: Force stop.*active/);
+    store.updateRun('r1', { status: 'stopped', ended_at: new Date().toISOString() });
+    assert.doesNotMatch(await frame(), /Quit mode:.*(active|queued)/);
+    const count = store.listControl().length;
+    app.stdin.write('p');
+    await frame();
+    assert.equal(store.listControl().length, count);
+  } finally { app.unmount(); store.close(); }
+});
+
 test('StopModal exposes the three explicit stop choices and Escape cancels', async () => {
   let chosen: string | undefined;
   let cancelled = false;
