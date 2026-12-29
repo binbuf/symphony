@@ -290,6 +290,14 @@ Extensions require fewer blockers. Post-review also requires a new candidate and
 finding IDs. Explicit run, task, session and timeout limits still apply. Changing the
 proposal cannot remove human-authored roadmap requirements, goals, steering or verification.
 
+Standard runs with Advisor post-review default to 13 writable sessions and 13 subtasks.
+`ralph.postReviewReserve: 5` holds five slots in each limit, leaving eight for planned work.
+Each permitted remediation releases one slot. A rejection past the soft limit still needs
+measurable progress. Run limits, timeouts and explicit task caps remain binding.
+Setting either task cap in YAML opts out of the reserve unless you also set
+`postReviewReserve`. Keep it below both caps. An explicit `--max-iterations` controls the
+session ceiling directly. Private workspace budgets remain separate.
+
 ### Disputed findings during execution
 
 `advisor.adjudication.enabled` defaults to true. `maxRebuttals` accepts 0 or 1 and defaults to 1.
@@ -300,6 +308,12 @@ the original reviewer. Both turns share the existing budgets. Each invalid respo
 format correction. Approved work and ordinary nonblocking feedback cost no extra turns.
 The Author and reviewing role need distinct effective provider/model routes for a challenge.
 If those routes coincide, the original gate result stands. Check `symphony doctor` for the main pair.
+
+For partial post-review diffs in standard mode, both participants with read-only repository
+tools can inspect the changed files in the exact Git candidate. Source citations identify
+the path, tree, blob and line range. Symphony checks these against regular text files in
+the changed-file manifest, including omitted files. It rejects excluded paths, stale objects
+and invalid ranges. Evidence-only providers receive no repository access.
 
 Disputes are stored in SQLite. Restart with the original policy, evidence and workspace.
 An uncertain launch halts for inspection instead of spending another turn. A withdrawal needs

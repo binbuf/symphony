@@ -200,7 +200,7 @@ export async function runRalphLoop(opts: RalphRunOptions): Promise<RalphRunResul
   let maxTasks = ctx.config.limits.maxTasksPerRun;
   if (flags.maxTasks !== undefined) maxTasks = flags.maxTasks;
   if (ctx.flags.maxIterations && ctx.flags.maxIterations > 0) {
-    ctx.config = { ...ctx.config, ralph: { ...ctx.config.ralph, maxSessionsPerTask: ctx.flags.maxIterations } };
+    ctx.config = { ...ctx.config, ralph: { ...ctx.config.ralph, maxSessionsPerTask: ctx.flags.maxIterations, postReviewReserve: 0 } };
   }
 
   const onlySet = flags.only?.length ? new Set(flags.only) : undefined;

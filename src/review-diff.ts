@@ -1,11 +1,11 @@
 import { spawnSync } from 'node:child_process';
 import { EMPTY_TREE_SHA } from './git.js';
 
-type ReviewDiff = { ok: true; diff: string } | { ok: false; error: string };
+type ReviewDiff = { ok: true; diff: string; partialPaths?: string[] } | { ok: false; error: string };
 
 // One Git invocation keeps stats and patch in the same order, with identical exclusions.
 // NUL separators preserve tabs, spaces and newlines in names, including both sides of renames.
-function manifest(stats: string, patch: string, limit: number): string | undefined {
+function manifest(stats: string, patch: string, limit: number, paths: string[]): string | undefined {
   const fields = stats.split('\0');
   const rows: string[] = [];
   for (let i = 0; i < fields.length; i++) {
@@ -16,8 +16,9 @@ function manifest(stats: string, patch: string, limit: number): string | undefin
     if (!path) {
       const from = fields[++i], to = fields[++i];
       if (!from || !to) return undefined;
+      paths.push(to);
       name = JSON.stringify(from) + ' -> ' + JSON.stringify(to);
-    }
+    } else paths.push(path);
     rows.push(`+${added} -${removed} ${name}`);
   }
   const starts = Array.from(patch.matchAll(/^diff --git /gm), m => m.index);
@@ -52,9 +53,10 @@ export function prepareReviewDiff(
   if (readOnlyEvidenceMode) {
     return { ok: false, error: `Review diff exceeds the ${limit.toLocaleString('en-US')} character evidence budget with repository tools disabled` };
   }
-  const files = manifest(result.stdout.slice(0, split), patch, limit);
+  const partialPaths: string[] = [];
+  const files = manifest(result.stdout.slice(0, split), patch, limit, partialPaths);
   if (!files) return unavailable;
-  return { ok: true, diff: [
+  return { ok: true, partialPaths, diff: [
     `Partial diff from ${base} to ${candidate}. Showing ${limit} of ${patch.length} characters.`,
     'Inspect partial and omitted changes read-only, prioritizing high-impact files. Check every path marked inspect.',
     'Use the exact candidate and base where available. If you cannot assess important changes, report the missing coverage as blocking.',

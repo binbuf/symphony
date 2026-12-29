@@ -1,3 +1,4 @@
+import {taskCapacity} from '../config.js';
 import {updateReviewCard} from './handoff.js';
 import {calibrated,calibrationProof,requestCalibration} from './calibration.js';
 import {existsSync} from 'node:fs';
@@ -543,7 +544,7 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
 
   const maxTasks = flags.maxTasks !== undefined ? flags.maxTasks : ctx.config.limits.maxTasksPerRun;
   if (flags.maxIterations && flags.maxIterations > 0) {
-    ctx.config = { ...ctx.config, ralph: { ...ctx.config.ralph, maxSessionsPerTask: flags.maxIterations } };
+    ctx.config = { ...ctx.config, ralph: { ...ctx.config.ralph, maxSessionsPerTask: flags.maxIterations, postReviewReserve: 0 } };
   }
   const budgetState: LoopBudgetState = { processed: 0, consecutiveFailures: 0, budgetCloseSent: false, maxTasks };
 
@@ -792,7 +793,8 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
     const fresh=undispatched(ctx.store,ut);
     // A v18 plan may have passed pre-review before adaptive budgets shipped.
     // Configuration bytes, routes and every other setting must still match.
-    const compatible=ut.implementation_plan && saved?.basis.policy===planningPolicy(ctx,true);
+    const compatible=ut.implementation_plan && saved && (saved.basis.policy===planningPolicy(ctx,true) ||
+      (saved.basis.policy && [planningPolicy(ctx,false,true),planningPolicy(ctx,true,true)].includes(saved.basis.policy)));
     const reqChanged = (saved && ((!compatible && saved.basis.policy!==initialPolicy) ||
       (fresh && saved.basis.tree!==worktreeRevision(ctx.paths.root,ctx.exclude)?.tree))) ||
       (ut.planning_goals_sha256 && ut.planning_goals_sha256 !== goalsDoc.sha256)
@@ -1240,7 +1242,7 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
         nonGoals:goalsDoc.nonGoals,stop:goalsDoc.stopCriteria,evidence:ledger,
         steering:delivered.map(({id,task_id,note,duration})=>({id,task_id,note,duration})),
         prior:allGoalTasksNow.filter(t=>t.goalIds.some(id=>next.goalIds.includes(id))).map(t=>t.id),
-        remaining:{slices:ctx.config.ralph.maxSessionsPerTask,tasks:maxTasks>0?maxTasks-tasksExecuted:null},
+        remaining:{slices:taskCapacity(ctx.config).sessions,tasks:maxTasks>0?maxTasks-tasksExecuted:null},
       };
       saveHandoff(ctx.store,handoff);
       ctx.store.updateGapAssessment(assessmentRowId,{selected_task_id:taskId});

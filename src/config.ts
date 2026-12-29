@@ -35,6 +35,7 @@ export interface RalphConfig {
   enabled: boolean;
   managerRole: ModelRoleName;
   maxSessionsPerTask: number;
+  postReviewReserve?: number;
   maxSubtasksPerTask: number;
   allowSubtasks: boolean;
   allowPivot: boolean;
@@ -317,8 +318,9 @@ export const DEFAULTS: Config = {
   ralph: {
     enabled: true,
     managerRole: 'author',
-    maxSessionsPerTask: 8,
-    maxSubtasksPerTask: 10,
+    maxSessionsPerTask: 13,
+    maxSubtasksPerTask: 13,
+    postReviewReserve: 5,
     allowSubtasks: true,
     allowPivot: true,
     consultAdvisorOnPivot: true,
@@ -541,6 +543,7 @@ const ralphSchema = z.strictObject({
   enabled: z.boolean().optional(),
   managerRole: roleEnum.optional(),
   maxSessionsPerTask: nonNegInt.optional(),
+  postReviewReserve: nonNegInt.optional(),
   maxSubtasksPerTask: nonNegInt.optional(),
   allowSubtasks: z.boolean().optional(),
   allowPivot: z.boolean().optional(),
@@ -1181,6 +1184,18 @@ export function loadConfig(paths: Paths, cli: CliOverrides = {}, env: NodeJS.Pro
     paths: mergeDeep(DEFAULTS.paths as unknown as Record<string, unknown>, parsed.paths) as unknown as PathOverrides,
     taskSets: (parsed.taskSets ?? []).map((s) => ({ ...s })),
   };
+  // Preserve existing operator limits and private-workspace budgets. Only the
+  // standard default profile receives additional, conditional repair capacity.
+  const limits=parsed.ralph;
+  if(config.execution.profile!=='standard' || !config.advisor.enabled || !config.advisor.postReview ||
+     limits.maxSessionsPerTask!==undefined || limits.maxSubtasksPerTask!==undefined){
+    config.ralph.maxSessionsPerTask=limits.maxSessionsPerTask??8;
+    config.ralph.maxSubtasksPerTask=limits.maxSubtasksPerTask??10;
+    if(limits.postReviewReserve===undefined)delete config.ralph.postReviewReserve;
+  }
+  if(config.ralph.postReviewReserve && (config.execution.profile!=='standard' ||
+     config.ralph.postReviewReserve>=Math.min(config.ralph.maxSessionsPerTask,config.ralph.maxSubtasksPerTask)))
+    throw new UsageError('ralph.postReviewReserve requires standard mode and room for a planned session and subtask',4);
   // Deep merge for slack.events happened above; ensure events defaults survive.
   config.slack.events = { ...DEFAULTS.slack.events, ...(parsed.slack.events as Partial<SlackEvents> | undefined) };
   // The brief and v1 migration also emit taskSets[].docs. Never inspect the
@@ -1202,6 +1217,15 @@ export function loadConfig(paths: Paths, cli: CliOverrides = {}, env: NodeJS.Pro
     location,
     warnings,
   };
+}
+
+/** Hard ceilings include repairs. Only an accepted remediation unlocks the next slot. */
+export function taskCapacity(config:Config,repairs=0){
+  const {maxSessionsPerTask:sessions,maxSubtasksPerTask:subtasks,postReviewReserve=0}=config.ralph;
+  const reserve=config.execution.profile==='standard' && config.advisor.enabled && config.advisor.postReview
+    ? Math.max(0,Math.min(postReviewReserve,sessions-1,subtasks-1)) : 0;
+  const held=Math.max(0,reserve-Math.min(config.advisor.maxPostRejections,repairs));
+  return {sessions:sessions-held,subtasks:subtasks-held,held};
 }
 
 /** Human-readable serialization used by `symphony migrate`. */
@@ -1230,6 +1254,7 @@ export function configToYaml(config: Config): string {
     `  enabled: ${config.ralph.enabled}`,
     `  managerRole: ${config.ralph.managerRole}`,
     `  maxSessionsPerTask: ${config.ralph.maxSessionsPerTask}`,
+    ...(config.ralph.postReviewReserve===undefined?[]:[`  postReviewReserve: ${config.ralph.postReviewReserve}`]),
     `  maxSubtasksPerTask: ${config.ralph.maxSubtasksPerTask}`,
     `  allowSubtasks: ${config.ralph.allowSubtasks}`,
     `  allowPivot: ${config.ralph.allowPivot}`,

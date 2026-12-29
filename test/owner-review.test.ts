@@ -5,7 +5,7 @@ import {readFileSync,writeFileSync} from 'node:fs';
 import {tempDir} from './helpers.js';
 import {openStore,openMemoryStore} from '../src/store/index.js';
 import {resolvePaths} from '../src/paths.js';
-import {DEFAULTS} from '../src/config.js';
+import {DEFAULTS,loadConfig,taskCapacity} from '../src/config.js';
 import {createLogger} from '../src/logger.js';
 import {approveCalibration,calibrated,requestCalibration} from '../src/goals/calibration.js';
 import {buildContextPack} from '../src/ralph/context.js';
@@ -19,6 +19,18 @@ import {deliberate} from '../src/advisor/protocol.js';
 import {document,hash} from '../src/advisor/evidence.js';
 import {digest} from '../src/pilot/evidence.js';
 import {standardCaptures} from '../src/captures.js';
+
+test('default repair reserve aligns both limits and explicit ceilings take priority',()=>{
+  const paths=resolvePaths(tempDir());
+  const base=loadConfig(paths).config;
+  for(let i=0;i<=5;i++)assert.deepEqual(taskCapacity(base,i),{sessions:8+i,subtasks:8+i,held:5-i});
+  assert.deepEqual(taskCapacity(base,20),taskCapacity(base,5));
+  writeFileSync(paths.rootConfig,'ralph: {maxSessionsPerTask: 2, maxSubtasksPerTask: 3}');
+  const explicit=loadConfig(paths).config;
+  assert.deepEqual(taskCapacity(explicit,5),{sessions:2,subtasks:3,held:0});
+  writeFileSync(paths.rootConfig,'ralph: {maxSessionsPerTask: 2, postReviewReserve: 2}');
+  assert.throws(()=>loadConfig(paths),/postReviewReserve/);
+});
 
 test('calibration follows fixed reference evidence while final captures still require the current tree',t=>{
   const paths=resolvePaths(tempDir()),store=openMemoryStore(),config=structuredClone(DEFAULTS);

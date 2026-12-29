@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openMemoryStore, openStore, MIGRATIONS } from '../src/store/index.js';
 import { DEFAULTS } from '../src/config.js';
-import { document, verifyRefs } from '../src/advisor/evidence.js';
+import { document, verifyRefs, candidateReferences } from '../src/advisor/evidence.js';
 
 test('durable dispute slots and enabled default', () => {
   const s = openMemoryStore();
@@ -103,7 +103,50 @@ test('uncertain or failed launch cannot replenish a turn', async () => {
 
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { tempDir } from './helpers.js';
+import { tempDir, gitRepo } from './helpers.js';
+import { writeFileSync } from 'node:fs';
+import { git } from '../src/git.js';
+import { prepareReviewDiff } from '../src/review-diff.js';
+
+test('partial diff rebuttal can cite omitted lines from exact changed blobs only',async t=>{
+  const root=tempDir(), store=openMemoryStore();
+  t.after(()=>store.close());
+  gitRepo(root);
+  writeFileSync(join(root,'a.txt'),'x'.repeat(70000));
+  writeFileSync(join(root,'z.txt'),'first\nreal evidence\n');
+  writeFileSync(join(root,'protected.txt'),'excluded');
+  git(root,['add','.']);
+  const tree=git(root,['write-tree']).stdout;
+  const diff=prepareReviewDiff(root,'HEAD',tree,['protected.txt'],60000,false);
+  assert.ok(diff.ok && diff.partialPaths);
+  assert.doesNotMatch(diff.diff,/real evidence/);
+  assert.deepEqual(diff.partialPaths,['a.txt','z.txt']);
+  writeFileSync(join(root,'z.txt'),'different working copy');
+  const ref={kind:'source' as const,path:'z.txt',tree,blob:git(root,['rev-parse',tree+':z.txt']).stdout,first:2,last:2};
+  const inspection={root,tree,paths:diff.partialPaths};
+  const resolve=candidateReferences(inspection);
+  for(const bad of [{...ref,tree:'0'.repeat(40)},{...ref,path:'protected.txt'},{...ref,path:'README.md'},
+    {...ref,blob:'0'.repeat(40)},{...ref,last:3},{...ref,first:undefined}]){
+    assert.throws(()=>verifyRefs([bad],resolve([bad])));
+  }
+  assert.throws(()=>verifyRefs([ref],[d]));
+  const answer={...contest,findingResponses:[{...contest.findingResponses[0],evidenceRefs:[ref]}]};
+  const counter={...withdrawn,dispositions:[{...withdrawn.dispositions[0],evidenceRefs:[ref]}]};
+  let calls=0;
+  const run=()=>adjudicate({...challenge(store),inspection,manifest:()=>[document('diff',diff.diff)]},async req=>{
+    assert.match(req.prompt,/Inspect relevant omitted/);
+    assert.match(req.prompt,/git ls-tree/);
+    assert.ok(req.prompt.includes(tree));
+    assert.equal(req.prompt.split('Partial diff from').length,2);
+    assert.doesNotMatch(req.prompt,/different working copy/);
+    return {ok:true,text:JSON.stringify(++calls===1?answer:counter)};
+  },{role:'advisor',kind:'advisor_post',prompt:diff.diff},async()=>({ok:true,text:JSON.stringify(rejection)}));
+  const result=await run();
+  assert.ok(result.ok,result.error);
+  assert.deepEqual(result.withdrawn,['guard']);
+  assert.deepEqual((await run()).withdrawn,['guard']);
+  assert.equal(calls,2);
+});
 
 test('upgrade from 17, reopen the bound result and apply exactly once', async () => {
   const path = join(tempDir('reopen-decision-'), 'control.db');

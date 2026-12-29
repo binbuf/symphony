@@ -65,6 +65,10 @@ function convertV1Config(raw: Record<string, unknown>): { config: Config; remove
   if (typeof raw.prepareTimeoutMin === 'number') base.limits.prepareTimeoutMin = raw.prepareTimeoutMin;
   if (typeof raw.maxTasksPerRun === 'number') base.limits.maxTasksPerRun = raw.maxTasksPerRun;
   if (typeof raw.maxCostUsdPerRun === 'number') base.limits.maxCostUsdPerRun = raw.maxCostUsdPerRun;
+  if (typeof raw.maxContinuations === 'number' || (typeof raw.maxIterationsPerTask === 'number' && raw.maxIterationsPerTask>0)) {
+    delete base.ralph.postReviewReserve;
+    base.ralph.maxSubtasksPerTask=10;
+  }
   if (typeof raw.maxContinuations === 'number') base.ralph.maxSessionsPerTask = Math.max(1, raw.maxContinuations + 1);
   if (typeof raw.maxIterationsPerTask === 'number' && raw.maxIterationsPerTask > 0) base.ralph.maxSessionsPerTask = raw.maxIterationsPerTask;
 

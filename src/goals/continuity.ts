@@ -8,12 +8,17 @@ import { UsageError } from '../util.js';
 import { actionKeys, type SynthesizedNextTask } from './gap.js';
 import { GLOBAL_ACCEPTANCE_SCOPE_ID, type ParsedGoalsDoc } from './parser.js';
 
-export function planningPolicy(ctx:SharedRunCtx,legacy18=false){
+export function planningPolicy(ctx:SharedRunCtx,legacy18=false,legacyBudget=false){
   const path=discoverConfig(ctx.paths.pilot?.controller ?? ctx.paths,ctx.cli?.configPath,ctx.env).path;
   const {role,provider,model,modelProvider,variant,safe,noNudge}=ctx.cli ?? {};
   const routing={role,provider,model,modelProvider,variant,safe:!!safe,noNudge:!!noNudge};
   // Observability defaults must not invalidate handoffs made before logging was added.
   const {logging, ...config} = ctx.config;
+  if(legacyBudget){
+    const {postReviewReserve,...ralph}=config.ralph;
+    if(postReviewReserve!==5 || ralph.maxSessionsPerTask!==13 || ralph.maxSubtasksPerTask!==13)return '';
+    config.ralph={...ralph,maxSessionsPerTask:8,maxSubtasksPerTask:10};
+  }
   if(legacy18){
     config.advisor={...config.advisor,
       maxPreRounds:config.advisor.maxPreRounds===6?3:config.advisor.maxPreRounds,

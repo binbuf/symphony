@@ -16,7 +16,7 @@ import {
   type PreReviewResult,
 } from '../advisor/index.js';
 import type { CliOverrides, Config, ModelRoleName, PreReviewMode } from '../config.js';
-import { isFlexVariant, resolveSession, resolveVerify, standardFlexVariant } from '../config.js';
+import { taskCapacity, isFlexVariant, resolveSession, resolveVerify, standardFlexVariant } from '../config.js';
 import { getProvider } from '../providers/index.js';
 import { prepareReviewDiff } from '../review-diff.js';
 import { classifyFailure, type ErrorCategory, type FailureEvidence } from '../classify.js';
@@ -1181,17 +1181,18 @@ function selectReadySubtasks(ctx: SharedRunCtx, parentId: string): {
   return { pending, ready, waiting };
 }
 
-function createBoundarySubtasks(ctx: SharedRunCtx, parentId: string, subtasks: BoundaryResponse['subtasks']): string[] {
+function createBoundarySubtasks(ctx: SharedRunCtx, parentId: string, subtasks: BoundaryResponse['subtasks'], repairs=0): string[] {
   if (!subtasks.length) return [];
   const existing = ctx.store.listTasks(ctx.taskSet, { modeScope: ctx.modeScope }).filter((t) => t.parent_id === parentId).length;
-  if (existing + subtasks.length > ctx.config.ralph.maxSubtasksPerTask) return [];
+  const limit=taskCapacity(ctx.config,repairs).subtasks;
+  if (existing + subtasks.length > limit) return [];
   const proposal: PivotProposal = {
     subtasks: subtasks.map((s) => ({ ...s, parent_id: parentId })),
   };
   const res = applyPivotProposal(ctx.store, ctx.taskSet, proposal, {
     parentTaskId: parentId,
     maxSubtaskDepth: ctx.config.limits.maxSubtaskDepth,
-    maxSubtasksPerTask: ctx.config.ralph.maxSubtasksPerTask,
+    maxSubtasksPerTask: limit,
     allowNonPendingParent: true,
     modeScope: ctx.modeScope,
     allowCrossTaskPivot: ctx.modeScope === 'roadmap',
@@ -1228,7 +1229,7 @@ async function decidePivot(
     allowNonPendingParent: true,
     parentTaskId: task.id,
     maxSubtaskDepth: config.limits.maxSubtaskDepth,
-    maxSubtasksPerTask: config.ralph.maxSubtasksPerTask,
+    maxSubtasksPerTask: taskCapacity(config,store.getTask(task.id,set)?.post_rejections).subtasks,
     modeScope: ctx.modeScope,
     allowCrossTaskPivot: ctx.modeScope === 'roadmap',
   };
@@ -1635,8 +1636,9 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
   if(contract && !approved)body=draft+'\n\n'+contract;
   const repairBudget = { remaining: ctx.config.verify.repairAttempts };
   let sessionCount = 0;
+  let capacity=taskCapacity(ctx.config,row.post_rejections);
   const reserve = () => {
-    if (sessionCount >= ctx.config.ralph.maxSessionsPerTask) {
+    if (sessionCount >= capacity.sessions) {
       throw new RunCeilingError('maxSessionsPerTask exhausted before writable session', task.id);
     }
     sessionCount++;
@@ -1658,7 +1660,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
       readyForReview = true;
       resumingReview = false;
     }
-    while (!readyForReview && sessionCount < ctx.config.ralph.maxSessionsPerTask) {
+    while (!readyForReview && sessionCount < capacity.sessions) {
       if (ctx.config.limits.maxMinutesPerTask > 0) {
         const elapsedMs = Date.now() - taskStartedAt - flexWaitMs;
         if (elapsedMs > ctx.config.limits.maxMinutesPerTask * 60_000) {
@@ -1711,7 +1713,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
           taskSpec: body || `${task.id} — ${task.title}`,
           contextPack,
           goal: ctx.goal,
-          remainingSlices: ctx.config.ralph.maxSessionsPerTask - sessionCount,
+          remainingSlices: capacity.sessions - sessionCount,
           allowedRoles: ['workhorse', 'art', 'escalation'],
           pendingSubtasks: selection.pending.map((s) => s.id),
           nextSubtask: selection.ready[0],
@@ -1741,7 +1743,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
             const prior = st.id && ctx.store.getTask(st.id, ctx.taskSet);
             return !prior || prior.parent_id !== task.id || prior.title !== st.title;
           });
-          const created = createBoundarySubtasks(ctx, task.id, proposed);
+          const created = createBoundarySubtasks(ctx, task.id, proposed, freshTaskRow.post_rejections);
           if (proposed.length && !created.length) {
             const summary = 'Unresolved Ralph Start subtask proposal. Reconcile dependencies or limits.';
             ctx.store.updateTask(task.id, ctx.taskSet, { status: 'blocked', summary });
@@ -2152,7 +2154,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
 
     if (quitAtBoundary(ctx, 0)) return { kind: 'paused' };
     if (!readyForReview) {
-      ctx.store.updateTask(task.id, ctx.taskSet, { status: 'blocked', summary: `maxSessionsPerTask (${ctx.config.ralph.maxSessionsPerTask}) reached without completion` });
+      ctx.store.updateTask(task.id, ctx.taskSet, { status: 'blocked', summary: `maxSessionsPerTask (${capacity.sessions} available, ${capacity.held} reserved for post-review) reached without completion` });
       addEvent(ctx, { taskId: task.id, type: 'blocked', level: 'error', message: `task ${task.id} blocked: maxSessionsPerTask reached` });
       return { kind: 'blocked', summary: 'maxSessionsPerTask reached' };
     }
@@ -2259,6 +2261,8 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
           subject: task.id,
           mode: ctx.modeScope,
           gate: 'advisor_post',
+          inspection: evidence.partialPaths && !ctx.paths.pilot && !evidenceMode(ctx.config,ctx.config.advisor.authorRole,ctx)
+            ? {root:ctx.paths.root,tree:candidate.tree,paths:evidence.partialPaths} : undefined,
           cli: ctx.cli,
           env: ctx.env,
           binding: () => ({
@@ -2406,18 +2410,20 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
             blockers.length<before.blockers.length && blockers.every(id=>before.blockers.includes(id));
           const soft=ctx.config.advisor.postSoftLimit??2;
           const hard=ctx.config.advisor.maxPostRejections;
+          const nextCapacity=taskCapacity(ctx.config,rejections);
           if (
             rejections <= hard && (rejections<=soft || shrinking) &&
-            sessionCount < ctx.config.ralph.maxSessionsPerTask &&
-            subtasksCreated < ctx.config.ralph.maxSubtasksPerTask
+            sessionCount < nextCapacity.sessions &&
+            subtasksCreated < nextCapacity.subtasks
           ) {
             const rem = createBoundarySubtasks(ctx, task.id, [
               {
                 title: `Remediation (post-review ${rejections}): ${squash(post.feedback, 100)}`,
                 role: 'escalation',
               },
-            ]);
+            ],rejections);
             if (rem.length) {
+              capacity=nextCapacity;
               subtasksCreated += rem.length;
               const remediationPlan = `Advisor post-review ${post.verdict} (rejection ${rejections}) remediation feedback:\n${post.feedback}`;
               for (const id of rem) {
@@ -2438,7 +2444,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
               addEvent(ctx, {
                 taskId: task.id,
                 type: 'status',
-                message: `Advisor post-review NEEDS_CHANGES: queued remediation subtask ${rem.join(', ')}`,
+                message: `Advisor post-review NEEDS_CHANGES: queued remediation subtask ${rem.join(', ')} · ${sessionCount}/${capacity.sessions} sessions used · ${capacity.held} reserved`,
               });
               return undefined;
             }

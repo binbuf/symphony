@@ -64,6 +64,43 @@ export function verifyRefs(refs: EvidenceRef[], manifest: Observation[]) {
   }
 }
 
+export interface CandidateInspection { root:string; tree:string; paths:string[] }
+
+// Resolve only cited regular files in the immutable, non-excluded diff. Never
+// trust model-provided blob IDs or use the working copy to validate citations.
+export function candidateReferences(candidate:CandidateInspection) {
+  const {root,tree}=candidate;
+  const paths=new Set(candidate.paths);
+  const cache=new Map<string,Observation>();
+  let remaining=24*1024*1024;
+  return (refs:EvidenceRef[])=>{
+    const result:Observation[]=[];
+    for(const ref of refs){
+      if(ref.kind!=='source')continue;
+      const path=ref.path;
+      if(!paths.has(path) || ref.tree!==tree || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree) ||
+        /[:\\\0]/.test(path) || path.split('/').some(p=>!p||p==='.'||p==='..') ||
+        !ref.first || !ref.last)throw Error('Expected a changed candidate source with an exact line range');
+      let item=cache.get(path);
+      if(!item){
+        if(cache.size>=24 || !remaining)throw Error('Candidate citation budget exhausted');
+        const ls=git(root,['--literal-pathspecs','ls-tree','-z',tree,'--',path]);
+        const entry=/^100(?:644|755) blob ([a-f0-9]+)\t([^\0]+)\0$/.exec(ls.stdout);
+        if(ls.code || !entry || entry[2]!==path || entry[1]!==ref.blob)throw Error('Unknown candidate blob');
+        const read=spawnSync('git',['-C',root,'cat-file','blob',entry[1]],{
+          windowsHide:true,timeout:5000,maxBuffer:Math.min(remaining,8*1024*1024)});
+        if(read.error || read.status!==0 || read.stdout.includes(0))throw Error('Candidate text unavailable');
+        remaining-=read.stdout.length;
+        // Only the range is needed by verifyRefs. Never copy file bodies into the transcript.
+        item={ref:{kind:'source',tree,path,blob:entry[1]},text:read.stdout.toString('utf8').replace(/\n$/,'')};
+        cache.set(path,item);
+      }
+      result.push(item);
+    }
+    return result;
+  };
+}
+
 // Read a bounded set of regular blobs at an immutable revision. Never follow checkout links.
 export function sourceEvidence(root: string, tree: string, paths: string[]): Observation[] {
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree)) return [];

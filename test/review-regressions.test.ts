@@ -211,6 +211,26 @@ test('P1: approved implementation plan reaches Ralph planning and execution prom
   }
 });
 
+test('post-review unlocks one reserved repair after the last planned session and respects explicit caps',async()=>{
+  for(const reserve of [1,0]){
+    const dir=project('symphony-post-reserve-',{
+      advisor:'{enabled: true, preReview: false, postReview: true, maxPostRejections: 1, timeoutMin: 5}',
+      ralph:'{maxSubtasksPerTask: 2, maxSessionsPerTask: '+(1+reserve)+', postReviewReserve: '+reserve+'}',
+    });
+    defaultRalphFixtures(dir);
+    textFixture(dir,'T01.advisor_post.jsonl','Missing check\nVERDICT: NEEDS_CHANGES');
+    textFixture(dir,'T01.1.execution.jsonl','Fixed.\nSYMPHONY_RESULT\nstatus: done\nsummary: fixed\nEND_SYMPHONY_RESULT');
+    assert.equal(await main(['run','--foreground','--root',dir]),2);
+    const store=openStore(resolvePaths(dir));
+    try{
+      assert.equal(store.listSessions().filter(s=>s.kind==='execution').length,1+reserve);
+      assert.equal(store.getTask('T01')?.post_rejections,1+reserve);
+      assert.equal(store.getTask('T01.1')?.status,reserve?'done':undefined);
+      assert.equal(store.getTask('T01.2'),undefined);
+    }finally{store.close()}
+  }
+});
+
 test('P1: post-review remediation feedback is preserved in the remediation subtask execution prompt', async () => {
   const dir = project('symphony-remediation-', {
     advisor: '{ enabled: true, preReview: false, postReview: true, maxPostRejections: 1, timeoutMin: 5 }',
