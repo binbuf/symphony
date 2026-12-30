@@ -128,6 +128,7 @@ export interface CalibrationRule {
   approver?: string;
   manifest?: string;
   focusGoals?: string[];
+  waitFor?: string[];
 }
 
 export interface GoalsConfig {
@@ -149,6 +150,7 @@ export interface GoalsConfig {
   maxSameGapRepeats: number;
   maxNoProgressCycles: number;
   progressProbe?: string;
+  onApproachBlocked?: 'stop' | 'reassess';
   calibration?: CalibrationRule & { following?: CalibrationRule[] };
   requireReviewImpact?: boolean;
   reviewFixSoftLimit?: number;
@@ -623,6 +625,7 @@ const calibrationRule = {
   item:z.string().regex(/^[\w.:/-]{1,160}$/),
   approver:nonEmpty.optional(),
   manifest:nonEmpty.optional(),
+  waitFor:z.array(nonEmpty).min(1).optional(),
   focusGoals:z.array(nonEmpty).min(1).optional(),
 };
 const calibrationSchema = z.strictObject({
@@ -631,7 +634,17 @@ const calibrationSchema = z.strictObject({
 }).refine(rule => {
   const items=[rule.item,...(rule.following ?? []).map(r=>r.item)];
   return new Set(items).size===items.length;
-}, 'Calibration items must be unique');
+}, 'Calibration items must be unique').refine(first=>{
+  const rules=[first,...first.following??[]];
+  for(let i=0;i<rules.length;i++){
+    const peers=rules[i].waitFor??[];
+    for(const item of peers){
+      const peer=rules[++i];
+      if(!peer || peer.item!==item || peer.waitFor)return false;
+    }
+  }
+  return true;
+}, 'waitFor must list the immediately following calibration items in order without nested groups');
 
 const goalsSchema = z.strictObject({
   plannerRole: roleEnum.optional(),
@@ -652,6 +665,7 @@ const goalsSchema = z.strictObject({
   maxSameGapRepeats: nonNegInt.optional(),
   maxNoProgressCycles: nonNegInt.optional(),
   progressProbe: nonEmpty.optional(),
+  onApproachBlocked:z.enum(['stop','reassess']).optional(),
   calibration:calibrationSchema.optional(),
   requireReviewImpact:z.boolean().optional(),
   reviewFixSoftLimit: nonNegInt.optional(),
@@ -1337,7 +1351,7 @@ export function configToYaml(config: Config): string {
     `  maxReviewFixCycles: ${config.goals.maxReviewFixCycles}`,
     `  maxNoProgressCycles: ${config.goals.maxNoProgressCycles}`,
     `  maxSameGapRepeats: ${config.goals.maxSameGapRepeats}`,
-    ...(['progressProbe','calibration','requireReviewImpact','reviewFixSoftLimit','codeReview','artPass'] as const)
+    ...(['progressProbe','onApproachBlocked','calibration','requireReviewImpact','reviewFixSoftLimit','codeReview','artPass'] as const)
       .filter(k=>config.goals[k]!==undefined).map(k=>'  '+k+': '+JSON.stringify(config.goals[k])),
     `context:`,
     `  memoryBudgetChars: ${config.context.memoryBudgetChars}`,

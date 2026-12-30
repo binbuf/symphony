@@ -20,6 +20,7 @@ export interface BoundaryResponse {
   notes: BoundaryNote[];
   handoff?: string;
   pivot?: PivotProposal;
+  reassessment?: z.infer<typeof reassessment>;
   sliceComplete: boolean;
   summary?: string;
   raw: string;
@@ -44,14 +45,21 @@ const note = z.strictObject({
   category: id.default('learning'), title: id, content: id, scope_paths: ids.optional(), scopePaths: ids.optional(),
   tags: ids.optional(), importance: z.number().int().optional(),
 });
+export const reassessment = z.strictObject({
+  scope:z.enum(['approach','task']), method:id.max(500), reason:id.max(1200),
+  evidencePaths:ids.min(1).max(16), inputPaths:ids.max(16).optional(),
+  resumeCondition:id.max(800), alternateTest:id.max(800).optional(),
+});
 const boundary = z.strictObject({
   version, sliceComplete: z.boolean(), recommendedRole: executionRole.optional(),
   brief: id.optional(), slice: id.optional(), summary: id.optional(), handoff: id.optional(),
-  notes: z.array(note).default([]), subtasks: z.array(child).default([]), pivot: pivot.optional(),
+  notes: z.array(note).default([]), subtasks: z.array(child).default([]), pivot: pivot.optional(), reassessment:reassessment.optional(),
 });
 
 export function parseBoundaryResponse(text: string, opts: { parentTaskId?: string; phase?: 'start' | 'end' } = {}): BoundaryResponse {
   const parsed = boundary.parse(controlJson(text));
+  if (parsed.reassessment && (opts.phase==='start' || parsed.pivot || parsed.sliceComplete))
+    throw Error('Only an incomplete end boundary without a pivot may request reassessment');
   if (opts.phase === 'start' && (parsed.pivot || (!parsed.sliceComplete && !parsed.brief && !parsed.slice && !parsed.subtasks.length)))
     throw new Error('Start requires a brief or subtasks and cannot pivot');
   if (opts.phase === 'end' && (parsed.subtasks.length || parsed.recommendedRole))
@@ -111,6 +119,7 @@ export function buildFinishBoundaryPrompt(opts: {
   contextPack: string;
   diff: string;
   summary: string;
+  allowReassessment?:boolean;
   verifyResult: string;
   gateEvidence: string;
   pendingTasks: string[];
@@ -132,6 +141,7 @@ export function buildFinishBoundaryPrompt(opts: {
       ? 'All repository/shell tools are disabled for this session; rely only on the evidence above.'
       : 'Do not modify files.',
     'Extract durable knowledge notes and a handoff. You may append children to the current task. Otherwise propose changes only to pending tasks and keep dependencies acyclic.',
+    opts.allowReassessment ? 'Worker explicitly blocked, slice checks passed. Only for a disproven method or demonstrably unavailable input, you may include reassessment:{scope:"approach"|"task",method,reason,evidencePaths:[relative files],inputPaths:[unchanged tracked material inputs only],resumeCondition,alternateTest?} with sliceComplete:false and no pivot. Give a falsifiable resume condition. No credentials, private media, generated logs as inputs, skipped checks, fixable bugs, approval or scope changes.' : '',
     'Respond with only one strict JSON object: { notes: [{category,title,content,scope_paths,tags,importance}], handoff, sliceComplete, pivot?: {reorder?, subtasks?, dependencies?, affected_tasks?, summary, rationale} }.',
   ].filter(Boolean).join('\n\n');
 }

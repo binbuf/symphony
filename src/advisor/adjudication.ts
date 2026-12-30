@@ -101,7 +101,7 @@ export function consume(store: SymphonyStore, id?: string) {
       modeScope: saved.mode,
       category: 'adjudication',
       kind: 'decision',
-      taskId: ['pivot', 'advisor_post'].includes(String(row.gate)) ? String(row.subject) : null,
+      taskId: ['pivot', 'advisor_post', 'reassess'].includes(String(row.gate)) ? String(row.subject) : null,
       title: String(row.gate) + ' ' + event.finding_key + ' ' + event.disposition,
       content: summary + '. Recheck on changed evidence. Prior review never closes a current finding.',
       importance: 1,
@@ -150,7 +150,7 @@ export async function adjudicate(
       if (saved) throw Error('Unfinished review requires the original policy');
       return initial();
     }
-    const taskDecision = gate === 'advisor_post' || gate === 'pivot';
+    const taskDecision = gate === 'advisor_post' || gate === 'pivot' || gate === 'reassess';
     const generation = () =>
       taskDecision
         ? db.prepare('SELECT generation FROM advisor_task_epochs WHERE task_set=? AND task_id=?').get(set, subject)

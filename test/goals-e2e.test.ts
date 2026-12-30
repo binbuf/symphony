@@ -512,6 +512,76 @@ test('missing calibration evidence pauses with a repair instruction and no appro
   assert.equal(store.listGapAssessments().length,0);
 });
 
+test('a verified worker block returns to gap analysis without promoting the task',async t=>{
+  const dir=tempDir();
+  writeGoalsRepo(dir,{advisorEnabled:true,codeReviewCadence:'off',artPassCadence:'off',
+    extraConfig:'  onApproachBlocked: reassess'});
+  const paths=resolvePaths(dir),{config}=loadConfig(paths),store=openStore(paths);
+  t.after(()=>store.close());
+  writeFakeFixture(dir,'gap_1.gap_analysis.jsonl',JSON.stringify({
+    decision:'next_task',rationale:'Missing input',
+    goalStatuses:[{id:'G01',status:'unmet',remaining:'greet'},{id:'G02',status:'deferred'}],
+    gaps:[{key:'app',goalIds:['G01'],summary:'No module'}],
+    nextTask:{title:'Add greeting',gapKey:'app',goalIds:['G01'],selectionRationale:'First dependency',
+      approach:'Read a localized greeting',alternativesDeferred:'Defer polish',
+      specMarkdown:'## Goal\nImplement\n## Scope\nModule\n## Done when\nGreeting works'}}));
+  writeStandardTaskFixtures(dir,'D01');
+  writeFixtureEvents(dir,'D01.execution.jsonl',[{type:'fake_write',path:'report.txt',content:'Source empty'},
+    'SYMPHONY_RESULT\nstatus: blocked\nsummary: Source empty\nEND_SYMPHONY_RESULT']);
+  writeFakeFixture(dir,'D01.ralph_end.jsonl',JSON.stringify({sliceComplete:false,reassessment:{
+    scope:'approach',method:'Read a localized greeting',reason:'Source empty',evidencePaths:['report.txt'],resumeCondition:'Source supplied'}}));
+  writeFakeFixture(dir,'D01.advisor_post.jsonl',JSON.stringify({verdict:'APPROVED',feedback:'Verified'}));
+  writeFakeFixture(dir,'gap_2.gap_analysis.jsonl',JSON.stringify({decision:'blocked',rationale:'Source required',
+    goalStatuses:[{id:'G01',status:'blocked',evidence:'diagnostic',remaining:'input'},{id:'G02',status:'deferred'}],
+    gaps:[],lookahead:[],blockScope:'global',blockReason:'Source required',resumeInstructions:'Provide source'}));
+  store.createRun({id:'check',pid:process.pid,mode:'goals',status:'running'});
+  const result=await runGoalLoop({paths,config,store,runId:'check',taskSet:'default',log:makeSilentLogger().log});
+  assert.equal(result.status,'paused',result.reason);
+  assert.equal(result.processed,1);
+  assert.equal(store.getTask('D01')?.status,'superseded');
+  assert.equal(store.listGapAssessments().length,2);
+  assert.equal(existsSync(join(dir,'report.txt')),false);
+  assert.match(readFileSync(join(dir,'.symphony/PENDING_REVIEW.md'),'utf8'),/Source supplied/);
+});
+
+test('combined calibration records progress before peers, waits once and takes separate decisions',async t=>{
+  const dir=tempDir();
+  writeGoalsRepo(dir,{
+    goalsMd:'# Goals\n\n## Goals\n\n### G01 [must] First\nCompare A.\n### G02 [must] Second\nCompare B.\n',
+    extraConfig:'  progressProbe: node .symphony/check.cjs\n  calibration: {item: a, focusGoals: [G01], waitFor: [b], approver: lead, following: [{item: b, focusGoals: [G02], approver: other}]}'
+  });
+  const paths=resolvePaths(dir),{config}=loadConfig(paths),store=openStore(paths);
+  t.after(()=>store.close());
+  const {log}=makeSilentLogger();
+  const run=async(runId:string,verified:string[])=>{
+    writeFileSync(join(dir,'.symphony/check.cjs'),'console.log(JSON.stringify({verified:'+JSON.stringify(verified)+'}))');
+    store.createRun({id:runId,pid:process.pid,mode:'goals',status:'running'});
+    const result=await runGoalLoop({paths,config,store,runId,taskSet:'default',log});
+    store.updateRun(runId,{status:result.status});
+    assert.equal(result.status,'paused',result.reason);
+    return readFileSync(join(dir,'.symphony/PENDING_REVIEW.md'),'utf8');
+  };
+  writeFakeFixture(dir,'gap_1.gap_analysis.jsonl',JSON.stringify({decision:'blocked',rationale:'Waiting for input',
+    goalStatuses:['G01','G02'].map(id=>({id,status:'blocked',evidence:'one result available',remaining:'peer'})),
+    gaps:[],lookahead:[],blockScope:'global',blockReason:'Need input',resumeInstructions:'Provide source'}));
+  const partial=await run('one',['a']);
+  assert.doesNotMatch(partial,/approve --global/);
+  assert.deepEqual(JSON.parse(store.latestGapAssessment()!.progress_vector_json!).verifiedItems,['a']);
+  const combined=await run('both',['a','b']);
+  assert.match(combined,/approve --global calibration\/a/);
+  assert.match(combined,/approve --global calibration\/b/);
+  const approve=(item:string,approver:string)=>approveCommand(paths,'__goals_global__','calibration/'+item,{global:true,approver,config,log});
+  const lost=await run('lost',['b']);
+  assert.doesNotMatch(lost,/approve --global/);
+  assert.throws(()=>approve('b','other'),/No pending/);
+  await run('restored',['a','b']);
+  assert.throws(()=>approve('b','lead'),/Expected calibration/);
+  assert.equal(approve('b','other'),0);
+  assert.throws(()=>approve('b','other'),/already approved/);
+  assert.equal(approve('a','lead'),0);
+  assert.equal(store.listApprovals('__calibration__').length,2);
+});
+
 test('ordered calibrations require distinct pending decisions across restarts',async t=>{
   const dir=tempDir('symphony-ordered-');
   writeGoalsRepo(dir,{

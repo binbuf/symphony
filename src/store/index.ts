@@ -1226,6 +1226,7 @@ export class SymphonyStore {
 
   deleteTask(id: string, taskSet = 'default'): void {
     this.transaction(()=>{
+      this.db.prepare('DELETE FROM goal_reassessments WHERE task_set=? AND task_id=?').run(taskSet,id);
       this.db.prepare('DELETE FROM goal_handoffs WHERE task_set=? AND task_id=?').run(taskSet,id);
       this.db.prepare('DELETE FROM roadmap_imports WHERE task_set=? AND task_id=?').run(taskSet,id);
       this.db.prepare('DELETE FROM tasks WHERE task_set = ? AND id = ?').run(taskSet, id);
@@ -1755,6 +1756,7 @@ export class SymphonyStore {
   resetGoalState(taskSet = 'default'): void {
     this.transaction(() => {
       this.db.prepare("UPDATE advisor_disputes SET phase='invalid' WHERE task_set=? AND phase IN ('active','ready')").run(taskSet);
+      this.db.prepare('DELETE FROM goal_reassessments WHERE task_set = ?').run(taskSet);
       this.db.prepare('DELETE FROM review_findings WHERE task_set = ?').run(taskSet);
       this.db.prepare('DELETE FROM review_passes WHERE task_set = ?').run(taskSet);
       this.db.prepare('DELETE FROM gap_assessments WHERE task_set = ?').run(taskSet);

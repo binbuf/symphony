@@ -133,6 +133,7 @@ export interface GapValidationContext {
   knownCriteria?: Set<string>;
   satisfied?: Set<string>;
   parked?: Set<string>;
+  rejections?: Array<{goals:string[];keys:string[];approach:string;method:string;task:string}>;
   rejectedApproaches?: Map<string,string>;
   openFindingKeys?: Set<string>;
   openFindingKinds?: Map<string, 'code_review' | 'art_pass'>;
@@ -298,6 +299,12 @@ export function parseAndValidateGapResponse(
         if(!ctx.satisfied.has(id) || nt.goalIds.includes(id))errors.push('Unsatisfied or cyclic prerequisite '+id);
       }
       if(ctx.parked && actionKeys(nt).some(key=>ctx.parked!.has(key)))errors.push('Parked after repeated attempts. Choose independent work or explain the remaining waits.');
+      for(const prior of ctx.rejections??[]){
+        if(!prior.goals.some(g=>nt.goalIds.includes(g)) && !prior.keys.some(k=>actionKeys(nt).includes(k)))continue;
+        const normalize=(s:string)=>s.toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
+        if(!nt.approach || [prior.method,prior.approach].some(s=>normalize(s)===normalize(nt.approach!)))
+          errors.push('Choose a materially different test from '+prior.task+' or another eligible goal.');
+      }
       for(const key of actionKeys(nt)){
         const prior=ctx.rejectedApproaches?.get(key);
         if(prior && (!nt.approach || prior.trim().toLowerCase()===nt.approach.toLowerCase()))

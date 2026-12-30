@@ -9,8 +9,9 @@ import {digest} from '../pilot/evidence.js';
 import {formatGoalCliFlags} from './stop.js';
 
 export interface OwnerReview {
-  gate:'Calibration'|'Final approval'|'Art dispute'|'Proposal'|'Post-review'|'Review repairs'|'Milestone progress';
+  gate:'Reassessment'|'Calibration'|'Final approval'|'Art dispute'|'Proposal'|'Post-review'|'Review repairs'|'Milestone progress';
   task?:string;
+  peers?:string[];
   manifest?:string;
   detail?:string;
   tree?:string;
@@ -42,7 +43,7 @@ export function updateReviewCard(opts:RalphRunOptions,result?:RalphRunResult){
       return;
     }
     const info=result?.review;
-    if(!info || result?.status!=='paused'){
+    if(!info || (result?.status!=='paused' && !(info.gate==='Reassessment' && result?.status==='error'))){
       if(existsSync(file))unlinkSync(file);
       return;
     }
@@ -57,6 +58,7 @@ export function updateReviewCard(opts:RalphRunOptions,result?:RalphRunResult){
     for(const f of open.filter(f=>info.pass?f.review_pass_id===info.pass:(info.gate==='Review repairs'||info.gate==='Milestone progress')).slice(0,10))
       lines.push('- '+f.finding_key+' — '+squash(f.detail,350));
     lines.push('','## Evidence','');
+    for(const peer of info.peers??[])lines.push('- '+peer);
     if(info.checks)lines.push(squash(info.checks,1000));
     if(task)lines.push('Task verification '+task.verification_state+(task.verified_tree_sha?' on '+task.verified_tree_sha:''));
     if(taskId && tree){
@@ -94,7 +96,8 @@ export function updateReviewCard(opts:RalphRunOptions,result?:RalphRunResult){
     if(taskId)lines.push('symphony logs '+taskId+flags);
     lines.push('symphony goals'+flags);
     if(info.gate!=='Final approval')lines.push('symphony steer --global "YOUR DECISION AND RATIONALE" --by "YOUR NAME"'+flags);
-    if(info.gate!=='Final approval')lines.push('symphony run --mode goals'+flags+(['Proposal','Post-review'].includes(info.gate)?' --retry':''));
+    if(info.gate==='Reassessment')lines.push('symphony run --mode goals'+flags+' --retry   # only after resolving the objection');
+    else if(info.gate!=='Final approval')lines.push('symphony run --mode goals'+flags+(['Proposal','Post-review'].includes(info.gate)?' --retry':''));
     lines.push('```','','This snapshot never approves work. Verify current evidence before acting.');
     // Quote untrusted details so Markdown cannot embed external content.
     const safe=lines.map((s,i)=>i===0?s:s.replaceAll('<name>','YOUR NAME')

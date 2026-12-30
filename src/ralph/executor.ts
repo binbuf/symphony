@@ -1,3 +1,4 @@
+import {enabled as reassessmentEnabled,prepareAttempt,resumeAttempt,supersedeTree} from '../goals/reassessment.js';
 import {readHandoff,controllerContract,executionPlan} from '../goals/continuity.js';
 import {actionable,adjudicate,consume,pending,requestClaims,StaleDecision} from '../advisor/adjudication.js';
 import {pivot as pivotSchema} from './boundary.js';
@@ -167,6 +168,7 @@ export interface TaskOutcome {
   halt?: RalphHalt;
   summary?: string;
   protectedDrift?: boolean;
+  reassessed?:boolean;
   finalCommitSha?: string | null;
   commitTreeSha?: string;
   nonProtectedTreeSha?: string;
@@ -640,11 +642,12 @@ export async function finalizeTaskOutcome(
       ...(outcome.summary ? { reason: outcome.summary } : {}),...(outcome.review?{review:outcome.review}:{}) };
   }
   state.processed += 1;
+  if(outcome.kind==='pivot' && outcome.reassessed)return;
   if(outcome.kind==='pivot'){
     const why=isolateFailedWork(ctx,task);
     if(why)return haltResult(ctx,{category:'git',reason:why,taskId:task.id},3,state.processed);
     ctx.store.transaction(()=>{
-      ctx.store.updateTask(task.id,ctx.taskSet,{status:'superseded',summary:outcome.summary ?? 'Strategy rejected'});
+      supersedeTree(ctx.store,ctx.taskSet,task.id,outcome.summary ?? 'Strategy rejected');
       ctx.store.addNote({taskSet:ctx.taskSet,modeScope:'goals',taskId:task.id,runId:ctx.runId,
         category:'remediation',kind:'decision',title:'Pivot requested for '+task.id,importance:3,
         content:'Return to selection. Explain changed assumptions and reuse. Do not repeat without new evidence. '+outcome.summary});
@@ -653,7 +656,7 @@ export async function finalizeTaskOutcome(
   }
   const taskRow = ctx.store.getTask(task.id, ctx.taskSet);
   const statusLabel = outcome.kind === 'done' ? 'done' : outcome.kind === 'blocked' ? 'blocked' : 'failed';
-  if (outcome.kind !== 'done' && !outcome.protectedDrift && (ctx.config.git.checkpointMode === 'ref' || ctx.config.execution.onBlocked === 'continue')) {
+  if (outcome.kind !== 'done' && outcome.review?.gate!=='Reassessment' && !outcome.protectedDrift && (ctx.config.git.checkpointMode === 'ref' || ctx.config.execution.onBlocked === 'continue')) {
     const reason = isolateFailedWork(ctx, task);
     if (reason) return haltResult(ctx, { category: 'git', reason, taskId: task.id }, 3, state.processed);
   }
@@ -674,7 +677,7 @@ export async function finalizeTaskOutcome(
     await slackNotify(ctx, outcome.kind === 'blocked' ? 'taskBlocked' : 'taskFailed', `${task.id} — ${task.title} ${statusLabel}`, [outcome.summary ?? ''], task.id);
     state.consecutiveFailures += 1;
     if (outcome.protectedDrift || ctx.config.execution.onBlocked === 'stop') {
-      return { exitCode: 2, status: 'error', processed: state.processed, reason: outcome.summary ?? `task ${task.id} ${outcome.kind}` };
+      return { exitCode: 2, status: 'error', review:outcome.review, processed: state.processed, reason: outcome.summary ?? `task ${task.id} ${outcome.kind}` };
     }
     if (state.consecutiveFailures >= ctx.config.halt.maxConsecutiveFailures) {
       return haltResult(ctx, { category: 'consecutive_failures', reason: `${state.consecutiveFailures} consecutive task failures; last: ${task.id} ${outcome.kind}`, taskId: task.id }, 3, state.processed);
@@ -1044,7 +1047,7 @@ async function verifyAndGate(
   sessionId: string | undefined,
   baseSha: string | undefined,
   opts: { variantOverride?: string; verifyPlan?: GoalVerifyPlan; deferProfiles?: boolean; repairBudget: { remaining: number }; reserve: () => void },
-): Promise<{ ok: boolean; blocked: boolean; verifyOk: boolean; verifySummary: string; gateSummary: string; reason?: string }> {
+): Promise<{ ok: boolean; blocked: boolean; verifyOk: boolean; sliceTree?:string; verifySummary: string; gateSummary: string; reason?: string }> {
   let verifyOk = true;
   const verifySummaries: string[] = [];
 
@@ -1095,6 +1098,7 @@ async function verifyAndGate(
       ok: verifyOk,
       blocked: false,
       verifyOk: state === 'passed',
+      sliceTree: state==='passed'?tree:undefined,
       verifySummary: verifySummaries.join('; '),
       gateSummary: '',
     };
@@ -2057,6 +2061,14 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
         return { kind: 'blocked', summary: 'stall detected' };
       }
 
+      // Only the worker's own successful control message can request this.
+      // A controller-generated block or failed provider is never a disproof.
+      const allowReassessment=reassessmentEnabled(ctx) && exec.reportedStatus==='blocked' &&
+        exec.outcome.sawResult && !exec.outcome.sawError && !exec.outcome.stalled &&
+        exec.outcome.exitCode===0 && !exec.outcome.signal && !exec.outcome.spawnError &&
+        effectiveStatus==='blocked' && exec.providerResultOk && verified?.ok && verified.verifyOk &&
+        !verified.blocked && !exec.timeoutKills && sessionCount<capacity.sessions &&
+        (!ctx.config.limits.maxMinutesPerTask || Date.now()-taskStartedAt-flexWaitMs<ctx.config.limits.maxMinutesPerTask*60000);
       let producer:string|undefined;
       let finished: BoundaryResponse = { subtasks: [], notes: [], sliceComplete: false, raw: '' };
       if (ctx.config.ralph.enabled) {
@@ -2072,6 +2084,7 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
           contextPack,
           diff,
           summary: exec.summary,
+          allowReassessment,
           verifyResult: verifySummary,
           gateEvidence: gateSummary,
           pendingTasks: pendingAfter,
@@ -2100,6 +2113,28 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
           tags: note.tags ?? [],
           importance: note.importance ?? 2,
         });
+      }
+      if(allowReassessment && finished.reassessment){
+        const ceiling=checkRunCeilings(ctx,task.id);
+        if(ceiling)return {kind:'halted',halt:ceiling};
+        if(ctx.config.limits.maxCostUsdPerTask>0){
+          const spend=ctx.store.listSessions({taskSet:ctx.taskSet})
+            .filter(s=>s.task_id===task.id || s.task_id?.startsWith(task.id+'.'))
+            .reduce((n,s)=>n+Number(s.cost_usd??0),0);
+          if(spend>=ctx.config.limits.maxCostUsdPerTask)
+            return {kind:'halted',halt:{category:'budget',taskId:task.id,reason:'maxCostUsdPerTask reached before reassessment'}};
+        }
+        const receipt=verified?.sliceTree;
+        if(receipt){
+          try{
+            prepareAttempt(ctx,task.id,item.id,finished.reassessment,receipt,exec.summary,body);
+          }catch(error){
+            const summary=String(error);
+            for(const id of new Set([item.id,task.id]))ctx.store.updateTask(id,ctx.taskSet,{status:'blocked',summary});
+            return {kind:'blocked',summary,review:{gate:'Reassessment',task:task.id,detail:exec.summary}};
+          }
+          return resumeAttempt(ctx,task.id,runner);
+        }
       }
       if (finished.pivot) {
         const change = await decidePivot(ctx, task, body, finished.pivot, verified?.ok === true);

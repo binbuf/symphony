@@ -7,7 +7,7 @@ import { document, verifyRefs, candidateReferences } from '../src/advisor/eviden
 test('durable dispute slots and enabled default', () => {
   const s = openMemoryStore();
   try {
-    assert.equal(s.db.prepare('PRAGMA user_version').get()?.user_version, 19);
+    assert.equal(s.db.prepare('PRAGMA user_version').get()?.user_version, 20);
     assert.deepEqual(DEFAULTS.advisor.adjudication, { enabled: true, maxRebuttals: 1 });
     for (const table of ['advisor_disputes', 'advisor_turns', 'advisor_finding_events'])
       assert.equal(s.db.prepare('SELECT COUNT(*) n FROM ' + table).get()?.n, 0);

@@ -1,6 +1,7 @@
 import {taskCapacity} from '../config.js';
 import {updateReviewCard} from './handoff.js';
-import {calibrated,calibrationProof,requestCalibration,calibrationRules,calibrationKey,forCalibration} from './calibration.js';
+import {parkedAttempts,resumeAttempt,supersedeTree} from './reassessment.js';
+import {invalidateGroupRequest,groupProof,calibrationGroups,requestGroup,calibrated,calibrationProof,requestCalibration,calibrationRules,calibrationKey,forCalibration} from './calibration.js';
 import {existsSync} from 'node:fs';
 import {inspectCaptures,standardCaptures} from '../captures.js';
 import {itemDelta,readVerifiedItems,reviewedDelivery} from './progress.js';
@@ -684,6 +685,16 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
   const unfinished = allGoalTasks.filter((t) => !['done', 'accepted', 'superseded'].includes(t.status));
 
   for (const ut of unfinished) {
+    if(!pilot && ctx.store.db.prepare("SELECT 1 FROM goal_reassessments WHERE task_set=? AND task_id=? AND phase!='parked'").get(ctx.taskSet,ut.id)){
+      if(flags.replan || ut.planning_goals_sha256!==goalsDoc.sha256 || ut.planning_design_sha256!==manifest.sha256)
+        throw new UsageError('Resolve the pending reassessment with the original requirements before replanning '+ut.id,4);
+      const stop=await checkLoopControlsAndBudgets(ctx,budgetState,{nextTaskId:ut.id});
+      if(stop)return stop;
+      const outcome=await resumeAttempt(ctx,ut.id,makeRunner(ctx));
+      const terminal=await finalizeTaskOutcome(ctx,toDynamicTaskObject(ut),outcome,budgetState);
+      if(terminal)return terminal;
+      continue;
+    }
     const utPreProtected = parsePersistedSnapshot(ut.pre_protected_snapshot_json);
     const recoveryProtected = unionProtectedPaths(ctx.protectedPaths, utPreProtected);
 
@@ -784,7 +795,7 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
           importance: 3,
         });
       }
-      ctx.store.updateTask(ut.id, ctx.taskSet, { status: 'superseded', summary: 'superseded by --replan' });
+      supersedeTree(ctx.store,ctx.taskSet,ut.id,'superseded by --replan');
       addEvent(ctx, { taskId: ut.id, type: 'status', message: `superseded unfinished task ${ut.id} via --replan` });
       continue;
     }
@@ -995,7 +1006,38 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
       if(worktreeRevision(ctx.paths.root,ctx.exclude)?.tree!==planTree)
         throw new UsageError('Progress probe changed the candidate',4);
       const ids=readVerifiedItems(check.output);
-      for (const rule of rules) {
+      const grouped=rules.some(r=>r.waitFor);
+      if(grouped && openBlockingFindings(ctx.store,ctx.taskSet,ctx.config).length)
+        invalidateGroupRequest(ctx.store,ctx.taskSet);
+      for (const group of calibrationGroups(ctx.config)) {
+        const rule=group.find(r=>!ids.includes(r.item))??group[0];
+        if(grouped && !ids.includes(rule.item))invalidateGroupRequest(ctx.store,ctx.taskSet);
+        if(group.length>1 && group.every(r=>ids.includes(r.item))){
+          calibration=rule;
+          referenceVerified=true;
+          calibrationReady=false;
+          const c={...ctx,tree:planTree,goals:goalsDoc.sha256,design:manifest.sha256};
+          const peers=group.map(r=>r.item+' · '+(r.manifest??'verified by progress probe'));
+          try{
+            const blocked=openBlockingFindings(ctx.store,ctx.taskSet,ctx.config).length;
+            const proof=groupProof(c,group);
+            const waiting=blocked?proof.entries.filter(e=>!e.approved):requestGroup(c,group,proof);
+            if(!waiting.length){calibrationReady=true;continue;}
+            if(blocked)break;
+            const references=proof.entries.map(e=>
+              e.rule.item+' · '+(e.rule.manifest??'progress probe')+' · revision '+e.proof.revision+
+              ' · '+(e.approved?'approved':'awaiting owner'));
+            const commands=waiting.map(e=>'symphony approve --global '+calibrationKey(ctx.config,e.rule)+' --by '+JSON.stringify(e.rule.approver??'<name>')+formatGoalCliFlags(ctx));
+            const reason='Inspect the verified references together. Record each outstanding decision separately.\n'+commands.join('\n');
+            addEvent(ctx,{type:'pending_human',message:reason});
+            return {status:'paused',exitCode:0,processed:budgetState.processed,reason,review:{
+              gate:'Calibration',peers:references,checks:'All group items verified. No open blocking findings.'}};
+          }catch(error){
+            if(!(error instanceof UsageError))throw error;
+            invalidateGroupRequest(ctx.store,ctx.taskSet);
+            return {status:'paused',exitCode:0,processed:budgetState.processed,reason:error.message,review:{gate:'Calibration',peers}};
+          }
+        }
         calibration=rule;
         referenceVerified=ids.includes(rule.item);
         calibrationReady=false;
@@ -1070,6 +1112,7 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
 
     });
 
+    const rejections=pilot?[]:parkedAttempts(ctx,goalsDoc.sha256,manifest.sha256);
     const rejectedApproaches=new Map<string,string>();
     for(const t of allGoalTasksNow){
       if(!t.summary?.startsWith('Strategy rejected'))continue;
@@ -1084,6 +1127,7 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
     const gapPrompt = buildGapAnalysisPrompt({
       focus,
       continuity:'## Current evidence, prior options and attempts (controller)\n'+JSON.stringify({
+        ...(rejections.length?{rejections,guidance:'Retain unresolved requirements. Use a new task on current HEAD. Never repeat rejected methods without changed inputs. Pick another focus goal or report a global wait if no authorized alternative remains.'}:{}),
         ledger,delivery,itemChanges,calibration:calibration && {item:calibration.item,calibrationReady,
           instruction:'Establish this verified reference before scaling dependent work.'},satisfied:[...satisfied],options:JSON.parse(previousOptions),attempts:Object.fromEntries(repeats),
         parked:[...parked],recentStrategies:allGoalTasksNow.slice(-3).map(t=>{
@@ -1120,7 +1164,7 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
       runSession: runner,
       prompt: gapPrompt,
       validationCtx: {
-        focus,activeGoals,rejectedApproaches,knownCriteria:new Set(Object.keys(ledger.receipts)),satisfied,parked,
+        focus,activeGoals,rejections,rejectedApproaches,knownCriteria:new Set(Object.keys(ledger.receipts)),satisfied,parked,
         allowedVerifyProfiles: Object.keys(ctx.config.verify.profiles),
         openFindingKeys: new Set(openFindings.map((f) => f.finding_key)),
         openFindingKinds: new Map(openFindings.map((f) => [f.finding_key, f.pass_kind])),
@@ -1166,14 +1210,16 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
           ctx.store.addNote({taskSet:ctx.taskSet,modeScope:'goals',kind:'blocker',category:'blocker',title:'Restore lost evidence',
             runId:ctx.runId,sessionId:gapRes.sessionId,candidate:currentTree,content:reason,importance:3});
         }
-        if(last && (last.status!=='superseded'||last.summary?.startsWith('Strategy rejected'))){
-          progress.noProgress=result.improved?0:(previousProgress.noProgress ?? 0)+1;
+        const parkedLast=last && ctx.store.db.prepare("SELECT 1 FROM goal_reassessments WHERE task_set=? AND task_id=? AND phase='parked'").get(ctx.taskSet,last.id);
+        if(last && (last.status!=='superseded'||last.summary?.startsWith('Strategy rejected')||parkedLast)){
+          const gained=result.improved && !parkedLast;
+          progress.noProgress=gained?0:(previousProgress.noProgress ?? 0)+1;
           for(const key of previousProgress.keys ?? []){
-            if(result.improved && (((delivery || itemChanges?.added.length) && !key.startsWith('finding/')) || result.advancedGoals.some(g=>targetsGoal(key,g.id)) || ledger.added.includes(key) ||
+            if(gained && (((delivery || itemChanges?.added.length) && !key.startsWith('finding/')) || result.advancedGoals.some(g=>targetsGoal(key,g.id)) || ledger.added.includes(key) ||
               (key.startsWith('finding/') && !openFindings.some(f=>'finding/'+f.finding_key===key))))repeats.delete(key);
           }
           ctx.store.addDecision({taskSet:ctx.taskSet,taskId:last.id,sessionId:gapRes.sessionId,kind:'prediction',
-            summary:result.improved?'Observed progress':'No net progress',rationale:JSON.stringify({
+            summary:gained?'Observed progress':'No net progress',rationale:JSON.stringify({
               previous:previousProgress.keys,delivery,items:itemChanges?.added,gained:ledger.added,lost:ledger.lost,advanced:result.advancedGoals,next:decision.decision})});
         }
       }
@@ -1228,6 +1274,8 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
       const taskId = ctx.store.nextDynamicTaskId(ctx.taskSet);
       const cycleNum = tasksExecuted + 1;
       const selectionContext = [
+        ...rejections.filter(p=>p.goals.some(g=>next.goalIds.includes(g))||p.keys.some(k=>keys.includes(k))).map(p=>
+          'Advisor must reject a renamed retry. Require a materially different hypothesis or test. Retain all obligations and revalidate prior evidence. '+JSON.stringify(p)),
         `Gap Analysis rationale: ${decision.rationale}`,
         next.milestone ? JSON.stringify(next.milestone) : '',
         `Why highest-value next action: ${next.selectionRationale}`,
@@ -1304,6 +1352,11 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
       ctx.store.addDecision({ taskSet: ctx.taskSet, kind: 'gap_decision', summary: `Gap Analysis returned BLOCKED (${decision.blockScope ?? 'global'})`, rationale: squash(reason, 500) });
       addEvent(ctx, { type: 'blocked', level: 'error', message: `Goal run blocked by Gap Analysis: ${squash(reason, 300)}` });
       await slackNotify(ctx, 'taskBlocked', 'Goal run blocked', [reason]);
+      if(rejections.length || rules.some(r=>r.waitFor)){
+        return {exitCode:0,status:'paused',processed:budgetState.processed,reason,review:{gate:'Milestone progress',
+          peers:rules.map(r=>r.item+' · '+(r.manifest??'progress probe')),
+          detail:rejections.map(a=>a.task+' '+a.reason+' Resume when '+a.resume).join('\n')}};
+      }
       return { exitCode: 2, status: 'error', processed: budgetState.processed, reason };
     }
 

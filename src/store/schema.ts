@@ -626,6 +626,21 @@ CREATE TABLE proposal_turns(
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(binding,ordinal)
 );
 ` },
+  {version:20,name:'goal-reassessments',sql:`
+-- Repair unfinished descendants left behind by older goal replans.
+WITH RECURSIVE replaced(task_set,id) AS (
+  SELECT task_set,id FROM tasks WHERE mode_scope='goals' AND status='superseded'
+  UNION
+  SELECT t.task_set,t.id FROM tasks t JOIN replaced r ON r.task_set=t.task_set AND r.id=t.parent_id
+    WHERE t.mode_scope='goals'
+)
+UPDATE tasks SET status='superseded',updated_at=CURRENT_TIMESTAMP
+  WHERE (task_set,id) IN (SELECT task_set,id FROM replaced) AND status NOT IN ('done','accepted','superseded');
+CREATE TABLE goal_reassessments(
+ task_set TEXT NOT NULL, task_id TEXT NOT NULL, phase TEXT NOT NULL CHECK(phase IN ('review','isolating','parked')),
+ payload TEXT NOT NULL, PRIMARY KEY(task_set,task_id)
+);
+` },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

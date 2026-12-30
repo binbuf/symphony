@@ -112,12 +112,14 @@ goals:
   maxStopRejections: 2           # Max Advisor Stop Audit rejections before blocking
   maxConsecutiveStopAttempts: 2  # Independent cap on repeated failed GOALS_MET stop attempts with 0 tasks
   maxStopAttemptsPerRun: 6
+  # onApproachBlocked: reassess  # Standard goals only. Requires onBlocked stop and Advisor pre-review.
   # progressProbe: node tools/verified-items.js
   # calibration:
   #   item: first/reference
   #   approver: design-lead
   #   manifest: build/reference/manifest.json
   #   focusGoals: [G01]           # Require a concrete milestone plan until approval
+  #   waitFor: [second/reference] # Optional shared handoff with separate approval records
   #   following:                  # Optional additional owner decisions, in order
   #     - {item: second/reference, approver: design-lead, focusGoals: [G02]}
   # requireReviewImpact: true     # Require practical impact for new blocking findings

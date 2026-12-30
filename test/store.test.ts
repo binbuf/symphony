@@ -9,6 +9,30 @@ import { inspectTaskSet, openMemoryStore, openStore, checkSqliteCapabilities, MI
 import { resolvePaths } from '../src/paths.js';
 import { tempDir } from './helpers.js';
 
+test('v20 upgrade reconciles old superseded goal descendants without affecting roadmap work',()=>{
+  const file=join(tempDir(),'legacy.db');
+  const db=new DatabaseSync(file);
+  for(const m of MIGRATIONS.filter(m=>m.version<=19)){
+    db.exec(m.sql);
+    db.prepare('INSERT INTO schema_migrations VALUES (?,?,?)').run(m.version,m.name,'then');
+  }
+  db.exec('PRAGMA user_version=19');
+  for(const mode of ['goals','roadmap']){
+    for(const [id,parent,status] of [['a',null,'superseded'],['b','a','running'],['c','b','pending'],['d','a','done']]){
+      db.prepare("INSERT INTO tasks(id,parent_id,task_set,mode_scope,title,sort_order,status,created_at,updated_at) VALUES(?,?,?,?,'work',1,?,'t','t')")
+        .run(id,parent,mode,mode,status);
+    }
+  }
+  db.close();
+  const store=openStore(file);
+  try{
+    assert.equal(store.getTask('b','goals')?.status,'superseded');
+    assert.equal(store.getTask('c','goals')?.status,'superseded');
+    assert.equal(store.getTask('d','goals')?.status,'done');
+    assert.equal(store.getTask('b','roadmap')?.status,'running');
+  }finally{store.close();}
+});
+
 test('pilot inspection leaves a closed controller untouched and sees live WAL history', () => {
   const paths = resolvePaths(tempDir('pilot-wal-'));
   openStore(paths).close();

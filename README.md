@@ -409,6 +409,34 @@ Missing or malformed evidence pauses the run for repair. Older configuration-bou
 require a fresh approval. Final captures must still match the current candidate.
 Keep the reference available. Use a separate manifest for the evolving final candidate.
 
+### Reassess a disproven approach
+
+Standard goal runs can opt in with `goals.onApproachBlocked: reassess`.
+Keep `execution.onBlocked: stop`, Ralph, Advisor and proposal review enabled. The default
+leaves existing stop and continue policies in control. Roadmap and private workspace
+runs do not use this path. Set distinct author and advisor routes with adjudication
+enabled for one bounded rebuttal.
+
+Only an explicit worker block with passing slice checks is eligible. Ralph End may
+propose a method rejection or missing input with evidence files, unchanged tracked
+inputs and a falsifiable resume condition. Use relative regular files, up to 16 paths
+and 128 MiB per list. Keep private evidence in durable ignored storage. Checkpoints
+do not archive ignored files. The controller hashes files locally. The advisor must
+confirm the conclusion before isolation. A veto leaves the checkout in place and
+records the objection for the operator. Ordinary failed checks, unavailable tools,
+limits and safety stops never gain approval from this mechanism.
+
+After approval the controller journals the checkpoint before restoring the last safe
+baseline. It supersedes the old plan and unfinished children together. The planner
+can select another eligible task or propose a distinct method against current HEAD.
+Prior commits remain. No goal or acceptance requirement is waived. A diagnostic
+report change or unrelated commit cannot reopen a rejected method. Changed tracked
+inputs, changed requirements or fresh one-time global or goal steering can justify
+reconsideration. An empty input list gives no automatic input-based retry.
+Use `symphony status` for conditions and the pending handoff when no eligible work
+remains. Resume an interrupted transition with the original policy and checkout.
+If restoration is ambiguous, inspect the saved checkpoint before making any changes.
+
 ### Plan toward an owner decision
 
 Set `calibration.focusGoals` to a nonempty list of active goal IDs to prioritize the earliest
@@ -425,9 +453,19 @@ For several references, add `calibration.following` as an ordered list of rules 
 distinct item IDs (see the example YAML). Each rule has its own evidence and optional
 approver. Keep earlier evidence in the probe. Follow the item-specific command on the
 pending review card, e.g. `symphony approve --global calibration/first/reference --by design-lead`.
-Only the first outstanding reference is eligible. Resume with `symphony run --mode goals`
+By default only the first outstanding reference is eligible. Resume with `symphony run --mode goals`
 without a one-task cap for continuous work through bounded repairs. Explicit task, cycle
 and operator limits still apply. A milestone records an operator decision, never a release.
+
+To review related references in one sitting, put `waitFor: [second/reference]`
+on the first rule and list the peer immediately after it in `following`. Multiple
+peers must appear in the listed order. Groups cannot overlap or nest. Have the probe
+report every verified ID independently, even before the others are ready. The first
+missing rule sets the focus. When all are verified and blocking findings are clear,
+one card lists the evidence and a separate approval command for each outstanding
+decision. Run each applicable command before resuming. Losing a peer on a later
+probe retires the outstanding group request. Existing valid individual decisions
+remain attached to their references.
 
 Set `goals.requireReviewImpact: true` to require an `impact` description (12–1000 characters)
 for each new blocking code or art finding and each blocking Advisor post-review finding.
@@ -572,7 +610,7 @@ Use `npm run evaluate --silent -- replay` in this source checkout for the frozen
 pruned by `limits.streamRetentionDays` / `limits.maxStreamRows`; milestone events are retained.
 `PRAGMA wal_checkpoint(TRUNCATE)` runs on clean daemon exit.
 
-SQLite schema version 19 groups records by purpose. Version 19 adds finding classifications and the proposal_turns journal. Back up a stopped installation before downgrading.
+SQLite schema version 20 adds the goal_reassessments journal and retires unfinished descendants of superseded goal tasks. Version 19 added finding classifications and the proposal_turns journal. Back up a stopped installation before downgrading.
 
 - Execution uses `runs`, `tasks`, `task_dependencies`, `sessions`, `events`, `control_queue`, and `roadmap_imports`.
 - Planning and memory use `goal_set_state`, `goals`, `gap_assessments`, `goal_handoffs`, `knowledge_notes`, `decisions`, and `steering`.

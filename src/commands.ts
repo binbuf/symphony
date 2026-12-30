@@ -1,5 +1,5 @@
 import {pendingReview} from './goals/handoff.js';
-import {approveCalibration,calibrationRules,calibrationKey,forCalibration} from './goals/calibration.js';
+import {approveItem,calibrationRules,calibrationKey} from './goals/calibration.js';
 import {standardCaptures} from './captures.js';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { progressView,progressMarkdown,progressSummary } from './progress.js';
@@ -199,7 +199,9 @@ export function statusCommand(paths: Paths, config: Config, log: Logger, json: b
     const latest=store.db.prepare('SELECT id FROM runs WHERE task_set=? ORDER BY started_at DESC,rowid DESC LIMIT 1').get(taskSet);
     const run=latest?store.getRun(String(latest.id)):undefined;
     const displayMode = detectDisplayMode(paths, config, opts.cli, activeSet, run?.mode);
-    const review=run?.status==='paused'?pendingReview(paths,taskSet,run.id):undefined;
+    const review=run && (run.status==='paused'||run.status==='error')?pendingReview(paths,taskSet,run.id):undefined;
+    const reassessments=displayMode==='goals'?store.db.prepare('SELECT task_id,phase,payload FROM goal_reassessments WHERE task_set=?').all(taskSet)
+      .map(r=>({task:String(r.task_id),phase:r.phase,resume:String(JSON.parse(String(r.payload)).proposal.resumeCondition)})):[];
     const rows = store.displayTasks(taskSet,displayMode);
     const byId = new Map(rows.map((r) => [r.id, r]));
     const sessions = store.listSessions({ taskSet });
@@ -219,7 +221,7 @@ export function statusCommand(paths: Paths, config: Config, log: Logger, json: b
     const goalState = displayMode === 'goals' ? store.getGoalSetState(taskSet) : undefined;
     return {
       run,
-      displayMode,review,progress:progressView(store,taskSet,displayMode,{paths,config}),
+      displayMode,review,reassessments,progress:progressView(store,taskSet,displayMode,{paths,config}),
       rows,
       byId,
       roleCosts: Object.fromEntries(roleCosts),
@@ -234,6 +236,7 @@ export function statusCommand(paths: Paths, config: Config, log: Logger, json: b
     };
   });
 
+  if(!json)for(const entry of data.reassessments)log.plain(entry.task+' reassessment '+entry.phase+' · '+entry.resume);
   if(data.review && !json)log.plain('Pending review · '+data.review.title+' · '+data.review.file);
   if(opts.markdown){log.plain(progressMarkdown(data.progress));return 0;}
   if(!json)log.plain(progressSummary(data.progress));
@@ -249,6 +252,7 @@ export function statusCommand(paths: Paths, config: Config, log: Logger, json: b
         set: activeSet ?? null,
         run: data.run ?? null,progress:data.progress,
         pendingReview:data.review??null,
+        ...(data.reassessments.length?{reassessments:data.reassessments}:{}),
         goalState: data.goalState ?? null,
         goals: data.goals,
         latestAssessment: data.latestAssessment ?? null,
@@ -583,7 +587,7 @@ export function approveCommand(
         const exclude=acceptanceExcludes(paths,resolveEffectiveProtectedPaths(paths,cfg,store,taskSet,parsed));
         const tree=worktreeRevision(paths.root,exclude)?.tree;
         if(!tree)throw new UsageError('Missing calibration revision',4);
-        approveCalibration({store,taskSet,paths,tree,config:forCalibration(cfg,rule),goals:parsed.sha256,design:designManifest.sha256},
+        approveItem({store,taskSet,paths,tree,config:cfg,goals:parsed.sha256,design:designManifest.sha256},rule,
           opts.approver?.trim()??'',opts.note);
         log.info('Calibration recorded. Resume with symphony run'+resumeSuffix);
         return 0;
