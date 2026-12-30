@@ -635,7 +635,9 @@ export async function finalizeTaskOutcome(
   state: LoopBudgetState,
 ): Promise<RalphRunResult | undefined> {
   if (outcome.kind === 'halted') {
-    return haltResult(ctx, outcome.halt!, 3, state.processed);
+    const result=haltResult(ctx, outcome.halt!, 3, state.processed);
+    if(outcome.review)result.review=outcome.review;
+    return result;
   }
   if (outcome.kind === 'paused') {
     return { exitCode: 0, status: ctx.control.forceStopRequested ? 'stopped' : 'paused', processed: state.processed,
@@ -676,7 +678,7 @@ export async function finalizeTaskOutcome(
     }
     await slackNotify(ctx, outcome.kind === 'blocked' ? 'taskBlocked' : 'taskFailed', `${task.id} — ${task.title} ${statusLabel}`, [outcome.summary ?? ''], task.id);
     state.consecutiveFailures += 1;
-    if (outcome.protectedDrift || ctx.config.execution.onBlocked === 'stop') {
+    if (outcome.review?.gate==='Reassessment' || outcome.protectedDrift || ctx.config.execution.onBlocked === 'stop') {
       return { exitCode: 2, status: 'error', review:outcome.review, processed: state.processed, reason: outcome.summary ?? `task ${task.id} ${outcome.kind}` };
     }
     if (state.consecutiveFailures >= ctx.config.halt.maxConsecutiveFailures) {

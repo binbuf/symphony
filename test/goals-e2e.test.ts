@@ -544,11 +544,87 @@ test('a verified worker block returns to gap analysis without promoting the task
   assert.match(readFileSync(join(dir,'.symphony/PENDING_REVIEW.md'),'utf8'),/Source supplied/);
 });
 
+for(const phase of ['review','isolating'] as const){
+  test('pending reassessment '+phase+' survives daemon recovery and explicit replan preserves operator edits',async t=>{
+    const dir=tempDir();
+    writeGoalsRepo(dir,{checkpointMode:'ref',extraConfig:'  onApproachBlocked: reassess'});
+    const paths=resolvePaths(dir),{config}=loadConfig(paths),store=openStore(paths);
+    t.after(()=>store.close());
+    const doc=loadGoalsDoc(paths.goals),design=buildDesignManifest(paths,config,doc).sha256;
+    const protectedPaths=resolveProtectedPaths(paths,config,doc);
+    const branch=gitOut(dir,['branch','--show-current']),head=gitOut(dir,['rev-parse','HEAD']);
+    const before=createCheckpoint(dir,'D01','pre',{preserveHeadFor:protectedPaths,captureIndex:true})!;
+    store.upsertTask({id:'D01',title:'Interrupted',modeScope:'goals',goalIds:['G01'],status:'running',
+      branch,preTaskRef:before.ref,preProtectedSnapshotJson:JSON.stringify(snapshotProtectedDocs(dir,protectedPaths)),
+      planningGoalsSha256:doc.sha256,planningDesignSha256:design});
+    store.upsertTask({id:'D01.1',title:'Next',parentId:'D01',modeScope:'goals',status:'pending'});
+    const file=join(dir,'partial.txt');
+    writeFileSync(file,'worker');
+    const saved=phase==='isolating'?createCheckpoint(dir,'D01','failed-reassess',{preserveHeadFor:protectedPaths,captureIndex:true})!:undefined;
+    store.db.prepare("INSERT INTO goal_reassessments VALUES('default','D01',?,?)").run(phase,JSON.stringify({
+      task:'D01',goals:doc.sha256,design,branch,head,before:before.ref,target:before.tree,saved}));
+    store.db.exec(`INSERT INTO advisor_disputes(id,task_set,gate,subject,binding,original,phase,rebuttals)
+      VALUES('challenge','default','reassess','D01','old','{}','active',1),
+            ('independent','default','reassess','D99','other','{}','ready',1)`);
+    store.createRun({id:'dead',mode:'goals',pid:999999,status:'running',currentTaskId:'D01'});
+    const recovered=await reconcileOrphans(store,paths,config,undefined,'dead');
+    assert.equal(recovered.worktreesRecovered,0);
+    assert.equal(readFileSync(file,'utf8'),'worker');
+    const goals=readFileSync(paths.goals,'utf8')+'\nUpdated requirement.\n';
+    writeFileSync(paths.goals,goals);
+    writeFileSync(join(dir,'docs/design/arch.md'),'# Staged\n');
+    writeFileSync(file,'operator staged');
+    gitOut(dir,['add','docs/design/arch.md','partial.txt']);
+    writeFileSync(file,'operator working');
+    const run=async(runId:string,replan=false)=>{
+      store.createRun({id:runId,pid:process.pid,mode:'goals',status:'running'});
+      const result=await runGoalLoop({store,paths,config,runId,taskSet:'default',flags:{replan},log:makeSilentLogger().log});
+      store.updateRun(runId,{status:result.status});
+      return result;
+    };
+    config.execution.onBlocked='continue';
+    assert.equal((await run('resume')).exitCode,2);
+    const card=()=>readFileSync(join(dir,'.symphony/PENDING_REVIEW.md'),'utf8');
+    assert.match(card(),/Requirements changed/);
+    assert.match(card(),/symphony run --mode goals.*--replan/);
+    assert.doesNotMatch(card(),/--retry/);
+    if(saved){
+      assert.ok(card().includes(saved.ref));
+      gitOut(dir,['update-ref',saved.ref,head,saved.sha]);
+      assert.equal((await run('unsafe',true)).exitCode,2);
+      assert.match(card(),/changed isolation checkpoint/);
+      assert.ok(card().includes(saved.sha));
+      gitOut(dir,['update-ref',saved.ref,saved.sha,head]);
+    }
+    assert.equal(readFileSync(file,'utf8'),'operator working');
+    assert.equal(store.getTask('D01')?.status,'running');
+    assert.equal(store.db.prepare('SELECT phase FROM goal_reassessments').get()?.phase,phase);
+    config.goals.progressProbe='node .symphony/probe.cjs';
+    config.goals.calibration={item:'next'};
+    writeFileSync(join(dir,'.symphony/probe.cjs'),'console.log(JSON.stringify({verified:["next"]}))');
+    const result=await run('replan',true);
+    assert.equal(result.status,'paused',result.reason);
+    assert.match(card(),/Calibration required for next .*approve --global calibration --by/);
+    assert.equal(store.db.prepare('SELECT COUNT(*) n FROM goal_reassessments').get()?.n,0);
+    assert.equal(store.db.prepare("SELECT phase FROM advisor_disputes WHERE id='challenge'").get()?.phase,'invalid');
+    assert.equal(store.db.prepare("SELECT phase FROM advisor_disputes WHERE id='independent'").get()?.phase,'ready');
+    for(const id of ['D01','D01.1'])assert.equal(store.getTask(id)?.status,'superseded');
+    assert.equal(readFileSync(paths.goals,'utf8'),goals);
+    assert.equal(gitOut(dir,['show',':docs/design/arch.md']),'# Staged');
+    assert.equal(existsSync(file),false);
+    const ref=gitOut(dir,['for-each-ref','--format=%(refname)','refs/symphony/checkpoints/D01/replan-*']);
+    assert.equal(gitOut(dir,['show',ref+':partial.txt']),'operator working');
+    assert.equal(gitOut(dir,['show',ref.replace('/checkpoints/','/indexes/')+':partial.txt']),'operator staged');
+    if(saved)assert.equal(gitOut(dir,['show',saved.ref+':partial.txt']),'worker');
+    assert.equal(gitOut(dir,['rev-parse','HEAD']),head);
+  });
+}
+
 test('combined calibration records progress before peers, waits once and takes separate decisions',async t=>{
   const dir=tempDir();
   writeGoalsRepo(dir,{
     goalsMd:'# Goals\n\n## Goals\n\n### G01 [must] First\nCompare A.\n### G02 [must] Second\nCompare B.\n',
-    extraConfig:'  progressProbe: node .symphony/check.cjs\n  calibration: {item: a, focusGoals: [G01], waitFor: [b], approver: lead, following: [{item: b, focusGoals: [G02], approver: other}]}'
+    extraConfig:'  progressProbe: node .symphony/check.cjs\n  calibration: {item: a, focusGoals: [G01], waitFor: [b], approver: lead, following: [{item: b, focusGoals: [G02], approver: other}, {item: later}]}'
   });
   const paths=resolvePaths(dir),{config}=loadConfig(paths),store=openStore(paths);
   t.after(()=>store.close());
@@ -565,7 +641,9 @@ test('combined calibration records progress before peers, waits once and takes s
     goalStatuses:['G01','G02'].map(id=>({id,status:'blocked',evidence:'one result available',remaining:'peer'})),
     gaps:[],lookahead:[],blockScope:'global',blockReason:'Need input',resumeInstructions:'Provide source'}));
   const partial=await run('one',['a']);
-  assert.doesNotMatch(partial,/approve --global/);
+  assert.doesNotMatch(partial,/approve --global|later/);
+  assert.match(partial,/a · verified/);
+  assert.match(partial,/b · unverified/);
   assert.deepEqual(JSON.parse(store.latestGapAssessment()!.progress_vector_json!).verifiedItems,['a']);
   const combined=await run('both',['a','b']);
   assert.match(combined,/approve --global calibration\/a/);
@@ -578,6 +656,8 @@ test('combined calibration records progress before peers, waits once and takes s
   assert.throws(()=>approve('b','lead'),/Expected calibration/);
   assert.equal(approve('b','other'),0);
   assert.throws(()=>approve('b','other'),/already approved/);
+  assert.match(await run('partly-approved',['b']),/b · approved/);
+  await run('restored-again',['a','b']);
   assert.equal(approve('a','lead'),0);
   assert.equal(store.listApprovals('__calibration__').length,2);
 });

@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {existsSync,readFileSync,writeFileSync} from 'node:fs';
+import {existsSync,readFileSync,unlinkSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {gitRepo,tempDir} from './helpers.js';
 import {DEFAULTS,loadConfig} from '../src/config.js';
@@ -110,12 +110,27 @@ test('isolation survives interruption on both sides of restore and remembers the
 
 test('changed checkout after review cannot be restored over operator work',async t=>{
   const {ctx,store,root,start}=fixture();t.after(()=>store.close());start();
-  await assert.rejects(resumeAttempt(ctx,'D01',async()=>{
+  const outcome=await resumeAttempt(ctx,'D01',async()=>{
     writeFileSync(join(root,'partial.txt'),'operator change');
     return {ok:true,text:JSON.stringify({verdict:'APPROVED',feedback:'fine'})};
-  }),/changed/i);
+  });
+  assert.equal(outcome.kind,'blocked');
+  assert.match(outcome.summary!,/changed/i);
+  assert.ok(outcome.review?.replan);
+  assert.equal(store.db.prepare('SELECT phase FROM goal_reassessments').get()?.phase,'review');
   assert.equal(readFileSync(join(root,'partial.txt'),'utf8'),'operator change');
   assert.equal(parkedAttempts(ctx,'g','d').length,0);
+});
+
+test('policy and missing evidence guards preserve pending review for explicit recovery',async t=>{
+  const {ctx,store,root,start}=fixture();t.after(()=>store.close());start();
+  const resume=()=>resumeAttempt(ctx,'D01',async()=>{throw Error('should not dispatch');});
+  ctx.config.execution.onBlocked='continue';
+  assert.match((await resume()).summary!,/policy changed/);
+  ctx.config.execution.onBlocked='stop';
+  unlinkSync(join(root,'report.txt'));
+  assert.equal((await resume()).review?.replan,true);
+  assert.equal(store.db.prepare('SELECT phase FROM goal_reassessments').get()?.phase,'review');
 });
 
 test('advisor veto after a single disputed turn keeps all work in place',async t=>{

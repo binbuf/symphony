@@ -5,14 +5,14 @@ import type {BoundaryResponse} from '../ralph/boundary.js';
 import type {SharedRunCtx, TaskOutcome} from '../ralph/executor.js';
 import type {AdvisorSessionRunner} from '../advisor/index.js';
 import type {SymphonyStore} from '../store/index.js';
-import {adjudicate, actionable, consume, requestClaims} from '../advisor/adjudication.js';
+import {adjudicate, actionable, consume, requestClaims, StaleDecision} from '../advisor/adjudication.js';
 import {document} from '../advisor/evidence.js';
 import {controlJson,runControl, verdictOf} from '../control-response.js';
 import {git, currentBranch, headSha, createCheckpoint, restoreCheckpoint, checkpointPrefix,
   commitTreeRevision, worktreeRevision, snapshotProtectedDocs, diffProtectedSnapshots, type GitCheckpoint} from '../git.js';
 import {parsePersistedSnapshot, unionProtectedPaths} from './design.js';
 import {readHandoff, planningPolicy} from './continuity.js';
-import {actionKeys} from './gap.js';
+import {actionKeys,methodKey} from './gap.js';
 import {canonical} from './contract.js';
 
 type Proposal=NonNullable<BoundaryResponse['reassessment']>;
@@ -24,8 +24,10 @@ interface Attempt {
   head:string; branch:string; before:string; target:string; index:string; saved?:GitCheckpoint;
 }
 
+export class ReassessmentHeld extends Error {}
+
 function requireState(value:unknown, why:string):asserts value {
-  if(!value)throw new Error('Reassessment held. '+why);
+  if(!value)throw new ReassessmentHeld('Reassessment held. '+why);
 }
 
 export function hashes(root:string, paths:string[], input=false):Files {
@@ -99,11 +101,11 @@ function inspect(ctx:SharedRunCtx,a:Attempt){
 }
 
 function fresh(ctx:SharedRunCtx,a:Attempt){
-  const {tree}=inspect(ctx,a),root=ctx.paths.root;
+  const checked=inspect(ctx,a),root=ctx.paths.root;
   requireState(worktreeRevision(root,ctx.exclude)?.tree===a.verified && git(root,['write-tree']).stdout===a.index &&
     canonical(hashes(root,a.proposal.evidencePaths))===canonical(a.evidence) &&
     canonical(hashes(root,a.proposal.inputPaths??[],true))===canonical(a.inputs),'Verified inputs changed');
-  return tree;
+  return checked;
 }
 
 export function prepareAttempt(ctx:SharedRunCtx,task:string,child:string,proposal:Proposal,verified:string,summary:string,spec:string){
@@ -124,21 +126,60 @@ export function prepareAttempt(ctx:SharedRunCtx,task:string,child:string,proposa
     index:git(root,['write-tree']).stdout,inputs:hashes(root,proposal.inputPaths??[],true),evidence:hashes(root,proposal.evidencePaths)};
   const duplicate=parkedAttempts(ctx,a.goals,a.design).find(old=>
     old.goals.some(g=>a.goalsAffected.includes(g)) &&
-    old.method.trim().toLowerCase()===proposal.method.trim().toLowerCase());
+    methodKey(old.method)===methodKey(proposal.method));
   requireState(!duplicate,'Method already parked by '+duplicate?.task);
   requireState(a.index && a.target && a.head && a.policy===h.basis.policy,'Missing or stale checkout');
   fresh(ctx,a);
   store.db.prepare("INSERT INTO goal_reassessments VALUES(?,?,'review',?)").run(set,task,JSON.stringify(a));
 }
 
+function verifiedCheckpoint(root:string,a:Attempt){
+  const saved=a.saved;
+  requireState(saved && saved.ref.startsWith(checkpointPrefix(a.task)) &&
+    git(root,['rev-parse','--verify',saved.ref]).stdout===saved.sha &&
+    git(root,['rev-parse','--verify',saved.sha+'^{tree}']).stdout===saved.tree,'Lost or changed isolation checkpoint');
+  return saved;
+}
+
+export function pendingAttempt(store:SymphonyStore,set:string,task:string){
+  const row=store.db.prepare("SELECT phase,payload FROM goal_reassessments WHERE task_set=? AND task_id=? AND phase!='parked'").get(set,task);
+  if(row)return {phase:String(row.phase),attempt:JSON.parse(String(row.payload)) as Attempt};
+}
+
+type Pending=NonNullable<ReturnType<typeof pendingAttempt>>;
+
+export function checkReplan(ctx:SharedRunCtx,task:string,pending:Pending){
+  const {attempt:a,phase}=pending,root=ctx.paths.root;
+  const row=ctx.store.getTask(task,ctx.taskSet);
+  requireState(a.task===task && row?.pre_task_ref===a.before && a.before.startsWith(checkpointPrefix(task)) &&
+    row.branch===a.branch && currentBranch(root)===a.branch &&
+    git(root,['rev-parse','--verify',a.before+'^{tree}']).stdout===a.target &&
+    git(root,['rev-parse','--verify',a.before+'^']).stdout===a.head,'Check the original branch and baseline '+a.before);
+  if(phase==='isolating')verifiedCheckpoint(root,a);
+}
+
+export function retireAttempt(store:SymphonyStore,set:string,task:string,phase:string){
+  requireState(store.db.prepare("DELETE FROM goal_reassessments WHERE task_set=? AND task_id=? AND phase=? AND phase!='parked'")
+    .run(set,task,phase).changes,'Pending reassessment changed');
+  store.db.prepare(`UPDATE advisor_disputes SET phase='invalid',updated_at=CURRENT_TIMESTAMP
+    WHERE task_set=? AND gate='reassess' AND subject=? AND phase IN ('active','ready')`).run(set,task);
+}
+
+export function recoveryReview(task:string,{attempt:a,phase}:Pending){
+  const saved=a.saved;
+  return {gate:'Reassessment' as const,task,replan:true,detail:[
+    'Pending '+phase+' on branch '+a.branch+'. Baseline '+a.before+'.',
+    ...(saved?['Inspect git show --stat '+saved.ref+'. Verify the ref points to '+saved.sha+' before replanning.']:[]),
+    'Restore the original inputs and resume, or explicitly replan to retire this review. Replanning checkpoints dirty code and preserves protected documents.'
+  ].join(' ')};
+}
+
 // Checkpoint creation does not change the checkout. Record its immutable identity
 // before restoring anything. Both sides of the restore are valid restart points.
 function finishIsolation(ctx:SharedRunCtx,a:Attempt){
   const {store,taskSet:set,paths:{root}}=ctx;
-  const saved=a.saved;
+  const saved=verifiedCheckpoint(root,a);
   const {tree,skipPaths,snap}=inspect(ctx,a);
-  requireState(saved && saved.ref.startsWith(checkpointPrefix(a.task)) && git(root,['rev-parse',saved.ref]).stdout===saved.sha &&
-    git(root,['rev-parse',saved.sha+'^{tree}']).stdout===saved.tree,'Lost isolation checkpoint');
   const index=git(root,['write-tree']).stdout;
   const baseIndex=git(root,['rev-parse',a.before.replace('/checkpoints/','/indexes/')+'^{tree}']);
   requireState(baseIndex.code===0 && (index===a.index || index===baseIndex.stdout),'Unexpected index changes');
@@ -160,15 +201,29 @@ function finishIsolation(ctx:SharedRunCtx,a:Attempt){
   ctx.log.info(a.task+' parked · '+a.proposal.reason+' · checkpoint '+saved.ref+' · returning to goal planning');
 }
 
-export async function resumeAttempt(ctx:SharedRunCtx,task:string,run:AdvisorSessionRunner):Promise<TaskOutcome>{
+export async function resumeAttempt(ctx:SharedRunCtx,task:string,run:AdvisorSessionRunner,
+  requirements?:{goals:string;design:string}):Promise<TaskOutcome>{
+  const pending=pendingAttempt(ctx.store,ctx.taskSet,task);
+  requireState(pending,'Missing reassessment');
+  try{
+    const a=pending.attempt;
+    requireState(!requirements || (requirements.goals===a.goals && requirements.design===a.design),'Requirements changed');
+    return await advanceAttempt(ctx,task,run,pending);
+  }catch(error){
+    // A restore may have started in this call. Read the durable phase again.
+    if(!(error instanceof ReassessmentHeld || error instanceof StaleDecision ||
+      (error instanceof Error && 'syscall' in error)))throw error;
+    return {kind:'blocked',summary:String(error),review:recoveryReview(task,pendingAttempt(ctx.store,ctx.taskSet,task)??pending)};
+  }
+}
+
+async function advanceAttempt(ctx:SharedRunCtx,task:string,run:AdvisorSessionRunner,pending:Pending):Promise<TaskOutcome>{
   const {store,taskSet:set,config,paths:{root}}=ctx;
-  const row=store.db.prepare("SELECT * FROM goal_reassessments WHERE task_set=? AND task_id=? AND phase!='parked'").get(set,task);
-  requireState(row,'Missing reassessment');
-  const a=JSON.parse(String(row.payload)) as Attempt;
-  if(row.phase==='review'){
+  const {attempt:a,phase}=pending;
+  if(phase==='review'){
     ctx.control.poll?.();
     if(ctx.control.pauseRequested||ctx.signal?.aborted)return {kind:'paused'};
-    const tree=fresh(ctx,a);
+    const {tree}=fresh(ctx,a);
     const facts=JSON.stringify({proposal:a.proposal,worker:a.summary,evidence:a.evidence,inputs:a.inputs});
     const request={kind:'advisor_post' as const,taskId:task,role:config.advisor.advisorRole,timeoutMin:config.advisor.timeoutMin,
       prompt:['Read-only reassessment. Inspect only authorized local evidence. Reject unless the cited files prove a negative prediction or unavailable input, not a bug, incomplete verification or relaxed requirement. Check the tracked inputs are material, not generated reports. Require a concrete method and falsifiable resume condition. Never approve a goal here.',
@@ -182,13 +237,14 @@ export async function resumeAttempt(ctx:SharedRunCtx,task:string,run:AdvisorSess
       return undefined;
     };
     const res=await adjudicate({store,set,config,mode:'goals',gate:'reassess',subject:task,cli:ctx.cli,env:ctx.env,
-      binding:()=>({attempt:a,tree,goal:ctx.goal}),current:()=>fresh(ctx,a)===tree,
+      binding:()=>({attempt:a,tree,goal:ctx.goal}),current:()=>fresh(ctx,a).tree===tree,
       manifest:()=>[document('task',a.spec),document('evidence',facts)],
       validate:check,claims:t=>actionable(t,['NEEDS_CHANGES'])},run,request,()=>runControl(run,request,check));
-    if(!res.ok)return {kind:'halted',halt:{category:res.haltCategory??'advisor_unavailable',
+    if(!res.ok)return {kind:'halted',review:recoveryReview(task,pending),halt:{category:res.haltCategory??'advisor_unavailable',
       taskId:task,reason:res.error??'Reassessment confirmation unavailable'}};
     const verdict=verdictOf(res.text,['APPROVED','NEEDS_CHANGES'])!;
-    requireState(fresh(ctx,a)===tree,'Advisor inputs changed');
+    const {tree:confirmed,skipPaths}=fresh(ctx,a);
+    requireState(confirmed===tree,'Advisor inputs changed');
     if(verdict.verdict!=='APPROVED'){
       const summary='Reassessment rejected. '+(verdict.feedback || verdict.findings?.map(f=>f.reason).join(' '));
       store.transaction(()=>{
@@ -200,7 +256,7 @@ export async function resumeAttempt(ctx:SharedRunCtx,task:string,run:AdvisorSess
     }
     ctx.control.poll?.();
     if(ctx.control.pauseRequested||ctx.signal?.aborted)return {kind:'paused'};
-    const saved=createCheckpoint(root,task,'failed-reassess',{preserveHeadFor:ctx.protectedPaths,captureIndex:true});
+    const saved=createCheckpoint(root,task,'failed-reassess',{preserveHeadFor:skipPaths,captureIndex:true});
     requireState(saved && saved.tree===tree,'Unable to checkpoint verified work');
     store.transaction(()=>{
       res.revalidate?.();consume(store,res.decision);

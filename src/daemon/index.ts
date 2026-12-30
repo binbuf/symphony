@@ -154,6 +154,11 @@ export async function reconcileOrphans(
       if (paths.pilot && !t.parent_id && !t.pre_task_ref?.startsWith(checkpointPrefix(id, paths.pilot.row.id))) {
         throw new UsageError('Missing or foreign pilot checkpoint for ' + id);
       }
+      // The goal loop owns both sides of a journaled restore. A generic
+      // crash rollback here could destroy the frozen evidence before review.
+      if (!paths.pilot && run.mode==='goals' && store.db.prepare(
+        "SELECT 1 FROM goal_reassessments WHERE task_set=? AND task_id=? AND phase!='parked'"
+      ).get(run.task_set,t.parent_id??id)) continue;
       // Read-only pivot review has no writable session to roll back. Preserve its frozen candidate.
       const pendingPivot=store.db.prepare("SELECT 1 FROM advisor_disputes WHERE task_set=? AND gate='pivot' AND subject=? AND phase IN ('active','ready')").get(run.task_set,t.parent_id??id);
       if(pendingPivot){

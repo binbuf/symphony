@@ -301,8 +301,7 @@ export function parseAndValidateGapResponse(
       if(ctx.parked && actionKeys(nt).some(key=>ctx.parked!.has(key)))errors.push('Parked after repeated attempts. Choose independent work or explain the remaining waits.');
       for(const prior of ctx.rejections??[]){
         if(!prior.goals.some(g=>nt.goalIds.includes(g)) && !prior.keys.some(k=>actionKeys(nt).includes(k)))continue;
-        const normalize=(s:string)=>s.toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
-        if(!nt.approach || [prior.method,prior.approach].some(s=>normalize(s)===normalize(nt.approach!)))
+        if(!nt.approach || [prior.method,prior.approach].some(s=>methodKey(s)===methodKey(nt.approach!)))
           errors.push('Choose a materially different test from '+prior.task+' or another eligible goal.');
       }
       for(const key of actionKeys(nt)){
@@ -435,6 +434,10 @@ export function parseAndValidateGapResponse(
   }
   if (errors.length) return { ok: false, errors };
   return { ok: true, value: data };
+}
+
+export function methodKey(method:string){
+  return method.toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
 }
 
 export function actionKeys(nt:SynthesizedNextTask){

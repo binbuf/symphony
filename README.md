@@ -434,8 +434,13 @@ report change or unrelated commit cannot reopen a rejected method. Changed track
 inputs, changed requirements or fresh one-time global or goal steering can justify
 reconsideration. An empty input list gives no automatic input-based retry.
 Use `symphony status` for conditions and the pending handoff when no eligible work
-remains. Resume an interrupted transition with the original policy and checkout.
-If restoration is ambiguous, inspect the saved checkpoint before making any changes.
+remains. Interrupted reviews and restores keep their journal entry. For changed
+inputs, inspect the branch and checkpoint listed in the pending review card.
+Resume with the original inputs or use `symphony run --mode goals --replan` to
+abandon the pending review and supersede its unfinished tasks. This saves dirty
+code and staged content in separate Git refs, preserves protected planning edits
+and invalidates the related dispute. After isolation starts, the recorded checkpoint
+must still match before replanning. Keep the original ref for inspection.
 
 ### Plan toward an owner decision
 

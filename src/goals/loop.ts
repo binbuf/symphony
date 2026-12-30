@@ -1,6 +1,7 @@
 import {taskCapacity} from '../config.js';
 import {updateReviewCard} from './handoff.js';
-import {parkedAttempts,resumeAttempt,supersedeTree} from './reassessment.js';
+import {checkReplan,parkedAttempts,pendingAttempt,ReassessmentHeld,recoveryReview,
+  resumeAttempt,retireAttempt,supersedeTree} from './reassessment.js';
 import {invalidateGroupRequest,groupProof,calibrationGroups,requestGroup,calibrated,calibrationProof,requestCalibration,calibrationRules,calibrationKey,forCalibration} from './calibration.js';
 import {existsSync} from 'node:fs';
 import {inspectCaptures,standardCaptures} from '../captures.js';
@@ -685,12 +686,11 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
   const unfinished = allGoalTasks.filter((t) => !['done', 'accepted', 'superseded'].includes(t.status));
 
   for (const ut of unfinished) {
-    if(!pilot && ctx.store.db.prepare("SELECT 1 FROM goal_reassessments WHERE task_set=? AND task_id=? AND phase!='parked'").get(ctx.taskSet,ut.id)){
-      if(flags.replan || ut.planning_goals_sha256!==goalsDoc.sha256 || ut.planning_design_sha256!==manifest.sha256)
-        throw new UsageError('Resolve the pending reassessment with the original requirements before replanning '+ut.id,4);
+    const pending=pilot?undefined:pendingAttempt(ctx.store,ctx.taskSet,ut.id);
+    if(pending && !flags.replan){
       const stop=await checkLoopControlsAndBudgets(ctx,budgetState,{nextTaskId:ut.id});
       if(stop)return stop;
-      const outcome=await resumeAttempt(ctx,ut.id,makeRunner(ctx));
+      const outcome=await resumeAttempt(ctx,ut.id,makeRunner(ctx),{goals:goalsDoc.sha256,design:manifest.sha256});
       const terminal=await finalizeTaskOutcome(ctx,toDynamicTaskObject(ut),outcome,budgetState);
       if(terminal)return terminal;
       continue;
@@ -766,36 +766,46 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
 
     // 2. Explicit operator recovery via `--replan`: supersede unfinished task & safely restore non-protected code.
     if (flags.replan) {
-      const dirtyNonProt = nonProtectedDirtyFiles(ctx.paths.root, recoveryProtected);
-      if (dirtyNonProt.length) {
-        if (!ut.pre_task_ref || (ut.branch && currentBranch(ctx.paths.root) !== ut.branch)) {
-          throw new UsageError(
-            `--replan cannot safely restore dirty non-protected files for ${ut.id} (${dirtyNonProt.slice(0, 5).join(', ')}): missing pre_task_ref or branch changed. Clean or commit non-protected files manually and retry.`,
-            4,
-          );
+      try {
+        if(pending)checkReplan(ctx,ut.id,pending);
+        const dirtyNonProt = nonProtectedDirtyFiles(ctx.paths.root, recoveryProtected);
+        if (dirtyNonProt.length) {
+          if (!ut.pre_task_ref || (ut.branch && currentBranch(ctx.paths.root) !== ut.branch)) {
+            throw new UsageError(
+              `--replan cannot safely restore dirty non-protected files for ${ut.id} (${dirtyNonProt.slice(0, 5).join(', ')}): missing pre_task_ref or branch changed. Clean or commit non-protected files manually and retry.`,
+              4,
+            );
+          }
+          const saved = createCheckpoint(ctx.paths.root, ut.id, `replan-${stamp()}`, { preserveHeadFor: recoveryProtected, captureIndex: !!pending });
+          if (!saved) throw new UsageError(`--replan could not checkpoint dirty non-protected code for ${ut.id}`, 4);
+          const restored = restoreCheckpoint(ctx.paths.root, ut.pre_task_ref, saved, ut.branch ?? undefined, {
+            skipPaths: recoveryProtected,
+            allowProtectedDrift: true,
+            preProtectedSnapshot: utPreProtected,
+            runId: ctx.runId,
+          });
+          if (!restored) {
+            throw new UsageError(`--replan could not safely restore ${ut.pre_task_ref} (dirty non-protected code saved at ${saved.ref}); inspect worktree manually`, 4);
+          }
+          ctx.store.addNote({modeScope:'goals',runId:ctx.runId,
+            taskSet: ctx.taskSet,
+            taskId: ut.id,
+            category: 'handoff',
+            title: `Replan superseded ${ut.id}`,
+            content: `Operator invoked --replan; non-protected work saved to ${saved.ref} and restored to ${ut.pre_task_ref} while preserving protected planning docs.`,
+            tags: ['replan'],
+            importance: 3,
+          });
         }
-        const saved = createCheckpoint(ctx.paths.root, ut.id, `replan-${stamp()}`, { preserveHeadFor: recoveryProtected });
-        if (!saved) throw new UsageError(`--replan could not checkpoint dirty non-protected code for ${ut.id}`, 4);
-        const restored = restoreCheckpoint(ctx.paths.root, ut.pre_task_ref, saved, ut.branch ?? undefined, {
-          skipPaths: recoveryProtected,
-          allowProtectedDrift: true,
-          preProtectedSnapshot: utPreProtected,
-          runId: ctx.runId,
+        ctx.store.transaction(()=>{
+          if(pending)retireAttempt(ctx.store,ctx.taskSet,ut.id,pending.phase);
+          supersedeTree(ctx.store,ctx.taskSet,ut.id,'superseded by --replan');
         });
-        if (!restored) {
-          throw new UsageError(`--replan could not safely restore ${ut.pre_task_ref} (dirty non-protected code saved at ${saved.ref}); inspect worktree manually`, 4);
-        }
-        ctx.store.addNote({modeScope:'goals',runId:ctx.runId,
-          taskSet: ctx.taskSet,
-          taskId: ut.id,
-          category: 'handoff',
-          title: `Replan superseded ${ut.id}`,
-          content: `Operator invoked --replan; non-protected work saved to ${saved.ref} and restored to ${ut.pre_task_ref} while preserving protected planning docs.`,
-          tags: ['replan'],
-          importance: 3,
-        });
+      }catch(error){
+        if(!pending || !(error instanceof ReassessmentHeld || error instanceof UsageError))throw error;
+        addEvent(ctx,{taskId:ut.id,type:'blocked',level:'error',message:error.message});
+        return {exitCode:2,status:'error',processed:budgetState.processed,reason:error.message,review:recoveryReview(ut.id,pending)};
       }
-      supersedeTree(ctx.store,ctx.taskSet,ut.id,'superseded by --replan');
       addEvent(ctx, { taskId: ut.id, type: 'status', message: `superseded unfinished task ${ut.id} via --replan` });
       continue;
     }
@@ -992,6 +1002,7 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
     let itemChanges:ReturnType<typeof itemDelta>|undefined;
     const rules=calibrationRules(ctx.config);
     let calibration=rules[0];
+    let activePeers=():string[]=>[];
     if(calibration && !probe)throw new UsageError('Calibration requires a progressProbe',4);
     let calibrationReady=!calibration;
     let referenceVerified=false;
@@ -1010,6 +1021,20 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
       if(grouped && openBlockingFindings(ctx.store,ctx.taskSet,ctx.config).length)
         invalidateGroupRequest(ctx.store,ctx.taskSet);
       for (const group of calibrationGroups(ctx.config)) {
+        // Only inspect partial references when a progress handoff is needed.
+        activePeers=()=>group.map(r=>{
+          let status='unverified';
+          if(ids.includes(r.item)){
+            try{
+              const c={...ctx,config:forCalibration(ctx.config,r),tree:planTree,goals:goalsDoc.sha256,design:manifest.sha256};
+              status=calibrated(c)?'approved':'verified';
+            }catch(error){
+              if(!(error instanceof UsageError))throw error;
+              status='unverified (check evidence)';
+            }
+          }
+          return r.item+' · '+status+' · '+(r.manifest??'progress probe');
+        });
         const rule=group.find(r=>!ids.includes(r.item))??group[0];
         if(grouped && !ids.includes(rule.item))invalidateGroupRequest(ctx.store,ctx.taskSet);
         if(group.length>1 && group.every(r=>ids.includes(r.item))){
@@ -1354,7 +1379,7 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
       await slackNotify(ctx, 'taskBlocked', 'Goal run blocked', [reason]);
       if(rejections.length || rules.some(r=>r.waitFor)){
         return {exitCode:0,status:'paused',processed:budgetState.processed,reason,review:{gate:'Milestone progress',
-          peers:rules.map(r=>r.item+' · '+(r.manifest??'progress probe')),
+          peers:calibrationReady?[]:activePeers(),
           detail:rejections.map(a=>a.task+' '+a.reason+' Resume when '+a.resume).join('\n')}};
       }
       return { exitCode: 2, status: 'error', processed: budgetState.processed, reason };
@@ -1461,7 +1486,7 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
     if(snapshot.refuse){
       if(focus && !snapshot.refuse.startsWith('maxReviewFixCycles')){
         return {exitCode:0,status:'paused',processed:budgetState.processed,
-          review:{gate:'Milestone progress',tree:planTree,detail:decision.nextTask?.milestone?.observable,checks:latestVerifySummary},
+          review:{gate:'Milestone progress',tree:planTree,peers:activePeers(),detail:decision.nextTask?.milestone?.observable,checks:latestVerifySummary},
           reason:'Human review required for '+focus.item+'. '+snapshot.refuse+'. Inspect the last outcome and steer a different approach before resuming.'};
       }
       if(snapshot.refuse.startsWith('maxReviewFixCycles'))return {exitCode:0,status:'paused',

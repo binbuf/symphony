@@ -12,6 +12,7 @@ export interface OwnerReview {
   gate:'Reassessment'|'Calibration'|'Final approval'|'Art dispute'|'Proposal'|'Post-review'|'Review repairs'|'Milestone progress';
   task?:string;
   peers?:string[];
+  replan?:boolean;
   manifest?:string;
   detail?:string;
   tree?:string;
@@ -43,7 +44,7 @@ export function updateReviewCard(opts:RalphRunOptions,result?:RalphRunResult){
       return;
     }
     const info=result?.review;
-    if(!info || (result?.status!=='paused' && !(info.gate==='Reassessment' && result?.status==='error'))){
+    if(!info || (result?.status!=='paused' && !(info.gate==='Reassessment' && (result?.status==='error' || result?.status==='halted')))){
       if(existsSync(file))unlinkSync(file);
       return;
     }
@@ -52,7 +53,7 @@ export function updateReviewCard(opts:RalphRunOptions,result?:RalphRunResult){
     const task=taskId?store.getTask(taskId,taskSet):undefined;
     const tree=info.tree??pass?.reviewed_tree_sha??task?.verified_tree_sha;
     const lines=[header+runId+' -->','# '+info.gate+(taskId?' · '+taskId:''),'',
-      'Task set '+taskSet+(tree?' · tree '+tree:''),'','## Decision needed','',result.reason??''];
+      'Task set '+taskSet+(tree?' · tree '+tree:''),'','## Decision needed','',result.reason??result.halt?.reason??''];
     if(info.detail)lines.push('',squash(info.detail,1800));
     const open=store.listReviewFindings({taskSet,status:'open',excludePreferences:true});
     for(const f of open.filter(f=>info.pass?f.review_pass_id===info.pass:(info.gate==='Review repairs'||info.gate==='Milestone progress')).slice(0,10))
@@ -91,12 +92,14 @@ export function updateReviewCard(opts:RalphRunOptions,result?:RalphRunResult){
     if(base && tree && [base,tree].every(s=>/^[0-9a-f]{40,64}$/.test(s)))lines.push('Inspect changes with git diff '+base+' '+tree);
     const flags=formatGoalCliFlags(opts);
     lines.push('','## Next steps','');
-    if(info.gate!=='Final approval')lines.push('Replace quoted placeholders with your own values.','');
+    if(!info.replan && info.gate!=='Final approval')lines.push('Replace quoted placeholders with your own values.','');
     lines.push('```text');
     if(taskId)lines.push('symphony logs '+taskId+flags);
     lines.push('symphony goals'+flags);
-    if(info.gate!=='Final approval')lines.push('symphony steer --global "YOUR DECISION AND RATIONALE" --by "YOUR NAME"'+flags);
-    if(info.gate==='Reassessment')lines.push('symphony run --mode goals'+flags+' --retry   # only after resolving the objection');
+    if(!info.replan && info.gate!=='Final approval')lines.push('symphony steer --global "YOUR DECISION AND RATIONALE" --by "YOUR NAME"'+flags);
+    if(info.replan)lines.push('symphony run --mode goals'+flags+'   # resume with original inputs',
+      'symphony run --mode goals'+flags+' --replan   # abandon this review after inspection');
+    else if(info.gate==='Reassessment')lines.push('symphony run --mode goals'+flags+' --retry   # only after resolving the objection');
     else if(info.gate!=='Final approval')lines.push('symphony run --mode goals'+flags+(['Proposal','Post-review'].includes(info.gate)?' --retry':''));
     lines.push('```','','This snapshot never approves work. Verify current evidence before acting.');
     // Quote untrusted details so Markdown cannot embed external content.
