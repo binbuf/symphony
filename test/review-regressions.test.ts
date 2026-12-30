@@ -498,3 +498,29 @@ test('a failed safety checkpoint halts without cleaning up the worker files', as
   try { assert.match(db.latestRun()?.halt_reason ?? '', /preserve failed work/); }
   finally { db.close(); }
 });
+
+test('impact policy requires consequences for blocking reviews and keeps legacy protocols compatible',async()=>{
+  const {parseReviewVerdict}=await import('../src/advisor/index.js');
+  const {parseReviewPassOutput}=await import('../src/goals/review.js');
+  const impact='Saving the document loses all edits.';
+  const post=(consequence?:string)=>JSON.stringify({verdict:'NEEDS_CHANGES',findings:[
+    {findingId:'save',reason:'Incorrect field',blocking:true,impact:consequence}]});
+  assert.equal(parseReviewVerdict(post()).verdict,'NEEDS_CHANGES');
+  assert.equal(parseReviewVerdict(post(),true).verdict,undefined);
+  assert.equal(parseReviewVerdict(post(impact),true).verdict,'NEEDS_CHANGES');
+  const review=(consequence?:string)=>JSON.stringify({verdict:'needs_work',summary:'save',
+    newFindings:[{findingKey:'save',title:'save',severity:'high',detail:'field',recommendation:'fix',impact:consequence}]});
+  assert.equal(parseReviewPassOutput(review()).ok,true);
+  assert.equal(parseReviewPassOutput(review(),'high').ok,false);
+  const out=parseReviewPassOutput(review(impact),'high');
+  assert.ok(out.ok && out.value.newFindings[0].detail.startsWith(impact));
+});
+
+test('only a passed receipt for the exact current tree can satisfy the review boundary',async()=>{
+  const {currentVerification}=await import('../src/ralph/executor.js');
+  const pass={verification_state:'passed' as const,verified_tree_sha:'abc'};
+  assert.equal(currentVerification(pass,'abc'),true);
+  assert.equal(currentVerification(pass,'def'),false);
+  assert.equal(currentVerification(pass),false);
+  assert.equal(currentVerification({...pass,verification_state:'failed'},'abc'),false);
+});

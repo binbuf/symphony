@@ -123,6 +123,13 @@ export interface GoalArtPassConfig {
   minBlockingSeverity: FindingSeverity;
 }
 
+export interface CalibrationRule {
+  item: string;
+  approver?: string;
+  manifest?: string;
+  focusGoals?: string[];
+}
+
 export interface GoalsConfig {
   plannerRole: ModelRoleName;
   preReviewMode: PreReviewMode;
@@ -142,7 +149,8 @@ export interface GoalsConfig {
   maxSameGapRepeats: number;
   maxNoProgressCycles: number;
   progressProbe?: string;
-  calibration?:{item:string;approver?:string;manifest?:string};
+  calibration?: CalibrationRule & { following?: CalibrationRule[] };
+  requireReviewImpact?: boolean;
   reviewFixSoftLimit?: number;
   timeoutMin: number;
   codeReview: GoalCodeReviewConfig;
@@ -611,6 +619,20 @@ const executionSchema = z.strictObject({
   nudgeOnMissingResult: z.boolean().optional(),
 }).prefault({});
 
+const calibrationRule = {
+  item:z.string().regex(/^[\w.:/-]{1,160}$/),
+  approver:nonEmpty.optional(),
+  manifest:nonEmpty.optional(),
+  focusGoals:z.array(nonEmpty).min(1).optional(),
+};
+const calibrationSchema = z.strictObject({
+  ...calibrationRule,
+  following:z.array(z.strictObject(calibrationRule)).min(1).optional(),
+}).refine(rule => {
+  const items=[rule.item,...(rule.following ?? []).map(r=>r.item)];
+  return new Set(items).size===items.length;
+}, 'Calibration items must be unique');
+
 const goalsSchema = z.strictObject({
   plannerRole: roleEnum.optional(),
   preReviewMode: z.enum(['auto', 'advisor_only', 'full', 'off']).optional(),
@@ -630,8 +652,8 @@ const goalsSchema = z.strictObject({
   maxSameGapRepeats: nonNegInt.optional(),
   maxNoProgressCycles: nonNegInt.optional(),
   progressProbe: nonEmpty.optional(),
-  calibration:z.strictObject({item:z.string().regex(/^[\w.:/-]{1,160}$/),
-    approver:nonEmpty.optional(),manifest:nonEmpty.optional()}).optional(),
+  calibration:calibrationSchema.optional(),
+  requireReviewImpact:z.boolean().optional(),
   reviewFixSoftLimit: nonNegInt.optional(),
   timeoutMin: positive.optional(),
   codeReview: z.strictObject({
@@ -1315,7 +1337,7 @@ export function configToYaml(config: Config): string {
     `  maxReviewFixCycles: ${config.goals.maxReviewFixCycles}`,
     `  maxNoProgressCycles: ${config.goals.maxNoProgressCycles}`,
     `  maxSameGapRepeats: ${config.goals.maxSameGapRepeats}`,
-    ...(['progressProbe','calibration','reviewFixSoftLimit','codeReview','artPass'] as const)
+    ...(['progressProbe','calibration','requireReviewImpact','reviewFixSoftLimit','codeReview','artPass'] as const)
       .filter(k=>config.goals[k]!==undefined).map(k=>'  '+k+': '+JSON.stringify(config.goals[k])),
     `context:`,
     `  memoryBudgetChars: ${config.context.memoryBudgetChars}`,

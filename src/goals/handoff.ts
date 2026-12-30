@@ -9,8 +9,9 @@ import {digest} from '../pilot/evidence.js';
 import {formatGoalCliFlags} from './stop.js';
 
 export interface OwnerReview {
-  gate:'Calibration'|'Final approval'|'Art dispute'|'Proposal'|'Post-review'|'Review repairs';
+  gate:'Calibration'|'Final approval'|'Art dispute'|'Proposal'|'Post-review'|'Review repairs'|'Milestone progress';
   task?:string;
+  manifest?:string;
   detail?:string;
   tree?:string;
   hash?:string;
@@ -53,7 +54,7 @@ export function updateReviewCard(opts:RalphRunOptions,result?:RalphRunResult){
       'Task set '+taskSet+(tree?' · tree '+tree:''),'','## Decision needed','',result.reason??''];
     if(info.detail)lines.push('',squash(info.detail,1800));
     const open=store.listReviewFindings({taskSet,status:'open',excludePreferences:true});
-    for(const f of open.filter(f=>info.pass?f.review_pass_id===info.pass:info.gate==='Review repairs').slice(0,10))
+    for(const f of open.filter(f=>info.pass?f.review_pass_id===info.pass:(info.gate==='Review repairs'||info.gate==='Milestone progress')).slice(0,10))
       lines.push('- '+f.finding_key+' — '+squash(f.detail,350));
     lines.push('','## Evidence','');
     if(info.checks)lines.push(squash(info.checks,1000));
@@ -71,7 +72,7 @@ export function updateReviewCard(opts:RalphRunOptions,result?:RalphRunResult){
     }
     const calibration=info.gate==='Calibration';
     const art=config.goals.artPass;
-    const manifest=calibration?config.goals.calibration?.manifest:
+    const manifest=calibration?(info.manifest ?? (config.goals.calibration?.following ? undefined : config.goals.calibration?.manifest)):
       pass?.source_task_id?art.taskCaptureManifest?.replaceAll('{task}',pass.source_task_id):
       info.gate==='Final approval'||pass?art.captureManifest:undefined;
     if(manifest){

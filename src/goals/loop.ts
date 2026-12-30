@@ -1,6 +1,6 @@
 import {taskCapacity} from '../config.js';
 import {updateReviewCard} from './handoff.js';
-import {calibrated,calibrationProof,requestCalibration} from './calibration.js';
+import {calibrated,calibrationProof,requestCalibration,calibrationRules,calibrationKey,forCalibration} from './calibration.js';
 import {existsSync} from 'node:fs';
 import {inspectCaptures,standardCaptures} from '../captures.js';
 import {itemDelta,readVerifiedItems,reviewedDelivery} from './progress.js';
@@ -72,6 +72,7 @@ export interface ProgressVector {
   ledger?:Ledger;
   repeat?:Record<string,number>;
   noProgress?:number;
+  progressHold?:{lastSteering:number};
   reviewFixes?:number;
   priorReviewFixes?:number;
   keys?:string[];
@@ -978,9 +979,14 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
     const lastDelivery=previousTask ? ctx.store.getTask(previousTask,ctx.taskSet) : undefined;
     const probe=ctx.config.goals.progressProbe;
     let itemChanges:ReturnType<typeof itemDelta>|undefined;
-    const calibration=ctx.config.goals.calibration;
+    const rules=calibrationRules(ctx.config);
+    let calibration=rules[0];
     if(calibration && !probe)throw new UsageError('Calibration requires a progressProbe',4);
     let calibrationReady=!calibration;
+    let referenceVerified=false;
+    for(const id of rules.flatMap(rule=>rule.focusGoals ?? [])){
+      if(!activeGoals.some(g=>g.id===id))throw new UsageError('Unknown calibration focus goal '+id,4);
+    }
     if(probe){
       if(pilot)throw new UsageError('progressProbe requires standard mode',4);
       const check=await runCheck(ctx.paths,probe,ctx.config.verify.timeoutMin*60000,
@@ -989,24 +995,28 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
       if(worktreeRevision(ctx.paths.root,ctx.exclude)?.tree!==planTree)
         throw new UsageError('Progress probe changed the candidate',4);
       const ids=readVerifiedItems(check.output);
-      if(calibration && ids.includes(calibration.item)){
-        const c={...ctx,tree:planTree,goals:goalsDoc.sha256,design:manifest.sha256};
+      for (const rule of rules) {
+        calibration=rule;
+        referenceVerified=ids.includes(rule.item);
+        calibrationReady=false;
+        if(!referenceVerified) break;
+        const c={...ctx,config:forCalibration(ctx.config,rule),tree:planTree,goals:goalsDoc.sha256,design:manifest.sha256};
         let reference;
         try {reference=calibrationProof(c);}
         catch(error){
           if(!(error instanceof UsageError))throw error;
           const reason='Calibration evidence unavailable for '+calibration.item+'. '+error.message;
           addEvent(ctx,{type:'pending_human',message:reason});
-          return {status:'paused',exitCode:0,processed:budgetState.processed,reason,review:{gate:'Calibration'}};
+          return {status:'paused',exitCode:0,processed:budgetState.processed,reason,review:{gate:'Calibration',manifest:rule.manifest}};
         }
         calibrationReady=calibrated(c,reference);
-        if(!calibrationReady && !openBlockingFindings(ctx.store,ctx.taskSet,ctx.config).length){
-          const proof=requestCalibration(c,reference);
-          const reason='Calibration required for '+calibration.item+' at '+reference.revision+' (proof '+proof+'). '+
-            'Inspect the reference and run symphony approve --global calibration --by '+JSON.stringify(calibration.approver??'<name>')+formatGoalCliFlags(ctx);
-          addEvent(ctx,{type:'pending_human',message:reason});
-          return {status:'paused',exitCode:0,processed:budgetState.processed,reason,review:{gate:'Calibration',tree:reference.revision,hash:reference.captureHash,checks:'Progress probe verified '+calibration.item+'. No open blocking findings.'}};
-        }
+        if(calibrationReady) continue;
+        if(openBlockingFindings(ctx.store,ctx.taskSet,ctx.config).length) break;
+        const proof=requestCalibration(c,reference);
+        const reason='Calibration required for '+calibration.item+' at '+reference.revision+' (proof '+proof+'). '+
+          'Inspect the reference and run symphony approve --global '+calibrationKey(ctx.config,rule)+' --by '+JSON.stringify(calibration.approver??'<name>')+formatGoalCliFlags(ctx);
+        addEvent(ctx,{type:'pending_human',message:reason});
+        return {status:'paused',exitCode:0,processed:budgetState.processed,reason,review:{gate:'Calibration',manifest:rule.manifest,tree:reference.revision,hash:reference.captureHash,checks:'Progress probe verified '+calibration.item+'. No open blocking findings.'}};
       }
       itemChanges=itemDelta(previousProgress?.verifiedItems ?? ids,ids);
       if(itemChanges.lost.length)addEvent(ctx,{type:'goal_regression',level:'warning',
@@ -1026,6 +1036,12 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
     // The planner reports the outcome of the last action in this same response.
     // Defer its limit until the new status is known. The transaction still enforces it.
     const assessing=new Set(previousTask?previousProgress?.keys:[]);
+    // A one-shot owner direction after a progress hold authorizes a fresh
+    // approach. Leave hard caps, verification, findings and approvals intact.
+    const redirected=!calibrationReady && !!calibration?.focusGoals && !previousTask &&
+      !!previousProgress?.progressHold && ctx.store.pendingSteering(ctx.taskSet,GLOBAL_STEERING_KEY)
+        .some(s=>s.duration==='once' && s.id>previousProgress!.progressHold!.lastSteering);
+    if(redirected)repeats.clear();
     const parked=new Set([...repeats].filter(([key,count])=>ctx.config.goals.maxSameGapRepeats>0 &&
       count>ctx.config.goals.maxSameGapRepeats && !assessing.has(key)).map(([key])=>key));
     const satisfied=new Set(ledger.verified);
@@ -1061,7 +1077,12 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
       if(h?.selected.approach && h.basis.tree===planTree && h.basis.goals===goalsDoc.sha256 && h.basis.design===manifest.sha256)
         for(const k of actionKeys(h.selected))rejectedApproaches.set(k,h.selected.approach);
     }
+    const focus = !calibrationReady && calibration?.focusGoals ? {
+      item:calibration.item,goalIds:calibration.focusGoals,verified:referenceVerified,
+      blockers:openBlockingFindings(ctx.store,ctx.taskSet,ctx.config).map(f=>f.finding_key),
+    } : undefined;
     const gapPrompt = buildGapAnalysisPrompt({
+      focus,
       continuity:'## Current evidence, prior options and attempts (controller)\n'+JSON.stringify({
         ledger,delivery,itemChanges,calibration:calibration && {item:calibration.item,calibrationReady,
           instruction:'Establish this verified reference before scaling dependent work.'},satisfied:[...satisfied],options:JSON.parse(previousOptions),attempts:Object.fromEntries(repeats),
@@ -1099,7 +1120,7 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
       runSession: runner,
       prompt: gapPrompt,
       validationCtx: {
-        activeGoals,rejectedApproaches,knownCriteria:new Set(Object.keys(ledger.receipts)),satisfied,parked,
+        focus,activeGoals,rejectedApproaches,knownCriteria:new Set(Object.keys(ledger.receipts)),satisfied,parked,
         allowedVerifyProfiles: Object.keys(ctx.config.verify.profiles),
         openFindingKeys: new Set(openFindings.map((f) => f.finding_key)),
         openFindingKinds: new Map(openFindings.map((f) => [f.finding_key, f.pass_kind])),
@@ -1134,7 +1155,7 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
       const blockingKeys=openBlockingFindings(ctx.store,ctx.taskSet,ctx.config).map(f=>f.pass_kind+':'+f.finding_key);
       const progress:ProgressVector={
         ...computeProgressVector(ctx.store.listGoals(ctx.taskSet),blockingKeys,ledger.verified.length),
-        version:1,policy:initialPolicy,ledger,delivery,itemChanges,verifiedItems:itemChanges?.highWater,noProgress:previousProgress?.noProgress ?? 0,reviewFixes:consecutiveReviewFixCycles,
+        version:1,policy:initialPolicy,ledger,delivery,itemChanges,verifiedItems:itemChanges?.highWater,noProgress:redirected ? 0 : previousProgress?.noProgress ?? 0,reviewFixes:consecutiveReviewFixCycles,
       };
       const last=previousTask?ctx.store.getTask(previousTask,ctx.taskSet):undefined;
       if(previousProgress){
@@ -1160,7 +1181,7 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
       const limits=ctx.config.goals;
       const keys=next?actionKeys(next):[];
       const prevRepeats=Math.max(0,...keys.map(k=>repeats.get(k)??0));
-      const fix=next && next.origin!=='goal_gap';
+      const fix=next && (next.origin!=='goal_gap' || next.milestone?.route==='repair');
       let refuse='';
       if(next && !finalAssessment){
         if(limits.maxNoProgressCycles>0 && progress.noProgress!>=limits.maxNoProgressCycles)
@@ -1172,6 +1193,8 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
         else if(limits.maxSameGapRepeats>0 && prevRepeats>limits.maxSameGapRepeats)
           refuse='maxSameGapRepeats exceeded for '+keys.join(', ');
       }
+      if(focus && refuse && !refuse.startsWith('maxReviewFixCycles'))
+        progress.progressHold={lastSteering:Math.max(0,...globalSteerRows.map(s=>s.id))};
       const select=next && !refuse && !finalAssessment;
       if(select){
         for(const key of keys)repeats.set(key,(repeats.get(key)??0)+1);
@@ -1206,6 +1229,7 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
       const cycleNum = tasksExecuted + 1;
       const selectionContext = [
         `Gap Analysis rationale: ${decision.rationale}`,
+        next.milestone ? JSON.stringify(next.milestone) : '',
         `Why highest-value next action: ${next.selectionRationale}`,
         `Alternatives deferred: ${next.alternativesDeferred}`,
         next.dependencies.length ? `Dependencies: ${next.dependencies.join(', ')}` : '',
@@ -1262,6 +1286,10 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
       type: 'gap_analysis',
       message: `Assessment #${assessmentNum}: ${decision.decision}${decision.nextTask ? ` -> "${decision.nextTask.title}" (${decision.nextTask.origin})` : ''} — ${squash(decision.rationale, 180)}`,
     });
+    const milestone=decision.nextTask?.milestone;
+    if(focus && milestone && snapshot.selected){
+      ctx.log.info(`${snapshot.selected.taskId} · ${focus.item} · ${milestone.route} · ${squash(milestone.impact,180)} · Expected: ${squash(milestone.observable,180)} · ${focus.blockers.length} open blockers`);
+    }
     await slackNotify(ctx, 'gapAnalysis', `Gap analysis #${assessmentNum}: ${decision.decision}`, [decision.rationale]);
 
     const afterPlan = quitAtBoundary(ctx, budgetState.processed, snapshot.selected?.taskId);
@@ -1378,6 +1406,11 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
 
     // ── Branch 3: NEXT_TASK ──────────────────────────────────────────────────
     if(snapshot.refuse){
+      if(focus && !snapshot.refuse.startsWith('maxReviewFixCycles')){
+        return {exitCode:0,status:'paused',processed:budgetState.processed,
+          review:{gate:'Milestone progress',tree:planTree,detail:decision.nextTask?.milestone?.observable,checks:latestVerifySummary},
+          reason:'Human review required for '+focus.item+'. '+snapshot.refuse+'. Inspect the last outcome and steer a different approach before resuming.'};
+      }
       if(snapshot.refuse.startsWith('maxReviewFixCycles'))return {exitCode:0,status:'paused',
         processed:budgetState.processed,review:{gate:'Review repairs',tree:planTree},reason:'Human review required. '+snapshot.refuse};
       addEvent(ctx,{type:'blocked',level:'error',message:snapshot.refuse});

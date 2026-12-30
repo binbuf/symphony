@@ -512,11 +512,35 @@ test('missing calibration evidence pauses with a repair instruction and no appro
   assert.equal(store.listGapAssessments().length,0);
 });
 
+test('ordered calibrations require distinct pending decisions across restarts',async t=>{
+  const dir=tempDir('symphony-ordered-');
+  writeGoalsRepo(dir,{
+    goalsMd:'# Goals\n\n## Goals\n\n### G01 [must] Verify references\nInspect both.\n',
+    extraConfig:'  progressProbe: node .symphony/check.cjs\n  calibration: {item: a/reference, approver: owner, focusGoals: [G01], following: [{item: b/reference, approver: other, focusGoals: [G01]}]}'
+  });
+  writeFileSync(join(dir,'.symphony','check.cjs'),"console.log(JSON.stringify({verified:['b/reference','a/reference']}))");
+  const paths=resolvePaths(dir),{config}=loadConfig(paths),store=openStore(paths);
+  t.after(()=>store.close());
+  const {log}=makeSilentLogger();
+  const approve=(item:string,approver:string)=>approveCommand(paths,'__goals_global__',item,{global:true,approver,config,log});
+  for(const id of ['a','b']){
+    store.createRun({id,pid:process.pid,mode:'goals',status:'running'});
+    const result=await runGoalLoop({paths,config,store,runId:id,taskSet:'default',log});
+    store.updateRun(id,{status:result.status});
+    assert.equal(result.status,'paused',result.reason);
+    assert.ok(result.reason?.includes('approve --global calibration/'+id+'/reference '),result.reason);
+    assert.throws(()=>approve('calibration','owner'),/specific calibration/);
+    assert.throws(()=>approve('calibration/'+(id==='a'?'b':'a')+'/reference',id==='a'?'other':'owner'),/No pending/);
+    assert.equal(approve('calibration/'+id+'/reference',id==='a'?'owner':'other'),0);
+  }
+  assert.equal(store.listApprovals('__calibration__').length,2);
+});
+
 test('calibration pauses before planning and resumes after explicit approval across runs',async t=>{
   const dir=tempDir('symphony-calibration-');
   writeGoalsRepo(dir,{
     goalsMd:'# Goals\n\n## Goals\n\n### G01 [must] Verify reference\nUse the approved reference.\n',
-    extraConfig:'  progressProbe: node .symphony/check.cjs\n  calibration: {item: reference, approver: owner}'
+    extraConfig:'  progressProbe: node .symphony/check.cjs\n  calibration: {item: reference, approver: owner, focusGoals: [G01]}'
   });
   writeFileSync(join(dir,'.symphony','check.cjs'),"console.log(JSON.stringify({verified:['reference']}))");
   writeFakeFixture(dir,'gap_1.gap_analysis.jsonl',JSON.stringify({

@@ -171,3 +171,28 @@ test('global blocks require reasons for every waiting must and lookahead is boun
   assert.equal(valid({lookahead:Array(4).fill({title:'try',goalIds:['G01']})}),false);
   assert.equal(valid({lookahead:[{title:'try',goalIds:['missing']}]}),false);
 });
+
+test('pending calibration routes delivery, prerequisites, independent work and bounded repairs',()=>{
+  const focus={item:'example',goalIds:['G01'],verified:false,blockers:['wrong-format']};
+  const ctx={activeGoals:['G01','G02'].map(id=>({id,priority:'must'} as GoalRow)),allowedVerifyProfiles:[],focus,
+    openFindingKeys:new Set(['wrong-format'])};
+  const check=(route?:string,id='G01',blocked=false,addressesFindings:string[]=[])=>parseAndValidateGapResponse(JSON.stringify({
+    decision:'next_task',rationale:'establish a reference',
+    goalStatuses:ctx.activeGoals.map(g=>({id:g.id,status:blocked && g.id==='G01'?'blocked':'partial',remaining:'needs import',evidence:'missing import'})),
+    gaps:[{key:'import',goalIds:[id],summary:'missing import'}],
+    nextTask:{title:'Import',goalIds:[id],gapKey:'import',addressesFindings,
+      milestone:route?{route,impact:'Restore saved work after restart',observable:'Reload and compare saved rows'}:undefined,
+      selectionRationale:'Needed by owner',alternativesDeferred:'After the import',
+      specMarkdown:'## Goal\nImport\n## Scope\nParser\n## Done when\nReload restores the table'}
+  }),ctx);
+  assert.equal(check().ok,false);
+  assert.equal(check('deliver').ok,true);
+  assert.equal(check('deliver','G02').ok,false);
+  assert.equal(check('prerequisite','G02').ok,true);
+  assert.equal(check('independent','G02').ok,false);
+  assert.equal(check('independent','G02',true).ok,true);
+  assert.equal(check('repair','G02').ok,false);
+  focus.verified=true;
+  assert.equal(check('deliver').ok,false);
+  assert.equal(check('repair','G02',false,['wrong-format']).ok,true);
+});

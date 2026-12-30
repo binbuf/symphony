@@ -409,6 +409,35 @@ Missing or malformed evidence pauses the run for repair. Older configuration-bou
 require a fresh approval. Final captures must still match the current candidate.
 Keep the reference available. Use a separate manifest for the evolving final candidate.
 
+### Plan toward an owner decision
+
+Set `calibration.focusGoals` to a nonempty list of active goal IDs to prioritize the earliest
+representative outcome. While the reference is pending, each proposed task needs a
+`milestone` with a route, its practical impact and an observable result. Delivery targets
+a listed goal. A prerequisite explains the dependency. A repair names an open blocker.
+Independent fallback requires all focus goals to be blocked. Unrelated findings stay
+open and still prevent approval. The daemon logs the selected route and expected result.
+Repeated work without measured gains pauses for owner review at the configured limits.
+After a milestone progress hold, a new one-time global steer permits a fresh approach.
+Review repair caps and required approvals still apply.
+
+For several references, add `calibration.following` as an ordered list of rules with
+distinct item IDs (see the example YAML). Each rule has its own evidence and optional
+approver. Keep earlier evidence in the probe. Follow the item-specific command on the
+pending review card, e.g. `symphony approve --global calibration/first/reference --by design-lead`.
+Only the first outstanding reference is eligible. Resume with `symphony run --mode goals`
+without a one-task cap for continuous work through bounded repairs. Explicit task, cycle
+and operator limits still apply. A milestone records an operator decision, never a release.
+
+Set `goals.requireReviewImpact: true` to require an `impact` description (12–1000 characters)
+for each new blocking code or art finding and each blocking Advisor post-review finding.
+Describe the affected outcome and the decision that cannot proceed. Existing findings
+retain their classification and must still be independently resolved.
+
+In goal mode, a repair completing all selected checks on the same candidate in the
+current task can proceed directly to review. Changed inputs, deferred profiles and fresh
+review entry still require verification. Final acceptance checks remain separate.
+
 ### Review quality and evidence
 
 Reviewers classify violated requirements as `mandatory_defect` (always blocking), observable
@@ -457,6 +486,11 @@ the configured reviewer and eligible dispute participants.** Keep sensitive data
 Codex uses native PNG input. Antigravity requires successful correlated read_file events
 in its stream. Unsupported providers, modalities, missing observations and stale evidence
 fail closed. The synthetic pilot's audio/video capabilities do not imply real provider support.
+
+In a standard goal run use `symphony capture-tree` after the final source and ledger
+edits to obtain the revision for the manifest. Pass the same task set, goals and config
+overrides as the run. Check it again after capturing. This command uses a temporary
+index and grants no approval.
 
 Use this manifest structure with actual hashes and measurements
 

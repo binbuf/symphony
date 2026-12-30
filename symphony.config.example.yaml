@@ -113,7 +113,14 @@ goals:
   maxConsecutiveStopAttempts: 2  # Independent cap on repeated failed GOALS_MET stop attempts with 0 tasks
   maxStopAttemptsPerRun: 6
   # progressProbe: node tools/verified-items.js
-  # calibration: {item: reference, approver: design-lead, manifest: build/reference/manifest.json}
+  # calibration:
+  #   item: first/reference
+  #   approver: design-lead
+  #   manifest: build/reference/manifest.json
+  #   focusGoals: [G01]           # Require a concrete milestone plan until approval
+  #   following:                  # Optional additional owner decisions, in order
+  #     - {item: second/reference, approver: design-lead, focusGoals: [G02]}
+  # requireReviewImpact: true     # Require practical impact for new blocking findings
   reviewFixSoftLimit: 2
   maxReviewFixCycles: 5          # Cap on consecutive review-remediation cycles
   maxSameGapRepeats: 2           # Block if identical gapKey repeats without progress

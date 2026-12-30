@@ -1033,6 +1033,10 @@ async function runSingleVerifyWithRepair(
   };
 }
 
+export function currentVerification(row: Pick<TaskRow,'verification_state'|'verified_tree_sha'>, tree?: string) {
+  return !!tree && row.verification_state === 'passed' && row.verified_tree_sha === tree;
+}
+
 async function verifyAndGate(
   ctx: SharedRunCtx,
   task: Task,
@@ -1656,7 +1660,9 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
 
   for (;;) {
     readyForReview = false;
-    if (resumingReview) {
+    // Resume only on entry. A later repair has its own fresh verification.
+    const enteringReview = resumingReview;
+    if (enteringReview) {
       readyForReview = true;
       resumingReview = false;
     }
@@ -1850,6 +1856,11 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
           ...(parentPlan ? { approvedPlan: parentPlan } : {}),
           ...(itemPlan ? { subtaskPlan: itemPlan } : {}),
         }),
+        ...(ctx.modeScope === 'goals' && opts.verifyPlan?.all.length ? [
+          'Controller verification after execution (baseline every slice, additional profiles at completion): ' +
+          JSON.stringify(opts.verifyPlan.all.map(s => s.command)) +
+          '. Run focused checks and any checks explicitly required of you by project instructions. Avoid duplicating controller suites solely for reassurance. Never claim a pending check passed.'
+        ] : []),
         ...extraHints,
       ].join('\n\n');
 
@@ -2173,17 +2184,18 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
 
     if (
       unfinishedPost &&
-      resumeReview &&
-      row.verification_state === 'passed' &&
-      row.verified_tree_sha === worktreeRevision(ctx.paths.root, ctx.exclude)?.tree
+      enteringReview &&
+      currentVerification(row, worktreeRevision(ctx.paths.root, ctx.exclude)?.tree)
     ) {
       canAdvance = true;
-    } else if (unfinishedPost && resumeReview) {
+    } else if (unfinishedPost && enteringReview) {
       return {
         kind: 'halted',
         halt: { category: 'review_unavailable', reason: 'Stale post-review ' + unfinishedPost.id },
       };
-    } else if (resumeReview || !canAdvance || profilesDeferred) {
+    } else if (enteringReview || !canAdvance || profilesDeferred || (resumeReview && ctx.modeScope !== 'goals') ||
+      (ctx.modeScope === 'goals' && opts.verifyPlan?.all.length &&
+        !currentVerification(ctx.store.getTask(task.id, ctx.taskSet)!, worktreeRevision(ctx.paths.root, ctx.exclude)?.tree))) {
       const current = ctx.store.getTask(task.id, ctx.taskSet)!;
       ctx.store.updateTask(task.id, ctx.taskSet, { status: 'verifying' });
       let verified;

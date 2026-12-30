@@ -1,5 +1,5 @@
 import {pendingReview} from './goals/handoff.js';
-import {approveCalibration} from './goals/calibration.js';
+import {approveCalibration,calibrationRules,calibrationKey,forCalibration} from './goals/calibration.js';
 import {standardCaptures} from './captures.js';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { progressView,progressMarkdown,progressSummary } from './progress.js';
@@ -532,6 +532,16 @@ export function acceptCommand(paths: Paths, rawIds: string[], note: string | und
   });
 }
 
+/** Compute the revision that the goals controller will bind to a task package. */
+export function captureTree(paths: Paths, config: Config, taskSet='default') {
+  const doc = loadGoalsDoc(paths.goals);
+  const exclude = withStore(paths, store =>
+    acceptanceExcludes(paths, resolveEffectiveProtectedPaths(paths, config, store, taskSet, doc)));
+  const revision = worktreeRevision(paths.root, exclude);
+  if (!revision) throw new UsageError('Cannot snapshot candidate for capture', 4);
+  return revision.tree;
+}
+
 export function approveCommand(
   paths: Paths,
   rawId: string,
@@ -565,13 +575,15 @@ export function approveCommand(
     if (goalId !== '__goals_global__' && !parsed.goals.some((g) => g.id === goalId)) {
       throw new UsageError(`approve ${goalId}: no such goal in ${rel(paths.root, paths.goals)}`);
     }
-    if(opts.global && criterionId==='calibration' && cfg.goals.calibration){
+    if(opts.global && cfg.goals.calibration && (criterionId==='calibration'||criterionId?.startsWith('calibration/'))){
+      const rule=calibrationRules(cfg).find(r=>calibrationKey(cfg,r)===criterionId);
+      if(!rule)throw new UsageError('Use the specific calibration command from the pending review.',4);
       if(spec?.criteria.some(c=>c.id===criterionId))throw new UsageError('Reserved calibration criterion name',4);
       return withStore(paths,store=>{
         const exclude=acceptanceExcludes(paths,resolveEffectiveProtectedPaths(paths,cfg,store,taskSet,parsed));
         const tree=worktreeRevision(paths.root,exclude)?.tree;
         if(!tree)throw new UsageError('Missing calibration revision',4);
-        approveCalibration({store,taskSet,paths,tree,config:cfg,goals:parsed.sha256,design:designManifest.sha256},
+        approveCalibration({store,taskSet,paths,tree,config:forCalibration(cfg,rule),goals:parsed.sha256,design:designManifest.sha256},
           opts.approver?.trim()??'',opts.note);
         log.info('Calibration recorded. Resume with symphony run'+resumeSuffix);
         return 0;

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { adviseCommand } from './advisor/advise.js';
 import { progressView,progressMarkdown } from './progress.js';
-import { acknowledgeFinding, acceptCommand, approveCommand, attentionCommand, briefCommand, clearHaltCommand, goalsCommand, initCommand, lintCommand, logsCommand, memoryCommand, resetCommand, statusCommand, steerCommand } from './commands.js';
+import { captureTree, acknowledgeFinding, acceptCommand, approveCommand, attentionCommand, briefCommand, clearHaltCommand, goalsCommand, initCommand, lintCommand, logsCommand, memoryCommand, resetCommand, statusCommand, steerCommand } from './commands.js';
 import { DEFAULTS, findTaskSet, loadConfig, type CliOverrides, type Config } from './config.js';
 import { formatChecks, runDoctor } from './doctor.js';
 import { runCommand, runDaemon, stopCommand } from './daemon/index.js';
@@ -38,6 +38,7 @@ Usage
   symphony attach [--set NAME]         open the Ink TUI (q/Ctrl-C detach; S opens Stop menu)
   symphony stop [--wrap-up] [--force]  graceful pause at next boundary, wrap up now, or force stop
   symphony status [--json|--markdown] [--mode M]  run/task/goal status and role-level cost attribution
+  symphony capture-tree        print current non-protected goals revision for media
   symphony findings ack <key> --by NAME  acknowledge a subjective choice only
   symphony goals [--json] [--findings] live Goal Scorecard, Gap Analysis history, reviews & findings
   symphony logs [T05|D01]              list sessions or print a task's session log
@@ -83,7 +84,7 @@ export const VERSION: string = (() => {
 const COMMANDS = new Set([
   'contract',
   'run', 'start', 'attach', 'stop', 'status', 'goals', 'logs', 'doctor', 'lint', 'init', 'accept', 'approve','reject',
-  'attention', 'steer', 'findings', 'reset', 'clear-halt', 'brief', 'memory', 'advise', 'migrate', 'help', '__daemon',
+  'attention', 'steer', 'findings', 'capture-tree', 'reset', 'clear-halt', 'brief', 'memory', 'advise', 'migrate', 'help', '__daemon',
 ]);
 
 function effectiveOverrides(config: Config, setName: string | undefined, configPath: string, goalsPath?: string): PathOverrides {
@@ -296,6 +297,12 @@ export async function main(argv: string[]): Promise<number> {
       }else process.stdout.write(status+'\n');
       return 0;
     });
+  }
+  if(cmd==='capture-tree'){
+    if(positionals.length!==1)throw new UsageError('Use symphony capture-tree',4);
+    assertStandardExecution(paths,config,v.set);
+    process.stdout.write(captureTree(paths,config,v.set)+'\n');
+    return 0;
   }
   if (!pilot && (['run', 'start', '__daemon', 'accept', 'approve', 'findings', 'reset', 'steer', 'advise', 'clear-halt'].includes(cmd)
       || (cmd === 'memory' && ['add', 'export'].includes(positionals[1])))) {

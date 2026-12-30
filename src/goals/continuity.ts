@@ -93,7 +93,7 @@ export function readHandoff(store:SymphonyStore,row:TaskRow):TaskHandoff|undefin
 
 export function controllerContract(h:TaskHandoff){
   const {selected:s}=h;
-  const data={requirements:h.requirements,nonGoals:h.nonGoals,stop:h.stop,
+  const data={...(s.milestone ? {milestone:s.milestone} : {}),requirements:h.requirements,nonGoals:h.nonGoals,stop:h.stop,
     targets:actionKeys(s),dependencies:s.dependencies,findings:s.addressesFindings,
     profiles:s.verifyProfiles,steering:h.steering,prior:h.prior,remaining:h.remaining,
     assessment:h.scope.assessment,tree:h.basis.tree,receipts:h.evidence.receipts};

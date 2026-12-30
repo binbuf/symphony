@@ -1,6 +1,6 @@
 import {appendApproval,readApprovals} from '../acceptance.js';
 import {inspectCaptures} from '../captures.js';
-import type {Config} from '../config.js';
+import type {Config,CalibrationRule} from '../config.js';
 import type {Paths} from '../paths.js';
 import {digest} from '../pilot/evidence.js';
 import type {SymphonyStore} from '../store/index.js';
@@ -10,6 +10,19 @@ export interface CalibrationContext{
   store:SymphonyStore;taskSet:string;paths:Paths;config:Config;tree:string;goals:string;design:string;
 }
 const scope='__calibration__';
+
+export function calibrationRules(config:Config): CalibrationRule[] {
+  const first=config.goals.calibration;
+  return first ? [first,...(first.following ?? [])] : [];
+}
+
+export function calibrationKey(config:Config, rule:CalibrationRule){
+  return config.goals.calibration?.following ? 'calibration/'+rule.item : 'calibration';
+}
+
+export function forCalibration(config:Config,rule:CalibrationRule):Config{
+  return {...config,goals:{...config.goals,calibration:rule}};
+}
 // A trusted progress probe verifies the item. The reference can predate a
 // later repair. Hash its own revision and files, never unrelated runtime knobs.
 export function calibrationProof(c:CalibrationContext){

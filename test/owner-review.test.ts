@@ -1,8 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {join} from 'node:path';
-import {readFileSync,writeFileSync} from 'node:fs';
-import {tempDir} from './helpers.js';
+import {readFileSync,writeFileSync,mkdirSync} from 'node:fs';
+import {tempDir,gitRepo} from './helpers.js';
 import {openStore,openMemoryStore} from '../src/store/index.js';
 import {resolvePaths} from '../src/paths.js';
 import {DEFAULTS,loadConfig,taskCapacity} from '../src/config.js';
@@ -13,7 +13,7 @@ import {buildWatchContext,WatchMonitor} from '../src/monitors/watch.js';
 import {inputRevision} from '../src/goals/continuity.js';
 import {reviewConflict} from '../src/goals/review.js';
 import {updateReviewCard,reviewFile} from '../src/goals/handoff.js';
-import {acknowledgeFinding} from '../src/commands.js';
+import {acknowledgeFinding,captureTree} from '../src/commands.js';
 import {runAdvisorPostReview,parseReviewVerdict} from '../src/advisor/index.js';
 import {deliberate} from '../src/advisor/protocol.js';
 import {document,hash} from '../src/advisor/evidence.js';
@@ -194,4 +194,19 @@ test('context preserves constraints, map and CLI, while watch drops stale childr
   assert.match(pack,/example.ts/);
   assert.match(pack,/Memory CLI/);
   assert.doesNotMatch(pack,/old failure/);
+});
+
+test('capture tree tracks actual project inputs and excludes protected goals',()=>{
+  const dir=tempDir();
+  gitRepo(dir);
+  const paths=resolvePaths(dir), config=loadConfig(paths).config;
+  mkdirSync(join(dir,'docs'),{recursive:true});
+  const doc='# Goals\n\n## Goals\n\n### G01 [must] Save\nDemonstrate persistence.\n';
+  writeFileSync(paths.goals,doc);
+  const tree=captureTree(paths,config);
+  assert.match(tree,/^[a-f0-9]{40,64}$/);
+  writeFileSync(paths.goals,doc+'More detail.\n');
+  assert.equal(captureTree(paths,config),tree);
+  writeFileSync(join(dir,'example.txt'),'new');
+  assert.notEqual(captureTree(paths,config),tree);
 });

@@ -33,8 +33,11 @@ export function parseAdvisorOutput(text: string): { status: AdvisorStatus; feedb
   return parsed.success ? parsed.data : { status: 'REVISE', feedback: 'Invalid advisor decision' };
 }
 
-export function parseReviewVerdict(text: string): { verdict: ReviewVerdict | undefined; feedback: string } {
+export function parseReviewVerdict(text: string, requireImpact=false): { verdict: ReviewVerdict | undefined; feedback: string } {
   const decision = verdictOf(text, ['APPROVED', 'NEEDS_CHANGES', 'PIVOT_NEEDED', 'BLOCKED']);
+  if(requireImpact && decision && decision.verdict!=='APPROVED' &&
+     (!decision.findings?.some(f=>f.blocking) || decision.findings.some(f=>f.blocking && !f.impact)))
+    return {verdict:undefined,feedback:'Provide blocking findings with impact on the outcome and decision.'};
   if(decision && decision.verdict!=='APPROVED' && decision.findings?.length &&
       !decision.findings.some(f=>f.blocking))return {verdict:undefined,feedback:'A rejection requires a blocking defect. Keep preferences non-blocking.'};
   return { verdict: decision?.verdict, feedback: decision?.feedback || text.trim() };
@@ -213,8 +216,9 @@ export async function runAdvisorPostReview(opts: {
     `Diff (taskBaseSha..candidateTree):\n${opts.diff || '(empty diff)'}`,
     `Deterministic gate evidence:\n${opts.gateEvidence || '(none)'}`,
     'Check the task contract against this candidate and current observations. Try a counterexample, check for weakened tests and explain missing evidence. Use NEEDS_CHANGES for a repair. For PIVOT_NEEDED identify the disproven assumption, reusable work, changed prerequisites, expected benefit and rollback point. Do not modify files.',
+    opts.config.goals.requireReviewImpact ? 'Every non-approval requires a structured blocking finding. Add an impact string (12–1000 characters) to every blocker explaining the affected outcome and decision. State the exact reproducer or missing proof in reason. Separate unrelated follow-up work.' : '',
     'Limit this pass to the approved task contract and concrete regressions. Leave broad quality and style critique to independent review. Classify failed requirements as mandatory_defect and material regressions as material_defect. Use stable IDs and blocking:true for required repairs. Aesthetics or style with no violated criterion are subjective_judgment, blocking:false. If only preferences remain and checks pass, APPROVE and reserve those choices for the owner. Never downgrade a missing required check or claim to have seen unavailable media.',
-    'Return only JSON {"verdict":"APPROVED|NEEDS_CHANGES|PIVOT_NEEDED|BLOCKED","feedback":"...","findings":[{"findingId":"...","classification":"mandatory_defect|material_defect|subjective_judgment","blocking":true,"reason":"..."}]}. Keep repair feedback limited to blockers.',
+    'Return only JSON {"verdict":"APPROVED|NEEDS_CHANGES|PIVOT_NEEDED|BLOCKED","feedback":"...","findings":[{"findingId":"...","classification":"mandatory_defect|material_defect|subjective_judgment","blocking":true,"reason":"...","impact":"Decision or outcome at risk"}]}. Keep repair feedback limited to blockers.',
   ].join('\n\n');
   const request = {
     kind: 'advisor_post' as const,
@@ -225,10 +229,10 @@ export async function runAdvisorPostReview(opts: {
   };
   const initial = () =>
     runControl(opts.runSession, request, (text) =>
-      parseReviewVerdict(text).verdict ? undefined : 'Invalid post verdict. Preferences never block. Reject only for required repairs or missing evidence.',
+      parseReviewVerdict(text, opts.config.goals.requireReviewImpact).verdict ? undefined : 'Invalid post verdict. Preferences never block. Include a structured finding and its impact for each blocker.',
     );
   const res: AdvisorSessionResult & { decision?: string; revalidate?: () => void } = opts.challenge
-    ? await adjudicate({...opts.challenge,validate:(text,withdrawn)=>parseReviewVerdict(text).verdict
+    ? await adjudicate({...opts.challenge,validate:(text,withdrawn)=>parseReviewVerdict(text,opts.config.goals.requireReviewImpact).verdict
         ? opts.challenge!.validate(text,withdrawn) : 'Invalid post verdict or preference-only rejection'}, opts.runSession, request, initial)
     : await initial();
   if (!res.ok) {
@@ -242,7 +246,8 @@ export async function runAdvisorPostReview(opts: {
       ...(res.haltCategory ? { haltCategory: res.haltCategory } : {}),
     };
   }
-  const parsed = parseReviewVerdict(res.text);
+  const parsed = parseReviewVerdict(res.text,opts.config.goals.requireReviewImpact);
+  if(!parsed.verdict) return {ok:false,verdict:undefined,feedback:parsed.feedback,error:parsed.feedback,raw:res.text};
   return {
     ok: true,
     decision: res.decision,
