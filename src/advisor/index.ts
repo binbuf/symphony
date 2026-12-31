@@ -167,6 +167,7 @@ export async function runAdvisorPreReview(opts: {
         ? 'Critique task selection, dependencies, deferred alternatives and the highest-value next action.'
         : '',
       'Map changes to criteria, prerequisites, tests and rollback. Identify the strongest alternative, assumptions and cheapest disproof. Assess implementation completeness, correctness against live code, risks and testability.',
+      'Even if the plan fully succeeds, what material outcome or required risk reduction follows? Challenge low-impact detours and ask why any preparation must precede the earliest safe demonstration. Prefer a reversible candidate with a direct comparison before optional validation at scale. Preserve mandatory checks, safety, authorization and explicit research goals. Treat efficiency preferences alone as nonblocking.',
     ].join(' '),
   });
   return {

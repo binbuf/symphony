@@ -103,6 +103,8 @@ test('planner draft can be defended without contaminating its bytes', async () =
   assert.equal(r.plan, doc);
   assert.equal(r.history.length, 3);
   assert.match(r.history[2].prompt, /Example occurs/);
+  assert.match(r.history[0].prompt, /material outcome or required risk reduction/);
+  assert.match(r.history[0].prompt, /efficiency preferences alone as nonblocking/);
 });
 
 test('an accepted blocker requires revision and only a changed draft can be resolved', async () => {

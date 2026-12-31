@@ -101,6 +101,7 @@ export function buildStartBoundaryPrompt(opts: {
       : '',
     `Structured context pack:\n${opts.contextPack}`,
     `Remaining fresh sessions allowed: ${opts.remainingSlices}. Pending subtasks: ${opts.pendingSubtasks?.join(', ') || '(none)'}.`,
+    'The session limit is a ceiling. Use the fewest cohesive slices that fit the approved plan. Combine routine setup and bookkeeping with substantive work where possible. Put the candidate and its direct check in the earliest safe slice, preserving dependencies, required safeguards and verification.',
     opts.nextSubtask ? `The scheduler selected ${opts.nextSubtask.id} — ${opts.nextSubtask.title}. Write the brief for that subtask only. If the work appears complete, ask the worker to verify it and report done before moving on.` : '',
     `Available execution roles: ${opts.allowedRoles.join(', ')}.`,
     opts.readOnlyEvidenceMode
