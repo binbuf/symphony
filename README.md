@@ -506,12 +506,16 @@ request before rechecking. The required list is bound into the approval hash.
 Changing it requires a new decision. Use distinct outcome IDs across rules.
 
 Each plan must name the active checkpoint, an outstanding outcome, a route,
-an observable result and a decisive check. All targeted goals must appear in
-`focusGoals`. Include necessary cross-cutting goals there. Use `experiment`
-for a hypothesis, `prerequisite` for a dependency and `partial` for an increment.
+an observable result and a decisive check in `disproof`. Only `experiment`
+requires a `hypothesis`. Use `prerequisite` for a dependency and `partial`
+for an increment. Except for repairs, all targeted goals must appear in
+`focusGoals`. Include necessary cross-cutting goals there.
 When no outcomes remain, target the item itself for packaging. `submit` requires
 all outcomes and no blockers. `repair` targets the item and an open blocker.
-When a whole group is verified, repairs may target its members' focus goals.
+A repair can address a blocker on any active goal, including a different
+group member, before or after verification. For a finding without a goal,
+use `goalIds: []`, the matching `code_review` or `art_pass` origin and the
+finding key as `gapKey`. Keep the repair limited to the cited blocker.
 A supporting component can be used in a check. Work on a separate deliverable
 must wait. The controller checks IDs. Reviewers still need to check that the
 proposed work actually serves the named outcome. If no authorized work

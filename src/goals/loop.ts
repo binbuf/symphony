@@ -1022,7 +1022,6 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
     if(calibration && !probe)throw new UsageError('Calibration requires a progressProbe',4);
     let calibrationReady=!calibration;
     let referenceVerified=false;
-    let repairGoals:string[]|undefined;
     for(const id of rules.flatMap(rule=>rule.focusGoals ?? [])){
       if(!activeGoals.some(g=>g.id===id))throw new UsageError('Unknown calibration focus goal '+id,4);
     }
@@ -1070,12 +1069,7 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
             const proof=groupProof(c,group);
             const waiting=blocked?proof.entries.filter(e=>!e.approved):requestGroup(c,group,proof);
             if(!waiting.length){calibrationReady=true;continue;}
-            if(blocked){
-              // When the entire group has evidence the only permitted action
-              // is repair. A blocker can belong to any member of the group.
-              if(rule.checkpoint)repairGoals=[...new Set(group.flatMap(r=>r.focusGoals??[]))];
-              break;
-            }
+            if(blocked)break;
             const references=proof.entries.map(e=>
               e.rule.item+' · '+(e.rule.manifest??'progress probe')+' · revision '+e.proof.revision+
               ' · '+(e.approved?'approved':'awaiting owner'));
@@ -1193,7 +1187,7 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
         for(const k of actionKeys(h.selected))rejectedApproaches.set(k,h.selected.approach);
     }
     const focus = !calibrationReady && calibration?.focusGoals ? {
-      item:calibration.item,goalIds:repairGoals??calibration.focusGoals,verified:referenceVerified,checkpoint,
+      item:calibration.item,goalIds:calibration.focusGoals,verified:referenceVerified,checkpoint,
       blockers:openBlockingFindings(ctx.store,ctx.taskSet,ctx.config).map(f=>f.finding_key),
     } : undefined;
     const gapPrompt = buildGapAnalysisPrompt({
@@ -1354,7 +1348,9 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
         ...rejections.filter(p=>p.goals.some(g=>next.goalIds.includes(g))||p.keys.some(k=>keys.includes(k))).map(p=>
           'Advisor must reject a renamed retry. Require a materially different hypothesis or test. Retain all obligations and revalidate prior evidence. '+JSON.stringify(p)),
         `Gap Analysis rationale: ${decision.rationale}`,
-        checkpoint ? 'Stay inside this checkpoint. Reject standalone work on supporting components or claims beyond the specified outcome. '+JSON.stringify(checkpoint) : '',
+        checkpoint ? (next.milestone?.route==='repair'
+          ? 'Limit the repair to the cited blocking finding. Reject unrelated work even on the affected goals. '
+          : 'Stay inside this checkpoint. Reject standalone work on supporting components or claims beyond the specified outcome. ')+JSON.stringify(checkpoint) : '',
         next.milestone ? JSON.stringify(next.milestone) : '',
         `Why highest-value next action: ${next.selectionRationale}`,
         `Alternatives deferred: ${next.alternativesDeferred}`,

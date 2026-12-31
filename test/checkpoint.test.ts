@@ -77,10 +77,70 @@ test('checkpoint restricts every route and distinguishes experiments, increments
   assert.equal(check('deliver'),false);
   assert.equal(check('independent'),false);
   assert.equal(check('repair','release'),true);
-  assert.equal(check('repair','release',['G02']),false);
+  assert.equal(check('repair','release',['G02']),true);
+  assert.equal(check('repair','release',['unknown']),false);
+  assert.equal(check('repair','release',['G02'],'second'),false);
+  assert.equal(check('repair','recovery',['G02']),false);
   assert.equal(check('submit','release'),false);
   focus.blockers=[];
   assert.equal(check('submit','release'),false);
   focus.checkpoint=checkpointFocus(rules[0],['restart','recovery'],state);
   assert.equal(check('submit','release'),true);
+  assert.equal(check('submit','release',['G02']),false);
+});
+
+function proposal(route:string,opts:{
+  goalIds?:string[];origin?:string;finding?:string;verified?:boolean;
+  hypothesis?:string;disproof?:string|null;legacy?:boolean;
+}={}){
+  const goalIds=opts.goalIds??['G01'];
+  const repair=route==='repair', finding=opts.finding??'wrong-format';
+  const focus={item:'release',goalIds:['G01'],verified:opts.verified??false,
+    blockers:repair?['wrong-format','wrong-label']:[],
+    checkpoint:checkpointFocus(rules[0],opts.verified||route==='submit'?rules[0].checkpoint.required:[],checkpointStates(rules,[])[0])};
+  const activeGoals=['G01','G02'].map(id=>({id,priority:'must'} as GoalRow));
+  return parseAndValidateGapResponse(JSON.stringify({
+    decision:'next_task',rationale:'Complete the import reference',
+    goalStatuses:activeGoals.map(g=>({id:g.id,status:'partial',remaining:'needs import',evidence:'missing import'})),
+    gaps:goalIds.length?[{key:'import',goalIds,summary:'missing import'}]:[],
+    nextTask:{title:'Restore imports',goalIds,origin:opts.origin??'goal_gap',gapKey:goalIds.length?'import':finding,
+      addressesFindings:repair?[finding]:[],
+      milestone:opts.legacy?undefined:{route,checkpoint:'release',outcome:repair||route==='submit'?'release':'restart',
+        impact:'Restore saved rows on restart',observable:'Reload and compare saved rows'},
+      hypothesis:opts.hypothesis,disproof:opts.disproof===null?undefined:opts.disproof??'Restart loses rows',
+      selectionRationale:'Needed by owner',alternativesDeferred:'After the import',
+      specMarkdown:'## Goal\nImport\n## Scope\nParser\n## Done when\nReload restores the table'}
+  }),{activeGoals,allowedVerifyProfiles:[],focus:opts.legacy?undefined:focus,
+      openFindingKeys:new Set(['wrong-format','wrong-label','minor']),
+      openFindingKinds:new Map([['wrong-format','code_review'],['wrong-label','art_pass'],['minor','code_review']])});
+}
+
+test('checkpoint repairs can clear inherited blockers before and after reference verification',()=>{
+  for(const verified of [false,true]){
+    const fix={verified,origin:'code_review',hypothesis:'Invalid format discards rows'};
+    for(const goalIds of [[],['G02']]){
+      assert.equal(proposal('repair',{...fix,goalIds}).ok,true);
+      assert.equal(proposal('repair',{...fix,goalIds,origin:'art_pass',finding:'wrong-label'}).ok,true);
+      assert.equal(proposal('repair',{...fix,goalIds,finding:'minor'}).ok,false);
+      assert.equal(proposal('repair',{...fix,goalIds,finding:'closed'}).ok,false);
+      assert.equal(proposal('repair',{...fix,goalIds,origin:'art_pass'}).ok,false);
+    }
+    assert.equal(proposal('repair',{...fix,goalIds:[],origin:'goal_gap'}).ok,false);
+  }
+  for(const route of ['partial','experiment','prerequisite','submit']){
+    assert.equal(proposal(route,{goalIds:['G02'],hypothesis:'Invalid format discards rows'}).ok,false);
+  }
+});
+
+test('only checkpoint experiments require a hypothesis, all routes require a decisive check',()=>{
+  for(const route of ['prerequisite','partial','repair','submit']){
+    assert.equal(proposal(route).ok,true,route);
+    assert.equal(proposal(route,{disproof:null}).ok,false,route);
+  }
+  assert.equal(proposal('experiment').ok,false);
+  assert.equal(proposal('experiment',{hypothesis:'Rows are dropped'}).ok,true);
+  assert.equal(proposal('experiment',{hypothesis:'Rows are dropped',disproof:null}).ok,false);
+  assert.equal(proposal('partial',{legacy:true}).ok,false);
+  assert.equal(proposal('partial',{legacy:true,disproof:null}).ok,true);
+  assert.equal(proposal('partial',{legacy:true,disproof:null,hypothesis:'Rows are dropped'}).ok,false);
 });
