@@ -9,12 +9,26 @@ import type { ClassifyHints, LineParser, NormalizedEvent, Provider } from './typ
  * conflicting `--effort` flag.
  */
 export class AntigravityParser implements LineParser {
+  readonly requiresResult = true;
   private readonly h: ClassifyHints = newHints();
+  private readonly responses = new Map<number, { conversation?: string; text: string; state: string }>();
   private sessionId?: string;
   private lastText = '';
   private initEmitted = false;
 
   hints(): ClassifyHints { return this.h; }
+
+  // agy concatenates narration and the final answer in result.response. Only
+  // trust step boundaries when they account for the entire returned transcript.
+  private finalResponse(aggregate: string) {
+    const steps = [...this.responses].sort(([a], [b]) => a - b).map(([, step]) => step);
+    if (steps.some(s => s.state !== 'DONE' || (s.conversation && s.conversation !== this.sessionId))) {
+      return { text: aggregate, complete: false };
+    }
+    const final = steps.filter(s => s.text.trim()).at(-1);
+    const text = final && steps.map(s => s.text).join('') === aggregate ? final.text : aggregate;
+    return { text, complete: !steps.length || !!aggregate.trim() };
+  }
 
   private collectUsage(record: Record<string, unknown>): void {
     const usage = usageFrom(record.usage) ?? usageFrom(record.stats) ?? usageFrom(record);
@@ -53,7 +67,18 @@ export class AntigravityParser implements LineParser {
     if (type === 'step_update' && isRecord(ev.step_update)) {
       const step = ev.step_update;
       const conversation = str(step.conversation_id) ?? this.sessionId;
-      if (step.step_type !== 'tool' || !conversation || !Number.isSafeInteger(step.step_index)) return out;
+      const index = step.step_index;
+      if (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0) return out;
+      if (step.step_type === 'agent_response') {
+        const prior = this.responses.get(index);
+        if (prior && prior.state !== 'ACTIVE') return out;
+        const text = (prior?.text ?? '') + (str(step.text_delta) ?? '');
+        const state = step.error ? 'ERROR' : String(step.state);
+        this.responses.set(index, { conversation, text, state });
+        if (state === 'DONE' && text.trim()) out.push({ kind: 'text', text });
+        return out;
+      }
+      if (step.step_type !== 'tool' || !conversation) return out;
       const toolId = conversation + '/' + String(step.step_index);
       const info = isRecord(step.tool_info) ? step.tool_info : {};
       const name = str(step.tool_name) ?? str(info.name) ?? 'tool';
@@ -92,10 +117,11 @@ export class AntigravityParser implements LineParser {
       || (ev.result !== undefined && ev.usage !== undefined);
     if (isResult) {
       this.collectUsage(ev);
-      const text = toText(ev.result ?? ev.response ?? ev.text ?? ev.content ?? (msg ? msg.content : undefined) ?? this.lastText);
+      const aggregate = toText(ev.result ?? ev.response ?? ev.text ?? ev.content ?? (msg ? msg.content : undefined) ?? this.lastText);
+      const { text, complete } = this.finalResponse(aggregate);
       const deniedActions = Array.isArray(ev.denied_actions) ? ev.denied_actions : [];
       const denied = deniedActions.length > 0;
-      const ok = ev.is_error !== true && ev.ok !== false && ev.success !== false
+      const ok = complete && ev.is_error !== true && ev.ok !== false && ev.success !== false
         && status !== 'error' && status !== 'failed' && status !== 'failure' && status !== 'cancelled' && status !== 'canceled' && status !== 'interrupted' && status !== 'invalid'
         && !(denied && !text.trim());
       if (!ok && text) this.h.errorTexts.push(text);
@@ -169,7 +195,7 @@ export const antigravityProvider: Provider = {
     // and attach the prompt with `-p=<prompt>` as the final argument.
     const files=o.imageFiles??[];
     if(files.length && (!o.readOnly || files.length!==o.attachments?.length))throw Error('Invalid file review');
-    const args = ['--output-format', files.length?'stream-json':'json'];
+    const args = ['--output-format', 'stream-json'];
     if (o.readOnly) {
       assertReadOnlyExtraArgs('antigravity', o.extraArgs);
     } else if (o.autoApprove) {

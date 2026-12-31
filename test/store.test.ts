@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { DEFAULTS } from '../src/config.js';
-import { openBlockingFindings } from '../src/goals/review.js';
+import { openBlockingFindings, recoverTaskReviews } from '../src/goals/review.js';
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -261,6 +261,39 @@ test('listEvents returns the newest N events ascending by default, while afterId
   } finally {
     store.close();
   }
+});
+
+test('review retry is atomic, scoped to unchanged task evidence, and never retries a capture defect', t => {
+  const db = openMemoryStore();
+  t.after(() => db.close());
+  db.createRun({ id: 'old', pid: 1, status: 'halted' });
+  db.createRun({ id: 'resume', pid: 2, status: 'running' });
+  const failed = {
+    runId: 'old', cycleNum: 2, passKind: 'art_pass' as const, triggerReason: 'every_task',
+    sourceTaskId: 'D01', reviewedTreeSha: 't', goalsSha256: 'g', designManifestSha256: 'd',
+    baseSha: 'base', reviewPolicy: 'review-v1:task-captures:' + 'a'.repeat(64),
+    status: 'failed' as const, summary: 'Malformed result', coveredFiles: ['view.ts'],
+  };
+  const old = db.createReviewPass(failed);
+  const invalid = 'review-v1:invalid-task-captures';
+  const held = [
+    { reviewPolicy: invalid, verdict: 'needs_work', completedAt: 'now' },
+    { reviewPolicy: invalid }, { completedAt: 'now' }, { verdict: 'needs_work' },
+    { goalsSha256: 'changed' }, { designManifestSha256: 'changed' }, { reviewedTreeSha: 'changed' },
+    { taskSet: 'other' }, { reviewScope: 'holistic' as const, sourceTaskId: null },
+  ].map(overrides => db.createReviewPass({ ...failed, ...overrides }));
+  const opts = { taskSet: 'default', runId: 'resume', tree: 't', goals: 'g', design: 'd', retry: true };
+  assert.deepEqual(recoverTaskReviews(db, { ...opts, retry: false }), []);
+  assert.throws(() => recoverTaskReviews(db, { ...opts, runId: 'missing' }), /FOREIGN KEY/i);
+  assert.deepEqual(db.getReviewPass(old.id), old);
+  const [{ pass }] = recoverTaskReviews(db, opts);
+  assert.equal(pass.status, 'pending');
+  assert.equal(pass.review_policy, failed.reviewPolicy);
+  assert.equal(pass.cycle_num, failed.cycleNum);
+  assert.equal(pass.session_id, null);
+  assert.deepEqual(db.getReviewPass(old.id), { ...old, status: 'superseded' });
+  assert.deepEqual(recoverTaskReviews(db, opts), []);
+  for (const row of held) assert.deepEqual(db.getReviewPass(row.id), row);
 });
 
 test('only a holistic review on the goal baseline covers release after migration', () => {

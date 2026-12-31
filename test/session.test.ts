@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { openRunSinks } from '../src/logger.js';
 import { claudeProvider } from '../src/providers/claude.js';
+import { antigravityProvider } from '../src/providers/antigravity.js';
 import { startSession } from '../src/session.js';
 
 const script = (lines: unknown[], exit = 0, stderr?: string, sleepMs = 0) => `
@@ -27,6 +28,30 @@ function run(js: string, over: Partial<Parameters<typeof startSession>[0]> = {})
   });
   return { s, sinks, dir };
 }
+
+test('agy step narration stays in the audit log, never substitutes for a terminal response', async () => {
+  const step = (step_index: number, state: string, text_delta?: string) => ({
+    event: 'step_update', step_update: { conversation_id: 's', step_type: 'agent_response', step_index, state, text_delta },
+  });
+  const answer = '{"verdict":"clean"}\n';
+  const steps = [
+    step(1, 'ACTIVE', 'Inspecting'), step(1, 'DONE', ' files\n'),
+    step(3, 'DONE'), step(5, 'ACTIVE', answer.slice(0, 8)), step(5, 'DONE', answer.slice(8)),
+    step(6, 'DONE'), step(6, 'DONE'),
+  ];
+  for (const complete of [true, false]) {
+    const result = { event: 'result', result: { conversation_id: 's', status: 'SUCCESS', response: 'Inspecting files\n' + answer } };
+    const { s, sinks } = run(script(complete ? [...steps, result] : steps), { provider: antigravityProvider });
+    const out = await s.done;
+    await sinks.close();
+    assert.equal(out.allText, 'Inspecting files\n\n' + answer);
+    assert.equal(out.sawResult, complete);
+    assert.equal(out.result.ok, complete);
+    if (complete) assert.equal(out.result.text, answer);
+    else assert.equal(out.result.errorSubtype, 'missing_result');
+    assert.match(readFileSync(sinks.logPath, 'utf8'), /Inspecting files/);
+  }
+});
 
 test('normal session: events accumulate, result captured, files written', async () => {
   const { s, sinks } = run(script([

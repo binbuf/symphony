@@ -91,7 +91,7 @@ test('read-only provider commands enforce flags/config and never bypass sandbox'
   assert.equal(agy.args.includes('--workspace'), false);
   assert.equal(modelEncodesEffort('gemini-4-neon-high'), true);
   assert.equal(agy.args.includes('--effort'), false, 'effort-encoded model slug must not conflict with --effort');
-  assert.deepEqual(agy.args.slice(0, 2), ['--output-format', 'json']);
+  assert.deepEqual(agy.args.slice(0, 2), ['--output-format', 'stream-json']);
   assert.equal(agy.args[agy.args.length - 1], '-p=hello', 'agy 1.6.4 needs the prompt attached to -p=');
   assert.ok(!agy.args.includes('-p'), 'a bare -p would consume the following flag as its prompt');
   const settingsArg = agy.args.find((a) => a.startsWith('--settings='));
@@ -99,8 +99,36 @@ test('read-only provider commands enforce flags/config and never bypass sandbox'
   const agySettings = JSON.parse(settingsArg!.slice('--settings='.length)) as { permissions?: { allow?: string[] } };
   assert.deepEqual(agySettings.permissions?.allow, ['command(*)', 'read_file(*)']);
   const agyPlain = antigravityProvider.buildCommand({ ...baseOpts, readOnly: false, model: 'gemini-4-neon', variant: 'high' });
+  assert.deepEqual(agyPlain.args.slice(0, 2), ['--output-format', 'stream-json']);
   assert.ok(agyPlain.args.includes('--effort'));
   assert.ok(agyPlain.args.includes('--dangerously-skip-permissions'));
+});
+
+test('Antigravity uses only confirmed step boundaries and never extracts JSON from prose', () => {
+  const answer = '{"verdict":"clean"}';
+  function parse(steps: [string, string][], response: string) {
+    const parser = new AntigravityParser();
+    const messages = steps.flatMap(([state, text_delta], step_index) => parser.parse(JSON.stringify({
+      event: 'step_update', step_update: { conversation_id: 's', step_type: 'agent_response', step_index, state, text_delta },
+    })));
+    const result = parser.parse(JSON.stringify({ event: 'result', result: { conversation_id: 's', status: 'SUCCESS', response } }))
+      .find(e => e.kind === 'result')!;
+    assert.deepEqual(messages.filter(e => e.kind === 'text').map(e => e.text),
+      steps.filter(([state, text]) => state === 'DONE' && text.trim()).map(([, text]) => text));
+    return result;
+  }
+  const mixed = 'Working\n' + answer;
+  const steps: [string, string][] = [['DONE', 'Working\n'], ['DONE', answer]];
+  assert.deepEqual(controlJson(parse(steps, mixed).text), { verdict: 'clean' });
+  assert.equal(controlJson(parse([['DONE', mixed]], mixed).text), undefined);
+  assert.equal(parse(steps, mixed + ' trailing').text, mixed + ' trailing');
+  assert.equal(parse(steps, 'unseen ' + mixed).text, 'unseen ' + mixed);
+  assert.equal(parse([], mixed).text, mixed);
+  assert.equal(parse(steps, '').ok, false);
+  for (const state of ['ACTIVE', 'FAILED', 'ERROR', 'CANCELLED']) {
+    assert.equal(parse([['DONE', 'Working\n'], [state, answer]], mixed).text, mixed);
+    assert.equal(parse([[state, answer]], answer).ok, false);
+  }
 });
 
 test('Antigravity adapter parses JSON events, usage and cost', () => {

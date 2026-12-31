@@ -173,6 +173,37 @@ export function reviewConflict(out: ReviewPassOutput, open: ReviewFindingRow[], 
   if (out.verdict !== expected) return 'verdict contradicts outstanding findings, expected ' + expected;
 }
 
+/** Recover only unfinished task reviews. Holistic coverage belongs to the stop protocol. */
+export function recoverTaskReviews(store: SymphonyStore, opts: {
+  taskSet: string; runId: string; tree: string; goals: string; design: string; retry?: boolean;
+}) {
+  return store.transaction(() => {
+    const recovered: { failed: number; pass: ReviewPassRow }[] = [];
+    const failures = store.listReviewPasses({ taskSet: opts.taskSet, reviewedTreeSha: opts.tree, status: 'failed' });
+    for (const old of failures) {
+      if (old.review_scope !== 'task_diff' || !old.source_task_id || old.verdict !== null || old.completed_at !== null ||
+          old.review_policy === 'review-v1:invalid-task-captures' || old.goals_sha256 !== opts.goals ||
+          old.design_manifest_sha256 !== opts.design) continue;
+      if (!opts.retry && store.getRun(old.run_id)?.halt_category !== 'review_unavailable') continue;
+      // An interrupted rebuttal is bound to the original pass ID. Never reset its budget.
+      if (pending(store, opts.taskSet, old.pass_kind, String(old.id))) {
+        store.updateReviewPass(old.id, { status: 'pending' });
+        continue;
+      }
+      store.updateReviewPass(old.id, { status: 'superseded' });
+      const pass = store.createReviewPass({
+        runId: opts.runId, taskSet: opts.taskSet, cycleNum: old.cycle_num, passKind: old.pass_kind,
+        triggerReason: old.trigger_reason, sourceTaskId: old.source_task_id, baseSha: old.base_sha,
+        reviewedTreeSha: old.reviewed_tree_sha, goalsSha256: old.goals_sha256, designManifestSha256: old.design_manifest_sha256,
+        reviewScope: old.review_scope, reviewPolicy: old.review_policy ?? undefined, coveredFiles: old.coveredFiles,
+        summary: 'Retry of incomplete review #' + old.id,
+      });
+      recovered.push({ failed: old.id, pass });
+    }
+    return recovered;
+  });
+}
+
 /**
  * Enqueue due post-task `review_passes` rows inside the SAME SQLite transaction that marks a
  * synthesized task `done` (eliminating any crash window between task completion and review scheduling).

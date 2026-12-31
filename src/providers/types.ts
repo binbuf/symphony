@@ -126,6 +126,8 @@ export interface ClassifyHints {
 }
 
 export interface LineParser {
+  /** Intermediate messages are never a substitute for the provider's terminal result. */
+  readonly requiresResult?: boolean;
   parse(line: string): NormalizedEvent[];
   hints(): ClassifyHints;
 }

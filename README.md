@@ -530,6 +530,18 @@ Codex uses native PNG input. Antigravity requires successful correlated read_fil
 in its stream. Unsupported providers, modalities, missing observations and stale evidence
 fail closed. The synthetic pilot's audio/video capabilities do not imply real provider support.
 
+All Antigravity sessions use `stream-json`. Symphony logs each completed response
+step and uses the last nonempty one as the answer when the steps reproduce the
+provider's whole response. Otherwise the aggregate must stand on its own.
+An incomplete stream cannot certify a review.
+
+After a `review_unavailable` halt, restart in goals mode. Before planning, Symphony
+reissues unfinished task reviews for the same task set, candidate tree, goals and
+design. Use `--retry` for an unfinished review after other failures. The original
+failure remains in the audit history and the replacement inherits its capture
+binding. A changed capture stops the retry. A recorded verdict or an invalid
+initial capture package is never retried by this recovery step.
+
 In a standard goal run use `symphony capture-tree` after the final source and ledger
 edits to obtain the revision for the manifest. Pass the same task set, goals and config
 overrides as the run. Check it again after capturing. This command uses a temporary

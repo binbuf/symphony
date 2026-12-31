@@ -269,11 +269,11 @@ export function startSession(o: SessionOpts): Session {
     if (!result) {
       result = {
         kind: 'result',
-        ok: exitCode === 0 && !sawError && !flags.timedOut && !flags.stalled && !flags.interrupted && !spawnError,
+        ok: !parser.requiresResult && exitCode === 0 && !sawError && !flags.timedOut && !flags.stalled && !flags.interrupted && !spawnError,
         text: texts.join('\n'),
         sessionId,
         costUsd,
-        errorSubtype: spawnError ? 'spawn_error' : flags.timedOut ? 'timeout' : flags.stalled ? 'stall' : flags.interrupted ? 'interrupted' : exitCode ? `exit_${exitCode}` : signal ?? undefined,
+        errorSubtype: spawnError ? 'spawn_error' : flags.timedOut ? 'timeout' : flags.stalled ? 'stall' : flags.interrupted ? 'interrupted' : exitCode ? `exit_${exitCode}` : signal ?? (parser.requiresResult ? 'missing_result' : undefined),
         synthesized: true,
         ...(usage ? { usage } : {}),
       };

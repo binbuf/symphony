@@ -58,7 +58,7 @@ import { buildDesignManifest, renderDesignContext, resolveEffectiveProtectedPath
 import { undispatched,discardSelection,steeringRevision,gateLedger, inputRevision, planningPolicy, readHandoff, saveHandoff, taskInput, type Ledger, type TaskHandoff } from './continuity.js';
 import { actionKeys,buildGapAnalysisPrompt, runLiveGapAnalysis } from './gap.js';
 import { loadGoalsDoc, type ParsedGoalsDoc } from './parser.js';
-import { enqueuePostTaskReviewsInTx, executeReviewPass, openBlockingFindings } from './review.js';
+import { enqueuePostTaskReviewsInTx, executeReviewPass, openBlockingFindings, recoverTaskReviews } from './review.js';
 import { decideStop, formatGoalCliFlags, recordPendingStop, runStopProtocol } from './stop.js';
 import { resolveGoalVerifyPlan } from './verify.js';
 
@@ -570,9 +570,20 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
   };
 
   /** Execute all pending durable review_passes for the current tree BEFORE planning another task. */
-  const drainPendingReviews = async (): Promise<RalphRunResult | undefined> => {
+  const drainPendingReviews = async (startup = false): Promise<RalphRunResult | undefined> => {
     const liveNonProtected = worktreeRevision(ctx.paths.root, ctx.exclude)?.tree;
     const liveCommitTree = commitTreeRevision(ctx.paths.root, ctx.protectedPaths)?.tree;
+    if (startup && liveNonProtected) {
+      const recovered = recoverTaskReviews(ctx.store, {
+        taskSet: ctx.taskSet, runId: ctx.runId, tree: liveNonProtected,
+        goals: goalsDoc.sha256, design: manifest.sha256, retry: flags.retry,
+      });
+      for (const { failed, pass } of recovered) {
+        const message = `Retrying incomplete ${pass.pass_kind} #${failed} as #${pass.id} for ${pass.source_task_id}`;
+        addEvent(ctx, { type: pass.pass_kind, taskId: pass.source_task_id!, message });
+        ctx.log.info(message);
+      }
+    }
     const pending = ctx.store.listReviewPasses({ taskSet: ctx.taskSet, status: 'pending' });
     for (const pass of pending) {
       const quit = quitAtBoundary(ctx, budgetState.processed);
@@ -902,7 +913,7 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
   // ── Step 0b: Complete all outstanding pending durable review_passes BEFORE Gap Analysis ──
   const beforeReviews = quitAtBoundary(ctx, budgetState.processed);
   if (beforeReviews) return beforeReviews;
-  const revHalt = await drainPendingReviews();
+  const revHalt = await drainPendingReviews(true);
   if (revHalt) return revHalt;
 
   // ── Step 0c: Optional Cycle 1 Baseline Verify (non-fatal evidence; refreshed after every task) ──

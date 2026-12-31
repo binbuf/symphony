@@ -12,6 +12,7 @@ import { reconcileOrphans, runDaemon } from '../src/daemon/index.js';
 import { runDoctor } from '../src/doctor.js';
 import { commitTreeRevision, createCheckpoint, snapshotProtectedDocs, worktreeRevision } from '../src/git.js';
 import { buildDesignManifest, loadGoalsDoc, resolveProtectedPaths, runGoalLoop } from '../src/goals/index.js';
+import { reviewedDelivery } from '../src/goals/progress.js';
 import { lintDocs } from '../src/lint.js';
 import { createLogger } from '../src/logger.js';
 import { resolvePaths } from '../src/paths.js';
@@ -2975,6 +2976,45 @@ test('contradictory needs_work cannot approve the tree', async () => {
     assert.equal(store.listReviewPasses()[0]?.status, 'failed');
     assert.equal(store.listSessions().filter(s => s.kind === 'code_review').length, 2);
   } finally { store.close(); }
+});
+
+test('review_unavailable restart reissues only the unfinished task review before planning and credits delivery', async t => {
+  const { dir, config, store, run } = oneSlice('export function greet(){return 42}');
+  t.after(() => store.close());
+  config.models.advisor = { provider: 'fake', model: 'reviewer' };
+  config.goals.artPass.cadence = 'every_task';
+  writeFakeFixture(dir, 'D01.art_pass.jsonl', 'unusable result');
+  const first = await run();
+  assert.equal(first.halt?.category, 'review_unavailable', first.reason);
+  const [code, failed] = store.listReviewPasses();
+  assert.equal(code.status, 'completed');
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.verdict, null);
+  assert.equal(failed.completed_at, null);
+  const task = store.getTask('D01')!;
+  const credited = () => reviewedDelivery(store, task, failed.reviewed_tree_sha, new Set());
+  assert.equal(credited(), false);
+
+  store.updateRun('contract', { status: 'halted', halt_category: first.halt!.category });
+  const runId = 'restart';
+  store.createRun({ id: runId, pid: process.pid, mode: 'goals', status: 'running' });
+  writeFakeFixture(dir, 'D01.art_pass.jsonl', JSON.stringify({ verdict: 'clean', summary: 'Reviewed' }));
+  writeFakeFixture(dir, 'gap_1.gap_analysis.jsonl', JSON.stringify({
+    decision: 'blocked', blockScope: 'global', rationale: 'Need input', blockReason: 'Need input', resumeInstructions: 'Provide input',
+    goalStatuses: [{ id: 'G01', status: 'blocked', evidence: 'Source not supplied', remaining: 'input' }, { id: 'G02', status: 'deferred' }],
+    gaps: [], lookahead: [],
+  }));
+  const result = await runGoalLoop({ paths: resolvePaths(dir), config, store, runId, taskSet: 'default', log: makeSilentLogger().log });
+  assert.match(result.reason ?? '', /Need input/);
+  assert.deepEqual(store.listSessions({ runId }).map(s => s.kind), ['art_pass', 'gap_analysis']);
+  assert.deepEqual(store.getReviewPass(code.id), code);
+  assert.deepEqual(store.getReviewPass(failed.id), { ...failed, status: 'superseded' });
+  const [replacement] = store.listReviewPasses({ passKind: 'art_pass', status: 'completed' });
+  assert.equal(replacement.run_id, runId);
+  assert.equal(replacement.source_task_id, task.id);
+  assert.equal(replacement.base_sha, failed.base_sha);
+  assert.deepEqual(replacement.coveredFiles, failed.coveredFiles);
+  assert.equal(credited(), true);
 });
 
 test('a clean review cannot replace the required greet behavior check', async () => {
