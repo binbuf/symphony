@@ -12,6 +12,7 @@ export interface OwnerReview {
   gate:'Reassessment'|'Calibration'|'Final approval'|'Art dispute'|'Proposal'|'Post-review'|'Review repairs'|'Milestone progress';
   task?:string;
   peers?:string[];
+  referenceTrees?:string[];
   replan?:boolean;
   manifest?:string;
   detail?:string;
@@ -31,6 +32,44 @@ export function pendingReview(paths:Paths,set:string,runId:string){
   if(!existsSync(file))return;
   const text=readFileSync(file,'utf8');
   if(text.startsWith(header+runId+' -->\n'))return {file,title:text.split('\n')[1]?.slice(2)};
+}
+
+// Rank by the actual references, then by shared goals so choices from earlier
+// iterations survive a recapture. Keep the original task and revision visible.
+function ownerChoices({store,taskSet}:RalphRunOptions,trees:string[]):string[]{
+  const choices=[
+    ...store.listReviewFindings({taskSet,status:'open'})
+      .filter(f=>f.classification==='subjective_judgment')
+      .map(f=>({task:f.source_task_id,tree:f.reviewed_tree_sha,key:f.pass_kind+':'+f.finding_key,
+        title:f.title,detail:f.detail,recommendation:f.recommendation,at:f.updated_at})),
+    ...store.listNotes({taskSet,category:'owner_review',modeScope:'goals',limit:-1})
+      .map(n=>({task:n.task_id,tree:n.candidate,key:'post:'+n.id,
+        title:n.title,detail:n.content,recommendation:'',at:n.created_at})),
+  ];
+  if(!choices.length)return [];
+  const tasks=new Map(store.listTasks(taskSet,{modeScope:'goals'}).map(t=>[t.id,t]));
+  const references=new Set(trees);
+  const goals=new Set<string>();
+  for(const t of tasks.values()){
+    if(![t.verified_tree_sha,t.final_non_protected_tree_sha,t.final_commit_tree_sha].some(sha=>sha && trees.includes(sha)))continue;
+    for(const id of t.goalIds)goals.add(id);
+    // Post-review notes record the full candidate, including protected files.
+    if(t.final_non_protected_tree_sha && trees.includes(t.final_non_protected_tree_sha) && t.final_commit_tree_sha)
+      references.add(t.final_commit_tree_sha);
+  }
+  const rank=(c:typeof choices[number])=>c.tree && references.has(c.tree)?0:
+    c.task && tasks.get(c.task)?.goalIds.some(id=>goals.has(id))?1:2;
+  choices.sort((a,b)=>rank(a)-rank(b)||b.at.localeCompare(a.at));
+  const lines=['','## Owner choices & deferred trade-offs','',
+    'These choices do not block approval. Check whether earlier observations still apply.',''];
+  for(const c of choices.slice(0,10)){
+    const context=['reference','related goal','other review'][rank(c)];
+    lines.push('- '+context+' · '+(c.task??'project')+' · tree '+(c.tree?.slice(0,12)??'unknown')+
+      ' · '+squash(c.key,120)+' — '+squash(c.title,160)+' — '+squash(c.detail,420)+
+      (c.recommendation?' '+squash(c.recommendation,220):''));
+  }
+  if(choices.length>10)lines.push('',(choices.length-10)+' more open choices. Add --findings to the goals command below for the full list.');
+  return lines;
 }
 
 // A disposable projection of controller state. Files never confer authority.
@@ -55,9 +94,11 @@ export function updateReviewCard(opts:RalphRunOptions,result?:RalphRunResult){
     const lines=[header+runId+' -->','# '+info.gate+(taskId?' · '+taskId:''),'',
       'Task set '+taskSet+(tree?' · tree '+tree:''),'','## Decision needed','',result.reason??result.halt?.reason??''];
     if(info.detail)lines.push('',squash(info.detail,1800));
-    const open=store.listReviewFindings({taskSet,status:'open',excludePreferences:true});
-    for(const f of open.filter(f=>info.pass?f.review_pass_id===info.pass:(info.gate==='Review repairs'||info.gate==='Milestone progress')).slice(0,10))
-      lines.push('- '+f.finding_key+' — '+squash(f.detail,350));
+    if(info.pass || info.gate==='Review repairs' || info.gate==='Milestone progress'){
+      const open=store.listReviewFindings({taskSet,status:'open',excludePreferences:true});
+      for(const f of open.filter(f=>!info.pass || f.review_pass_id===info.pass).slice(0,10))
+        lines.push('- '+f.finding_key+' — '+squash(f.detail,350));
+    }
     lines.push('','## Evidence','');
     for(const peer of info.peers??[])lines.push('- '+peer);
     if(info.checks)lines.push(squash(info.checks,1000));
@@ -90,6 +131,8 @@ export function updateReviewCard(opts:RalphRunOptions,result?:RalphRunResult){
     }
     const base=task?.base_sha??pass?.base_sha;
     if(base && tree && [base,tree].every(s=>/^[0-9a-f]{40,64}$/.test(s)))lines.push('Inspect changes with git diff '+base+' '+tree);
+    if(calibration || info.gate==='Final approval')
+      lines.push(...ownerChoices(opts,info.referenceTrees??(tree?[tree]:[])));
     const flags=formatGoalCliFlags(opts);
     lines.push('','## Next steps','');
     if(!info.replan && info.gate!=='Final approval')lines.push('Replace quoted placeholders with your own values.','');

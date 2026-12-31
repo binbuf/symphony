@@ -649,11 +649,15 @@ test('combined calibration records progress before peers, waits once and takes s
   const combined=await run('both',['a','b']);
   assert.match(combined,/approve --global calibration\/a/);
   assert.match(combined,/approve --global calibration\/b/);
+  const revision=combined.match(/revision ([0-9a-f]{40,64})/)![1];
+  store.addNote({category:'owner_review',modeScope:'goals',candidate:revision,
+    title:'Layout',content:'compact or spacious',importance:1});
   const approve=(item:string,approver:string)=>approveCommand(paths,'__goals_global__','calibration/'+item,{global:true,approver,config,log});
   const lost=await run('lost',['b']);
   assert.doesNotMatch(lost,/approve --global/);
   assert.throws(()=>approve('b','other'),/No pending/);
-  await run('restored',['a','b']);
+  const restored=await run('restored',['a','b']);
+  assert.match(restored,/reference · project · tree .*post:.*compact or spacious/);
   assert.throws(()=>approve('b','lead'),/Expected calibration/);
   assert.equal(approve('b','other'),0);
   assert.throws(()=>approve('b','other'),/already approved/);

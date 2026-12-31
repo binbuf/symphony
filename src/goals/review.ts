@@ -321,6 +321,8 @@ export function buildReviewPassPrompt(opts: {
     isArt
       ? 'Report only what you can inspect. Mark unseen rendered media unassessed. Audit visual hierarchy, layout ergonomics, responsiveness, typography, contrast/accessibility, micro-copy, empty/loading/error states, interactive craft, and alignment with the design docs.'
       : 'Audit cross-task architectural coherence, adherence to design docs & ADRs, abstraction boundaries, dead code/duplication, error-handling invariants, security/data integrity, and test depth.',
+    isArt ? 'In the summary describe what a user can perceive in ordinary use, what limits the result and what remains unassessed. Respect the stated milestone scope. Stills alone cannot establish motion stability, headset optics, stereo fusion, comfort or sustained performance.' : '',
+    isArt ? 'A missed explicit requirement is mandatory_defect. If observable limitations such as faint or localized changes undermine the intended user experience within scope, report material_defect with evidence and impact. Reserve subjective_judgment for genuine trade-offs after that outcome is achieved. Further possible polish alone is never a defect.' : '',
     `## GOALS.md\n${opts.goalsDoc.raw}`,
     `## Design Docs\n${opts.designContext}`,
     `Scope: ${opts.pass.review_scope} from ${opts.pass.base_sha} to ${opts.pass.reviewed_tree_sha}. Check integration boundaries and cross-task regressions.`,

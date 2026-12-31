@@ -375,9 +375,9 @@ export function goalsCommand(
     const assessments = store.listGapAssessments({ taskSet, limit: 10 });
     const reviewPasses = store.listReviewPasses({ taskSet, limit: 50 });
     const findings = opts.findings
-      ? store.listReviewFindings({ taskSet, limit: 200 })
+      ? store.listReviewFindings({ taskSet })
       : store.listReviewFindings({ taskSet, status: 'open', limit: 200 });
-    const preferences=store.listNotes({taskSet,category:'owner_review',modeScope:'goals',limit:10000});
+    const preferences=store.listNotes({taskSet,category:'owner_review',modeScope:'goals',limit:opts.findings?-1:10000});
     return { state, goals, assessments, reviewPasses, findings, preferences, progress:progressView(store,taskSet,'goals',{paths,config}) };
   });
 

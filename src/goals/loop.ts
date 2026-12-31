@@ -1067,7 +1067,8 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
             const reason='Inspect the verified references together. Record each outstanding decision separately.\n'+commands.join('\n');
             addEvent(ctx,{type:'pending_human',message:reason});
             return {status:'paused',exitCode:0,processed:budgetState.processed,reason,review:{
-              gate:'Calibration',peers:references,checks:'All group items verified. No open blocking findings.'}};
+              gate:'Calibration',peers:references,referenceTrees:proof.entries.map(e=>e.proof.revision),
+              checks:'All group items verified. No open blocking findings.'}};
           }catch(error){
             if(!(error instanceof UsageError))throw error;
             invalidateGroupRequest(ctx.store,ctx.taskSet);

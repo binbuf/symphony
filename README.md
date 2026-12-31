@@ -505,6 +505,13 @@ approval pauses. Named task sets have separate suffixed files. The card summariz
 decision, available checks, matching evidence and commands. It is refreshed on pause and
 cleared on resume. Editing it has no effect on approvals.
 
+Calibration and final approval cards show up to ten open owner choices from independent
+reviews and task post-review. Choices from the reference revisions appear first, followed
+by those from tasks with shared goals. Check the originating task and tree before applying
+an earlier observation. Use `symphony goals --findings` for the full list. Art reviewers describe
+the effect in ordinary use and the limits of the supplied evidence. Optional polish alone
+does not justify a repair.
+
 For standard-mode review of artifacts outside Git, configure `goals.artPass`. Example
 
 ```yaml

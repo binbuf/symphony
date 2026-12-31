@@ -11,8 +11,9 @@ import {approveCalibration,calibrated,requestCalibration} from '../src/goals/cal
 import {buildContextPack} from '../src/ralph/context.js';
 import {buildWatchContext,WatchMonitor} from '../src/monitors/watch.js';
 import {inputRevision} from '../src/goals/continuity.js';
-import {reviewConflict} from '../src/goals/review.js';
-import {updateReviewCard,reviewFile} from '../src/goals/handoff.js';
+import {buildReviewPassPrompt,reviewConflict} from '../src/goals/review.js';
+import {parseGoalsDoc} from '../src/goals/parser.js';
+import {updateReviewCard,reviewFile,type OwnerReview} from '../src/goals/handoff.js';
 import {acknowledgeFinding,captureTree} from '../src/commands.js';
 import {runAdvisorPostReview,parseReviewVerdict} from '../src/advisor/index.js';
 import {deliberate} from '../src/advisor/protocol.js';
@@ -87,6 +88,66 @@ test('preferences remain visible to the owner without affecting later verdicts o
   assert.equal(acknowledgeFinding(paths,'post:'+note.id,'lead'),0);
   assert.equal(store.getNote(note.id)?.state,'resolved');
   assert.deepEqual(store.listReviewFindings({status:'open'}).map(f=>f.finding_key),['missing']);
+});
+
+test('owner cards prioritize grouped references and earlier shared goals without reviving closed choices',t=>{
+  const paths=resolvePaths(tempDir()),store=openStore(paths);t.after(()=>store.close());
+  const args={paths,config:structuredClone(DEFAULTS),store,taskSet:'default',runId:'r',log:createLogger()};
+  store.createRun({id:'r',pid:1,mode:'goals'});
+  const a='a'.repeat(40),b='b'.repeat(40),full='c'.repeat(40),old='d'.repeat(40);
+  for(const [id,goal,revision] of [['D01','G01',old],['D02','G01',a],['D03','G02',b]]){
+    store.upsertTask({id,title:id,modeScope:'goals',goalIds:[goal],finalNonProtectedTreeSha:revision,
+      finalCommitTreeSha:id==='D03'?full:revision});
+  }
+  const pass=store.createReviewPass({runId:'r',cycleNum:1,passKind:'art_pass',triggerReason:'every_task',
+    sourceTaskId:'D01',reviewedTreeSha:old,goalsSha256:'g',designManifestSha256:'d'});
+  const choice={runId:'r',cycleNum:1,reviewPassId:pass.id,passKind:'art_pass' as const,reviewedTreeSha:old,
+    sourceTaskId:'D01',classification:'subjective_judgment' as const,severity:'low' as const,
+    category:'style',title:'Tone',detail:'warm or cool',recommendation:'compare tones'};
+  store.upsertReviewFinding({...choice,findingKey:'tone'});
+  store.upsertReviewFinding({...choice,findingKey:'closed'});
+  acknowledgeFinding(paths,'art_pass:closed','lead');
+  store.upsertReviewFinding({...choice,findingKey:'defect',classification:'material_defect'});
+  store.upsertReviewFinding({...choice,findingKey:'foreign',taskSet:'other'});
+  const note={modeScope:'goals' as const,category:'owner_review',importance:1 as const,title:'Layout',content:'two layouts'};
+  const post=store.addNote({...note,taskId:'D03',candidate:full,content:'two layouts for navigation'});
+  store.addNote({...note,taskSet:'other',title:'private'});
+  store.addNote({...note,modeScope:'roadmap',title:'roadmap'});
+  store.addNote({...note,title:'other choice'});
+  const render=(review:OwnerReview)=>{
+    updateReviewCard(args,{exitCode:0,status:'paused',processed:1,reason:'check',review});
+    return readFileSync(reviewFile(paths,'default'),'utf8');
+  };
+  const grouped=render({gate:'Calibration',peers:['one','two'],referenceTrees:[a,b]});
+  assert.match(grouped,/Owner choices & deferred trade-offs/);
+  assert.match(grouped,/reference · D03 · tree c{12} · post:\d+.*two layouts/);
+  assert.match(grouped,/related goal · D01 · tree d{12} · art_pass:tone.*compare tones/);
+  assert.ok(grouped.indexOf('two layouts')<grouped.indexOf('warm or cool'));
+  assert.ok(grouped.indexOf('warm or cool')<grouped.indexOf('other choice'));
+  assert.doesNotMatch(grouped,/closed|defect|foreign|private|roadmap/);
+  assert.doesNotMatch(render({gate:'Proposal'}),/Owner choices|warm or cool|two layouts/);
+  assert.match(render({gate:'Final approval',tree:old}),/reference · D01/);
+  for(let i=0;i<12;i++)store.addNote({...note,title:'extra '+i});
+  assert.match(render({gate:'Calibration',tree:a}),/warm or cool[\s\S]*5 more open choices.*--findings/);
+  acknowledgeFinding(paths,'post:'+post.id,'lead');
+  acknowledgeFinding(paths,'art_pass:tone','lead');
+  assert.doesNotMatch(render({gate:'Final approval',tree:b}),/art_pass:tone|two layouts for navigation/);
+  assert.equal(store.listApprovals('__calibration__').length,0);
+});
+
+test('ordinary-use impact and still-image limits belong to independent art review only',t=>{
+  const store=openMemoryStore();t.after(()=>store.close());
+  store.createRun({id:'r',pid:1,mode:'goals'});
+  const prompt=(passKind:'art_pass'|'code_review')=>buildReviewPassPrompt({
+    pass:store.createReviewPass({runId:'r',cycleNum:1,passKind,triggerReason:'every_task',
+      reviewedTreeSha:'a',goalsSha256:'g',designManifestSha256:'d'}),
+    goalsDoc:parseGoalsDoc('# Test'),designContext:'',diff:'',openFindings:[],
+    minBlockingSeverity:'medium',readOnlyEvidenceMode:true});
+  const art=prompt('art_pass');
+  assert.match(art,/ordinary use.*unassessed/);
+  assert.match(art,/Stills alone cannot establish motion stability.*stereo fusion/);
+  assert.match(art,/mandatory_defect.*localized.*material_defect.*subjective_judgment.*polish alone is never a defect/);
+  assert.doesNotMatch(prompt('code_review'),/Stills alone|ordinary use/);
 });
 
 test('an open owner choice may drop from medium to low without relaxing defect protections',t=>{
