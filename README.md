@@ -481,6 +481,53 @@ In goal mode, a repair completing all selected checks on the same candidate in t
 current task can proceed directly to review. Changed inputs, deferred profiles and fresh
 review entry still require verification. Final acceptance checks remain separate.
 
+### Bound the work before an owner decision
+
+For a stricter boundary, add `checkpoint` to the active calibration rule.
+Use stable, project-defined outcome IDs. Put the primary user outcome first.
+
+```yaml
+goals:
+  progressProbe: node tools/verified-items.js
+  calibration:
+    item: import/reference
+    focusGoals: [G01, G02]
+    checkpoint:
+      required: [import/reopen, import/recover]
+      maxStalledTasks: 2
+```
+
+The probe must check current evidence for each outcome, including applicable
+dependencies, reviews and revisions. Report each verified ID independently.
+For example, `{"verified":["import/reopen"]}` credits one outcome. Approval
+requires both listed IDs and `import/reference` together, the configured
+reference evidence and no blocking findings. A later probe retires the pending
+request before rechecking. The required list is bound into the approval hash.
+Changing it requires a new decision. Use distinct outcome IDs across rules.
+
+Each plan must name the active checkpoint, an outstanding outcome, a route,
+an observable result and a decisive check. All targeted goals must appear in
+`focusGoals`. Include necessary cross-cutting goals there. Use `experiment`
+for a hypothesis, `prerequisite` for a dependency and `partial` for an increment.
+When no outcomes remain, target the item itself for packaging. `submit` requires
+all outcomes and no blockers. `repair` targets the item and an open blocker.
+When a whole group is verified, repairs may target its members' focus goals.
+A supporting component can be used in a check. Work on a separate deliverable
+must wait. The controller checks IDs. Reviewers still need to check that the
+proposed work actually serves the named outcome. If no authorized work
+remains, request direction with `blocked` and global scope.
+
+The budget counts selected parent tasks per checkpoint. Each new required
+outcome or eligible submission earns credit once. Repeated evidence, renamed
+tasks, unrelated progress, pivots and restarts do not restore credit. The log
+reports summed recorded task and child session seconds, excluding unattributed
+time. Goals or design revisions start a new assessment history. Existing global
+caps still apply. At the limit, the controller pauses before another planning
+session. A one-time global steer permits a fresh approach. It cannot approve
+anything. With `waitFor`, use a checkpoint on each peer you want guarded.
+The first missing item remains the focus. The group still needs separate
+decisions. Omit `checkpoint` to retain the original routing and budget rules.
+
 ### Review quality and evidence
 
 Reviewers classify violated requirements as `mandatory_defect` (always blocking), observable

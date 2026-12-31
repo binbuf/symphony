@@ -2,7 +2,8 @@ import {taskCapacity} from '../config.js';
 import {updateReviewCard} from './handoff.js';
 import {checkReplan,parkedAttempts,pendingAttempt,ReassessmentHeld,recoveryReview,
   resumeAttempt,retireAttempt,supersedeTree} from './reassessment.js';
-import {invalidateGroupRequest,groupProof,calibrationGroups,requestGroup,calibrated,calibrationProof,requestCalibration,calibrationRules,calibrationKey,forCalibration} from './calibration.js';
+import {checkpointFocus,restoreCheckpoints,eligibleItems,type CheckpointState} from './checkpoint.js';
+import {invalidateCheckpointRequest,invalidateGroupRequest,groupProof,calibrationGroups,requestGroup,calibrated,calibrationProof,requestCalibration,calibrationRules,calibrationKey,forCalibration} from './calibration.js';
 import {existsSync} from 'node:fs';
 import {inspectCaptures,standardCaptures} from '../captures.js';
 import {itemDelta,readVerifiedItems,reviewedDelivery} from './progress.js';
@@ -74,6 +75,8 @@ export interface ProgressVector {
   ledger?:Ledger;
   repeat?:Record<string,number>;
   noProgress?:number;
+  checkpoints?:CheckpointState[];
+  checkpointAttempt?:string;
   progressHold?:{lastSteering:number};
   reviewFixes?:number;
   priorReviewFixes?:number;
@@ -1012,22 +1015,28 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
     const probe=ctx.config.goals.progressProbe;
     let itemChanges:ReturnType<typeof itemDelta>|undefined;
     const rules=calibrationRules(ctx.config);
+    let checkpoints:CheckpointState[]=[];
+    let verified:string[]=[];
     let calibration=rules[0];
     let activePeers=():string[]=>[];
     if(calibration && !probe)throw new UsageError('Calibration requires a progressProbe',4);
     let calibrationReady=!calibration;
     let referenceVerified=false;
+    let repairGoals:string[]|undefined;
     for(const id of rules.flatMap(rule=>rule.focusGoals ?? [])){
       if(!activeGoals.some(g=>g.id===id))throw new UsageError('Unknown calibration focus goal '+id,4);
     }
     if(probe){
       if(pilot)throw new UsageError('progressProbe requires standard mode',4);
+      if(rules.some(r=>r.checkpoint))invalidateCheckpointRequest(ctx.store,ctx.taskSet);
       const check=await runCheck(ctx.paths,probe,ctx.config.verify.timeoutMin*60000,
         {signal:ctx.signal,exclude:ctx.exclude,scenario:'progress',criterion:'verified-items',expectedTree:planTree});
       if(!check.ok)throw new UsageError('Progress probe failed. Check its command and verified item list.',4);
       if(worktreeRevision(ctx.paths.root,ctx.exclude)?.tree!==planTree)
         throw new UsageError('Progress probe changed the candidate',4);
-      const ids=readVerifiedItems(check.output);
+      const ids=eligibleItems(rules,readVerifiedItems(check.output));
+      verified=ids;
+      checkpoints=restoreCheckpoints(ctx.store,ctx.taskSet,rules,ids,goalsDoc.sha256,manifest.sha256);
       const grouped=rules.some(r=>r.waitFor);
       if(grouped && openBlockingFindings(ctx.store,ctx.taskSet,ctx.config).length)
         invalidateGroupRequest(ctx.store,ctx.taskSet);
@@ -1044,7 +1053,9 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
               status='unverified (check evidence)';
             }
           }
-          return r.item+' · '+status+' · '+(r.manifest??'progress probe');
+          const missing=r.checkpoint?.required.filter(id=>!ids.includes(id));
+          return r.item+' · '+status+' · '+(r.manifest??'progress probe')+
+            (missing?.length?' · missing '+missing.join(', '):'');
         });
         const rule=group.find(r=>!ids.includes(r.item))??group[0];
         if(grouped && !ids.includes(rule.item))invalidateGroupRequest(ctx.store,ctx.taskSet);
@@ -1059,7 +1070,12 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
             const proof=groupProof(c,group);
             const waiting=blocked?proof.entries.filter(e=>!e.approved):requestGroup(c,group,proof);
             if(!waiting.length){calibrationReady=true;continue;}
-            if(blocked)break;
+            if(blocked){
+              // When the entire group has evidence the only permitted action
+              // is repair. A blocker can belong to any member of the group.
+              if(rule.checkpoint)repairGoals=[...new Set(group.flatMap(r=>r.focusGoals??[]))];
+              break;
+            }
             const references=proof.entries.map(e=>
               e.rule.item+' · '+(e.rule.manifest??'progress probe')+' · revision '+e.proof.revision+
               ' · '+(e.approved?'approved':'awaiting owner'));
@@ -1117,8 +1133,28 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
     const assessing=new Set(previousTask?previousProgress?.keys:[]);
     // A one-shot owner direction after a progress hold authorizes a fresh
     // approach. Leave hard caps, verification, findings and approvals intact.
-    const redirected=!calibrationReady && !!calibration?.focusGoals && !previousTask &&
-      !!previousProgress?.progressHold && ctx.store.pendingSteering(ctx.taskSet,GLOBAL_STEERING_KEY)
+    const globalSteerRows = ctx.store.pendingSteering(ctx.taskSet, GLOBAL_STEERING_KEY);
+    const state=!calibrationReady && calibration?.checkpoint ? checkpoints.find(s=>s.item===calibration.item) : undefined;
+    const checkpoint=state && checkpointFocus(calibration,verified,state);
+    const exhausted=checkpoint && checkpoint.stalled>=checkpoint.maxStalledTasks;
+    const directed=exhausted && globalSteerRows.some(s=>s.duration==='once');
+    if(checkpoint && state){
+      const summary=calibration.item+' · outcomes '+checkpoint.satisfied.length+'/'+calibration.checkpoint!.required.length+
+        ' · missing '+(checkpoint.missing.join(', ')||'none')+' · submission '+(referenceVerified?'verified':'pending')+
+        ' · stalled '+state.stalled+'/'+checkpoint.maxStalledTasks+' · attempts '+state.attempts+
+        ' · recorded task sessions '+state.sessionSeconds+'s';
+      ctx.log.info('Checkpoint '+summary);
+      if(exhausted && !directed){
+        const last=state.lastTask && ctx.store.getTask(state.lastTask,ctx.taskSet);
+        const reason='Direction required for '+summary+'. Inspect the last attempt and steer a new approach before resuming.';
+        addEvent(ctx,{type:'pending_human',message:reason});
+        return {status:'paused',exitCode:0,processed:budgetState.processed,reason,review:{
+          gate:'Milestone progress',tree:planTree,peers:activePeers(),checks:latestVerifySummary,
+          detail:last?last.id+' · '+last.title+' · '+(last.summary||last.status):undefined}};
+      }
+    }
+    const redirected=directed || !calibrationReady && !!calibration?.focusGoals && !previousTask &&
+      !!previousProgress?.progressHold && globalSteerRows
         .some(s=>s.duration==='once' && s.id>previousProgress!.progressHold!.lastSteering);
     if(redirected)repeats.clear();
     const parked=new Set([...repeats].filter(([key,count])=>ctx.config.goals.maxSameGapRepeats>0 &&
@@ -1134,7 +1170,6 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
     const allGoalTasksNow = ctx.store.listTasks(ctx.taskSet, { modeScope: 'goals' }).filter((t) => !t.parent_id);
     const openFindings = ctx.store.listReviewFindings({taskSet:ctx.taskSet,status:'open',excludePreferences:true});
     const recentReviews = ctx.store.recentReviewPasses(ctx.taskSet, 8);
-    const globalSteerRows = ctx.store.pendingSteering(ctx.taskSet, GLOBAL_STEERING_KEY);
     const goalSteerRows = activeGoals.map((g) => ({
       goalId: g.id,
       rows: ctx.store.pendingSteering(ctx.taskSet, g.id),
@@ -1158,7 +1193,7 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
         for(const k of actionKeys(h.selected))rejectedApproaches.set(k,h.selected.approach);
     }
     const focus = !calibrationReady && calibration?.focusGoals ? {
-      item:calibration.item,goalIds:calibration.focusGoals,verified:referenceVerified,
+      item:calibration.item,goalIds:repairGoals??calibration.focusGoals,verified:referenceVerified,checkpoint,
       blockers:openBlockingFindings(ctx.store,ctx.taskSet,ctx.config).map(f=>f.finding_key),
     } : undefined;
     const gapPrompt = buildGapAnalysisPrompt({
@@ -1236,6 +1271,7 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
       const blockingKeys=openBlockingFindings(ctx.store,ctx.taskSet,ctx.config).map(f=>f.pass_kind+':'+f.finding_key);
       const progress:ProgressVector={
         ...computeProgressVector(ctx.store.listGoals(ctx.taskSet),blockingKeys,ledger.verified.length),
+        ...(checkpoints.length?{checkpoints}:{}),
         version:1,policy:initialPolicy,ledger,delivery,itemChanges,verifiedItems:itemChanges?.highWater,noProgress:redirected ? 0 : previousProgress?.noProgress ?? 0,reviewFixes:consecutiveReviewFixCycles,
       };
       const last=previousTask?ctx.store.getTask(previousTask,ctx.taskSet):undefined;
@@ -1250,7 +1286,7 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
         const parkedLast=last && ctx.store.db.prepare("SELECT 1 FROM goal_reassessments WHERE task_set=? AND task_id=? AND phase='parked'").get(ctx.taskSet,last.id);
         if(last && (last.status!=='superseded'||last.summary?.startsWith('Strategy rejected')||parkedLast)){
           const gained=result.improved && !parkedLast;
-          progress.noProgress=gained?0:(previousProgress.noProgress ?? 0)+1;
+          progress.noProgress=gained || directed?0:(previousProgress.noProgress ?? 0)+1;
           for(const key of previousProgress.keys ?? []){
             if(gained && (((delivery || itemChanges?.added.length) && !key.startsWith('finding/')) || result.advancedGoals.some(g=>targetsGoal(key,g.id)) || ledger.added.includes(key) ||
               (key.startsWith('finding/') && !openFindings.some(f=>'finding/'+f.finding_key===key))))repeats.delete(key);
@@ -1281,6 +1317,10 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
       const select=next && !refuse && !finalAssessment;
       if(select){
         for(const key of keys)repeats.set(key,(repeats.get(key)??0)+1);
+        if(state){
+          progress.checkpointAttempt=state.item;
+          if(directed)state.stalled=0;
+        }
         progress.priorReviewFixes=consecutiveReviewFixCycles;
         progress.keys=keys;
         progress.reviewFixes=fix?consecutiveReviewFixCycles+1:0;
@@ -1314,6 +1354,7 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
         ...rejections.filter(p=>p.goals.some(g=>next.goalIds.includes(g))||p.keys.some(k=>keys.includes(k))).map(p=>
           'Advisor must reject a renamed retry. Require a materially different hypothesis or test. Retain all obligations and revalidate prior evidence. '+JSON.stringify(p)),
         `Gap Analysis rationale: ${decision.rationale}`,
+        checkpoint ? 'Stay inside this checkpoint. Reject standalone work on supporting components or claims beyond the specified outcome. '+JSON.stringify(checkpoint) : '',
         next.milestone ? JSON.stringify(next.milestone) : '',
         `Why highest-value next action: ${next.selectionRationale}`,
         `Alternatives deferred: ${next.alternativesDeferred}`,
@@ -1373,7 +1414,9 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
     });
     const milestone=decision.nextTask?.milestone;
     if(focus && milestone && snapshot.selected){
-      ctx.log.info(`${snapshot.selected.taskId} · ${focus.item} · ${milestone.route} · ${squash(milestone.impact,180)} · Expected: ${squash(milestone.observable,180)} · ${focus.blockers.length} open blockers`);
+      const destination=checkpoint?'checkpoint '+focus.item+' · '+milestone.route+' → '+milestone.outcome:
+        'focus '+focus.item+' · route '+milestone.route;
+      ctx.log.info(`${snapshot.selected.taskId} · ${destination} · ${squash(milestone.impact,180)} · Expected: ${squash(milestone.observable,180)} · ${focus.blockers.length} open blockers`);
     }
     await slackNotify(ctx, 'gapAnalysis', `Gap analysis #${assessmentNum}: ${decision.decision}`, [decision.rationale]);
 

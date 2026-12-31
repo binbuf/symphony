@@ -3345,3 +3345,54 @@ test('repeated gap escalation reaches a child session while an explicit operator
     } finally { store.close(); }
   }
 });
+
+test('checkpoint scopes partial results, holds before more planning and requires every receipt on restart',async t=>{
+  const dir=tempDir('symphony-checkpoint-');
+  writeGoalsRepo(dir,{advisorEnabled:false,codeReviewCadence:'off',artPassCadence:'off',
+    extraConfig:'  progressProbe: node .symphony/check.cjs\n  calibration: {item: reference, focusGoals: [G01], checkpoint: {required: [reopen, recover], maxStalledTasks: 1}}'});
+  const paths=resolvePaths(dir),{config}=loadConfig(paths),store=openStore(paths);
+  t.after(()=>store.close());
+  const {log,lines}=makeSilentLogger();
+  const run=async(runId:string,verified:string[])=>{
+    writeFileSync(join(dir,'.symphony/check.cjs'),'console.log(JSON.stringify({verified:'+JSON.stringify(verified)+'}))');
+    store.createRun({id:runId,pid:process.pid,mode:'goals',status:'running'});
+    const result=await runGoalLoop({paths,config,store,runId,taskSet:'default',log});
+    store.updateRun(runId,{status:result.status});
+    assert.equal(result.status,'paused',result.reason);
+    return readFileSync(join(dir,'.symphony/PENDING_REVIEW.md'),'utf8');
+  };
+  const plan={
+    decision:'next_task',rationale:'Missing behavior',
+    goalStatuses:[{id:'G01',status:'partial',remaining:'reopen'},{id:'G02',status:'deferred'}],
+    gaps:[{key:'app',goalIds:['G01'],summary:'Lost rows'}],
+    nextTask:{title:'Reproduce lost rows',gapKey:'app',goalIds:['G01'],selectionRationale:'First dependency',
+      milestone:{checkpoint:'reference',outcome:'reopen',route:'experiment',impact:'Investigate lost rows',observable:'Fixture reproduces dropped row'},
+      alternativesDeferred:'Defer polish',hypothesis:'An empty record truncates input',disproof:'Reload all rows',
+      specMarkdown:'## Goal\nReproduce\n## Scope\nModule\n## Done when\nTest ran'},
+  };
+  writeFakeFixture(dir,'gap_1.gap_analysis.jsonl',JSON.stringify(plan));
+  writeStandardTaskFixtures(dir,'D01',{writePath:'src/app.ts'});
+  const partial=['recover','reference'];
+  const card=await run('first',partial);
+  assert.match(card,/Direction required for reference/);
+  assert.match(card,/missing reopen/);
+  assert.doesNotMatch(card,/approve --global/);
+  assert.match(lines.join('\n'),/checkpoint reference · experiment → reopen/);
+  assert.equal(store.listTasks().length,1);
+  assert.equal(store.listGapAssessments().length,1);
+  config.goals.maxCycles++; // unrelated policy edits cannot reset the stall budget
+  assert.match(await run('restart',[...partial,'unrelated']),/stalled 1\/1/);
+  assert.equal(store.listGapAssessments().length,1);
+  const complete=[...partial,'reopen'];
+  assert.match(await run('proof',complete),/approve --global calibration/);
+  assert.match(await run('lost',partial),/Direction required/);
+  const approve=()=>approveCommand(paths,'__goals_global__','calibration',{global:true,approver:'owner',config,log});
+  assert.throws(approve,/No pending/);
+  store.addSteering({taskSet:'default',taskId:'__global__',duration:'once',note:'Try a different input'});
+  writeStandardTaskFixtures(dir,'D02',{writePath:'src/other.ts'});
+  assert.match(await run('steer',partial),/attempts 2/);
+  assert.equal(store.pendingSteering('default','__global__').length,0);
+  assert.equal(store.listGapAssessments().length,2);
+  assert.match(await run('restore',complete),/approve --global calibration/);
+  assert.equal(approve(),0);
+});

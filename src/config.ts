@@ -129,6 +129,7 @@ export interface CalibrationRule {
   manifest?: string;
   focusGoals?: string[];
   waitFor?: string[];
+  checkpoint?: { required: string[]; maxStalledTasks: number };
 }
 
 export interface GoalsConfig {
@@ -621,8 +622,13 @@ const executionSchema = z.strictObject({
   nudgeOnMissingResult: z.boolean().optional(),
 }).prefault({});
 
+const probeId = z.string().regex(/^[\w.:/-]{1,160}$/);
 const calibrationRule = {
-  item:z.string().regex(/^[\w.:/-]{1,160}$/),
+  item:probeId,
+  checkpoint:z.strictObject({
+    required:z.array(probeId).min(1).max(100),
+    maxStalledTasks:z.number().int().positive(),
+  }).optional(),
   approver:nonEmpty.optional(),
   manifest:nonEmpty.optional(),
   waitFor:z.array(nonEmpty).min(1).optional(),
@@ -635,6 +641,18 @@ const calibrationSchema = z.strictObject({
   const items=[rule.item,...(rule.following ?? []).map(r=>r.item)];
   return new Set(items).size===items.length;
 }, 'Calibration items must be unique').refine(first=>{
+  const rules=[first,...first.following??[]];
+  const ids=new Set(rules.map(r=>r.item));
+  for(const rule of rules){
+    if(!rule.checkpoint)continue;
+    if(!rule.focusGoals?.length)return false;
+    for(const id of rule.checkpoint.required){
+      if(ids.has(id))return false;
+      ids.add(id);
+    }
+  }
+  return true;
+}, 'Each checkpoint needs focusGoals and distinct outcome IDs separate from calibration items').refine(first=>{
   const rules=[first,...first.following??[]];
   for(let i=0;i<rules.length;i++){
     const peers=rules[i].waitFor??[];

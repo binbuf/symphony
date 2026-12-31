@@ -44,6 +44,14 @@ export function groupProof(c:CalibrationContext,group:CalibrationRule[]){
   return {entries,hash};
 }
 
+// Retire a pending guarded decision before the next probe, including probes
+// that fail. Approved references remain independently recorded.
+export function invalidateCheckpointRequest(store:SymphonyStore,taskSet:string){
+  const latest=store.listDecisions({taskSet,kind:scope,limit:1})[0];
+  if(latest?.summary.startsWith('Checkpoint pending for '))
+    store.addDecision({taskSet,kind:scope,summary:'Checkpoint awaiting fresh checks',rationale:'ineligible'});
+}
+
 export function invalidateGroupRequest(store:SymphonyStore,taskSet:string){
   const latest=store.listDecisions({taskSet,kind:scope,limit:1})[0];
   if(latest?.summary.startsWith('Group pending for '))
@@ -53,7 +61,7 @@ export function invalidateGroupRequest(store:SymphonyStore,taskSet:string){
 export function requestGroup(c:CalibrationContext,group:CalibrationRule[],{entries,hash}:ReturnType<typeof groupProof>){
   const waiting=entries.filter(e=>!e.approved);
   if(waiting.length && c.store.listDecisions({taskSet:c.taskSet,kind:scope,limit:1})[0]?.rationale!==hash)
-    c.store.addDecision({taskSet:c.taskSet,kind:scope,summary:'Group pending for '+group.map(r=>r.item).join(', '),rationale:hash});
+    c.store.addDecision({taskSet:c.taskSet,kind:scope,summary:(group.some(r=>r.checkpoint)?'Checkpoint':'Group')+' pending for '+group.map(r=>r.item).join(', '),rationale:hash});
   return waiting;
 }
 
@@ -70,7 +78,7 @@ export function approveItem(c:CalibrationContext,rule:CalibrationRule,approver:s
 // later repair. Hash its own revision and files, never unrelated runtime knobs.
 export function calibrationProof(c:CalibrationContext){
   const {config,goals,design}=c;
-  const {item,manifest}=config.goals.calibration!;
+  const {item,manifest,checkpoint}=config.goals.calibration!;
   let revision=c.tree, captureHash:string|undefined;
   if(manifest){
     const result=inspectCaptures(c.paths.root,{...config,goals:{...config.goals,
@@ -79,7 +87,7 @@ export function calibrationProof(c:CalibrationContext){
     revision=result.captures!.revision;
     captureHash=result.captures!.captureHash;
   }
-  return {revision,captureHash,hash:digest(JSON.stringify({item,revision,captureHash,goals,design}))};
+  return {revision,captureHash,hash:digest(JSON.stringify({item,revision,captureHash,goals,design,required:checkpoint?.required}))};
 }
 
 // Approval sets a reference for later tasks. It never authorizes final acceptance.
@@ -92,7 +100,7 @@ export function calibrated(c:CalibrationContext,proof=calibrationProof(c)){
 export function requestCalibration(c:CalibrationContext,proof=calibrationProof(c)){
   const {hash}=proof;
   if(c.store.listDecisions({taskSet:c.taskSet,kind:scope,limit:1})[0]?.rationale!==hash)
-    c.store.addDecision({taskSet:c.taskSet,kind:scope,summary:'Calibration pending for '+c.config.goals.calibration!.item,
+    c.store.addDecision({taskSet:c.taskSet,kind:scope,summary:(c.config.goals.calibration!.checkpoint?'Checkpoint':'Calibration')+' pending for '+c.config.goals.calibration!.item,
       rationale:hash});
   return hash;
 }
