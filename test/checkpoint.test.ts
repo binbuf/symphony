@@ -50,6 +50,25 @@ test('checkpoint credits each outcome once, ignores pivots, discarded proposals 
   assert.deepEqual(state.map(s=>s.attempts),[2,1]);
 });
 
+test('only completed prerequisites spend setup allowance, without resetting stalls or charging twice',()=>{
+  const guarded=[{...rules[0],checkpoint:{...rules[0].checkpoint,setupBudget:1}},rules[1]];
+  const attempt={item:'release',task:'D01',seconds:7};
+  const setup={...attempt,task:'D02',completedPrerequisite:true};
+  const first=checkpointStates(guarded,[],[],attempt);
+  const second=checkpointStates(guarded,[],first,setup);
+  assert.deepEqual(second,checkpointStates(guarded,[],JSON.parse(JSON.stringify(first)),setup));
+  assert.equal(second[0].setupUsed,1);
+  assert.equal(second[0].stalled,1);
+  assert.equal(second[0].attempts,2);
+  assert.equal(second[0].sessionSeconds,14);
+  assert.equal(second[1].attempts,0);
+  assert.equal(checkpointStates(guarded,[],second,{...setup,task:'D03'})[0].stalled,2);
+  assert.equal(checkpointStates(rules,[],[],setup)[0].stalled,1);
+  const advanced=checkpointStates(guarded,['restart'],first,setup)[0];
+  assert.equal(advanced.stalled,0);
+  assert.equal(checkpointFocus(guarded[0],['restart'],advanced).setupRemaining,1);
+});
+
 test('checkpoint restricts every route and distinguishes experiments, increments, repairs and submission',()=>{
   const state=checkpointStates(rules,[])[0];
   const focus={item:'release',goalIds:['G01'],verified:false,blockers:['wrong-format'],

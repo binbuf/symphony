@@ -11,6 +11,8 @@ export interface VerifyStep {
 export interface GoalVerifyPlan {
   /** Mandatory global baseline steps (never bypassed by task profiles). */
   baseline: VerifyStep[];
+  /** Optional child-only check. Never part of the parent plan. */
+  intermediate?: VerifyStep;
   /** Additive allowlisted profile steps requested by the task. */
   profiles: VerifyStep[];
   /** Ordered full plan: baseline first, then additive profiles. */
@@ -60,7 +62,13 @@ export function resolveGoalVerifyPlan(
     addStep(profiles, `profile:${name}`, cmd, 'verify.profiles');
   }
 
+  // An explicit front-matter check applies to every slice, even when
+  // deduplicated against the configured baseline. Leave that contract intact.
+  const intermediate = config.execution.profile === 'standard' && config.verify.command.trim() &&
+    !opts.goalsDoc?.frontMatter.verify?.trim() && config.verify.intermediateCommand?.trim();
   return {
+    ...(intermediate ? { intermediate: { label: 'intermediate check', command: intermediate,
+      timeoutMin: config.verify.timeoutMin, source: 'config' as const } } : {}),
     baseline,
     profiles,
     all: [...baseline, ...profiles],

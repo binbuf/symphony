@@ -1048,18 +1048,20 @@ async function verifyAndGate(
   item: TaskRow,
   sessionId: string | undefined,
   baseSha: string | undefined,
-  opts: { variantOverride?: string; verifyPlan?: GoalVerifyPlan; deferProfiles?: boolean; repairBudget: { remaining: number }; reserve: () => void },
+  opts: { variantOverride?: string; verifyPlan?: GoalVerifyPlan; deferProfiles?: boolean; intermediate?: boolean; repairBudget: { remaining: number }; reserve: () => void },
 ): Promise<{ ok: boolean; blocked: boolean; verifyOk: boolean; sliceTree?:string; verifySummary: string; gateSummary: string; reason?: string }> {
   let verifyOk = true;
   const verifySummaries: string[] = [];
 
   if (ctx.modeScope === 'goals') {
     // Goals mode: strictly human-authored additive VerifyPlan (baseline first, then allowlisted profiles).
-    const steps = (opts.deferProfiles ? opts.verifyPlan?.baseline : opts.verifyPlan?.all) ?? [];
+    const intermediate = opts.intermediate && opts.verifyPlan?.intermediate;
+    const steps = intermediate ? [intermediate] : (opts.deferProfiles ? opts.verifyPlan?.baseline : opts.verifyPlan?.all) ?? [];
     const budget = opts.repairBudget;
     let tree: string | undefined;
-    if (opts.deferProfiles) {
-      const message = 'Intermediate slice: task profiles deferred until completion';
+    if (opts.deferProfiles || intermediate) {
+      const message = intermediate ? 'Intermediate child check only. Full verification pending at completion.'
+        : 'Intermediate slice: task profiles deferred until completion';
       verifySummaries.push(message);
       addEvent(ctx, { taskId: item.id, sessionId, type: 'status', message });
     }
@@ -1081,10 +1083,10 @@ async function verifyAndGate(
     const patch = { verification_state: state, verified_tree_sha: state === 'passed' ? tree : null };
     // A successful baseline is evidence for this child only. Never issue a
     // parent receipt until the selected profiles have run on the same tree.
-    if (item.id !== task.id) ctx.store.updateTask(item.id, ctx.taskSet, patch);
-    ctx.store.updateTask(task.id, ctx.taskSet, opts.deferProfiles && verifyOk
-      ? { verification_state: 'unverified', verified_tree_sha: null }
-      : patch);
+    const pending = { verification_state: 'unverified', verified_tree_sha: null };
+    // Lightweight success permits a checkpoint, never a verification receipt.
+    if (item.id !== task.id) ctx.store.updateTask(item.id, ctx.taskSet, intermediate && verifyOk ? pending : patch);
+    ctx.store.updateTask(task.id, ctx.taskSet, (opts.deferProfiles || intermediate) && verifyOk ? pending : patch);
     // Never execute LLM-emitted `symphony-acceptance` blocks inside synthesized `spec_markdown`!
     const body = taskBody(ctx, task);
     if (/^[ \t]*```[ \t]*symphony-acceptance\b/im.test(body)) {
@@ -1833,6 +1835,9 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
       const steeringText = steering.filter(s=>!contractSteering.some(h=>h.id===s.id))
         .map((s) => `${s.author ? `${s.author}: ` : ''}${s.note}`).join('\n');
       const itemPlan = item.id === task.id ? undefined : (ctx.store.getTask(item.id, ctx.taskSet)?.implementation_plan ?? undefined);
+      const hasSibling = selection.pending.some(child => child.id !== item.id);
+      const childCheck = ctx.modeScope === 'goals' && !ctx.paths.pilot && item.id !== task.id &&
+        hasSibling && opts.verifyPlan?.intermediate;
       const extraHints: string[] = [];
       if (item.id !== task.id) {
         extraHints.push(`The assigned subtask is ${item.id} — ${item.title}. Stay within its scope even if the brief mentions later work. Report done when this subtask is complete, including when you verified existing work. Use continue only if this same subtask needs another session.`);
@@ -1863,9 +1868,11 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
           ...(itemPlan ? { subtaskPlan: itemPlan } : {}),
         }),
         ...(ctx.modeScope === 'goals' && opts.verifyPlan?.all.length ? [
-          'Controller verification after execution (baseline every slice, additional profiles at completion): ' +
+          (childCheck ? 'Controller check for this completed intermediate child: ' + JSON.stringify(childCheck.command) +
+            '. Baseline applies to continuations and blocked results. ' : '') +
+          'Controller verification at task completion (baseline then profiles): ' +
           JSON.stringify(opts.verifyPlan.all.map(s => s.command)) +
-          '. Run focused checks and any checks explicitly required of you by project instructions. Avoid duplicating controller suites solely for reassurance. Never claim a pending check passed.'
+          '. Run focused checks now. Leave these suites to the controller unless project instructions or the task explicitly require you to run them. Report pending checks honestly.'
         ] : []),
         ...extraHints,
       ].join('\n\n');
@@ -1945,8 +1952,9 @@ async function executeTask(ctx: SharedRunCtx, task: Task, opts: RunTaskOptions):
           // The last ready child can still have dependents waiting on it.
           // Only a done result with no other outstanding work can satisfy the parent.
           profilesDeferred = ctx.modeScope === 'goals' && !!opts.verifyPlan?.profiles.length &&
-            (effectiveStatus !== 'done' || selection.pending.some(child => child.id !== item.id));
+            (effectiveStatus !== 'done' || hasSibling);
           verified = await verifyAndGate(ctx, task, item, exec.sessionId, baseSha, {
+            intermediate: !!childCheck && effectiveStatus === 'done',
             variantOverride, verifyPlan: opts.verifyPlan, deferProfiles: profilesDeferred, repairBudget, reserve,
           });
         } catch (e) {

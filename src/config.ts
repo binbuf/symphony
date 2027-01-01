@@ -129,7 +129,7 @@ export interface CalibrationRule {
   manifest?: string;
   focusGoals?: string[];
   waitFor?: string[];
-  checkpoint?: { required: string[]; maxStalledTasks: number };
+  checkpoint?: { required: string[]; maxStalledTasks: number; setupBudget?: number };
 }
 
 export interface GoalsConfig {
@@ -170,6 +170,7 @@ export interface ContextConfig {
 
 export interface VerifyConfig {
   command: string;
+  intermediateCommand?: string;
   infer: boolean;
   timeoutMin: number;
   retries: number;
@@ -628,6 +629,7 @@ const calibrationRule = {
   checkpoint:z.strictObject({
     required:z.array(probeId).min(1).max(100),
     maxStalledTasks:z.number().int().positive(),
+    setupBudget:z.number().int().nonnegative().optional(),
   }).optional(),
   approver:nonEmpty.optional(),
   manifest:nonEmpty.optional(),
@@ -717,6 +719,7 @@ const contextSchema = z.strictObject({
 }).prefault({});
 
 const verifySchema = z.strictObject({
+  intermediateCommand: nonEmpty.optional(),
   command: z.string().optional(),
   infer: z.boolean().optional(),
   timeoutMin: positive.optional(),
@@ -1379,6 +1382,7 @@ export function configToYaml(config: Config): string {
     `  maxTaskBytes: ${config.context.maxTaskBytes}`,
     `verify:`,
     `  command: ${JSON.stringify(config.verify.command)}`,
+    ...(config.verify.intermediateCommand ? ["  intermediateCommand: " + JSON.stringify(config.verify.intermediateCommand)] : []),
     `  infer: ${config.verify.infer}`,
     `  timeoutMin: ${config.verify.timeoutMin}`,
     `  retries: ${config.verify.retries}`,

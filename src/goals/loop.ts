@@ -77,6 +77,7 @@ export interface ProgressVector {
   noProgress?:number;
   checkpoints?:CheckpointState[];
   checkpointAttempt?:string;
+  checkpointPrerequisite?:boolean;
   progressHold?:{lastSteering:number};
   reviewFixes?:number;
   priorReviewFixes?:number;
@@ -1136,6 +1137,7 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
       const summary=calibration.item+' · outcomes '+checkpoint.satisfied.length+'/'+calibration.checkpoint!.required.length+
         ' · missing '+(checkpoint.missing.join(', ')||'none')+' · submission '+(referenceVerified?'verified':'pending')+
         ' · stalled '+state.stalled+'/'+checkpoint.maxStalledTasks+' · attempts '+state.attempts+
+        (checkpoint.setupRemaining!==undefined?' · setup remaining '+checkpoint.setupRemaining:'')+
         ' · recorded task sessions '+state.sessionSeconds+'s';
       ctx.log.info('Checkpoint '+summary);
       if(exhausted && !directed){
@@ -1313,6 +1315,8 @@ async function executeGoalLoop(opts:RalphRunOptions):Promise<RalphRunResult>{
         for(const key of keys)repeats.set(key,(repeats.get(key)??0)+1);
         if(state){
           progress.checkpointAttempt=state.item;
+          if(next.milestone?.route==='prerequisite' && checkpoint?.setupRemaining)
+            progress.checkpointPrerequisite=true;
           if(directed)state.stalled=0;
         }
         progress.priorReviewFixes=consecutiveReviewFixCycles;

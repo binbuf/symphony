@@ -5,6 +5,7 @@ export interface CheckpointState {
   item:string;
   credited:string[];
   attempts:number;
+  setupUsed?:number;
   sessionSeconds:number;
   stalled:number;
   lastTask?:string;
@@ -24,7 +25,7 @@ export function eligibleItems(rules:CalibrationRule[], reported:string[]){
 // Discarding an undispatched proposal clears that link. Pivots keep it.
 // Replaying the same assessment starts from the same saved state.
 export function checkpointStates(rules:CalibrationRule[], verified:string[], previous:CheckpointState[]=[],
-  attempt?:{item:string;task:string;seconds?:number}):CheckpointState[]{
+  attempt?:{item:string;task:string;seconds?:number;completedPrerequisite?:boolean}):CheckpointState[]{
   const present=new Set(verified);
   return rules.flatMap(({item,checkpoint})=>{
     if(!checkpoint)return [];
@@ -33,9 +34,13 @@ export function checkpointStates(rules:CalibrationRule[], verified:string[], pre
     const credited=new Set(old?.credited);
     const prior=credited.size;
     for(const id of [...checkpoint.required,item])if(present.has(id))credited.add(id);
+    const advanced=credited.size>prior;
+    const used=old?.setupUsed??0;
+    const setup=charged && !advanced && attempt.completedPrerequisite===true && used<(checkpoint.setupBudget??0);
     return [{item,credited:[...credited],attempts:(old?.attempts??0)+Number(charged),
       sessionSeconds:(old?.sessionSeconds??0)+(charged?attempt.seconds??0:0),
-      stalled:credited.size>prior?0:(old?.stalled??0)+Number(charged),
+      ...(used || setup ? {setupUsed:used+Number(setup)} : {}),
+      stalled:advanced?0:(old?.stalled??0)+Number(charged && !setup),
       lastTask:charged?attempt.task:old?.lastTask}];
   });
 }
@@ -54,12 +59,17 @@ export function restoreCheckpoints(store:SymphonyStore,taskSet:string,rules:Cali
   const cost=store.db.prepare(`SELECT SUM(s.duration_s) seconds FROM sessions s JOIN tasks t
     ON t.task_set=s.task_set AND t.id=s.task_id
     WHERE t.task_set=? AND (t.id=? OR t.parent_id=?)`).get(taskSet,task,task);
-  return checkpointStates(rules,verified,prior.checkpoints,{item,task,seconds:Number(cost?.seconds??0)});
+  // Only the controller's selected route and a finished parent qualify. Older
+  // assessments, abandoned plans and parked tasks receive no retroactive credit.
+  const completedPrerequisite=prior.checkpointPrerequisite===true && store.getTask(task,taskSet)?.status==='done';
+  return checkpointStates(rules,verified,prior.checkpoints,{item,task,seconds:Number(cost?.seconds??0),completedPrerequisite});
 }
 
 export function checkpointFocus(rule:CalibrationRule, verified:string[], state:CheckpointState){
   const {required,maxStalledTasks}=rule.checkpoint!;
   const missing=required.filter(id=>!verified.includes(id));
   const satisfied=required.filter(id=>verified.includes(id));
-  return {missing,satisfied,stalled:state.stalled,maxStalledTasks,attempts:state.attempts};
+  const budget=rule.checkpoint!.setupBudget??0;
+  return {missing,satisfied,stalled:state.stalled,maxStalledTasks,attempts:state.attempts,
+    ...(budget ? {setupRemaining:Math.max(0,budget-(state.setupUsed??0))} : {})};
 }

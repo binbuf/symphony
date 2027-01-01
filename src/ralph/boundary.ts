@@ -101,7 +101,7 @@ export function buildStartBoundaryPrompt(opts: {
       : '',
     `Structured context pack:\n${opts.contextPack}`,
     `Remaining fresh sessions allowed: ${opts.remainingSlices}. Pending subtasks: ${opts.pendingSubtasks?.join(', ') || '(none)'}.`,
-    'The session limit is a ceiling. Use the fewest cohesive slices that fit the approved plan. Combine routine setup and bookkeeping with substantive work where possible. Put the candidate and its direct check in the earliest safe slice, preserving dependencies, required safeguards and verification.',
+    'The session limit is a ceiling. Use the fewest cohesive slices that fit the approved plan. Combine routine setup and bookkeeping with substantive work where possible. Put the candidate and its direct check in the earliest safe slice, preserving dependencies, required safeguards and verification. Schedule any required independent critique as soon as stable evidence is available, before optional qualification.',
     opts.nextSubtask ? `The scheduler selected ${opts.nextSubtask.id} — ${opts.nextSubtask.title}. Write the brief for that subtask only. If the work appears complete, ask the worker to verify it and report done before moving on.` : '',
     `Available execution roles: ${opts.allowedRoles.join(', ')}.`,
     opts.readOnlyEvidenceMode
@@ -141,6 +141,7 @@ export function buildFinishBoundaryPrompt(opts: {
     opts.readOnlyEvidenceMode
       ? 'All repository/shell tools are disabled for this session; rely only on the evidence above.'
       : 'Do not modify files.',
+    opts.approvedPlan ? 'Compare this slice with the approved mechanism and constraints. Record material departures and any missing checks in the handoff. Distinguish unfinished work assigned to later slices from an actual deviation.' : '',
     'Extract durable knowledge notes and a handoff. You may append children to the current task. Otherwise propose changes only to pending tasks and keep dependencies acyclic.',
     opts.allowReassessment ? 'Worker explicitly blocked, slice checks passed. Only for a disproven method or demonstrably unavailable input, you may include reassessment:{scope:"approach"|"task",method,reason,evidencePaths:[relative files],inputPaths:[unchanged tracked material inputs only],resumeCondition,alternateTest?} with sliceComplete:false and no pivot. Give a falsifiable resume condition. No credentials, private media, generated logs as inputs, skipped checks, fixable bugs, approval or scope changes.' : '',
     'Respond with only one strict JSON object: { notes: [{category,title,content,scope_paths,tags,importance}], handoff, sliceComplete, pivot?: {reorder?, subtasks?, dependencies?, affected_tasks?, summary, rationale} }.',

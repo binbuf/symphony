@@ -3074,6 +3074,28 @@ test('intermediate children run the baseline and the final child must pass the p
   }
 });
 
+test('a lightweight child check never substitutes for final baseline or profile verification', async () => {
+  for (const failure of ['none', 'child', 'baseline', 'profile']) {
+    const { run, store, config, dir } = splitGoal(failure === 'profile' ? 1 : 42);
+    try {
+      config.verify.intermediateCommand = failure === 'child' ? 'node -e "process.exit(1)"' :
+        'node -e "require(\'fs\').writeFileSync(\'.symphony/child-check\', \'ran\')"';
+      // Only the last child can pass this baseline.
+      config.verify.command = failure === 'baseline' ? 'node -e "process.exit(1)"' :
+        'node -e "if(!require(\'./src/app.ts\').greet()) process.exit(1)"';
+      await run();
+      const child = store.getTask('D01.1')!;
+      assert.equal(child.status, failure === 'child' ? 'failed' : 'done', failure);
+      assert.equal(child.verification_state, failure === 'child' ? 'failed' : 'unverified');
+      assert.equal(child.verified_tree_sha, null);
+      assert.equal(existsSync(join(dir, '.symphony/child-check')), failure !== 'child');
+      assert.equal(store.getTask('D01')!.status, failure === 'none' ? 'done' : 'failed', failure);
+      assert.equal(store.listSessions().some(s => s.kind === 'advisor_post'), failure === 'none');
+      assert.equal(Boolean(store.getRun('contract')?.goals_approved_tree_sha), failure === 'none');
+    } finally { store.close(); }
+  }
+});
+
 test('retrying a failed child after an intermediate baseline failure preserves its original checkpoint', async () => {
   const { run, dir, store, config } = splitGoal(42);
   try {
@@ -3343,6 +3365,37 @@ test('repeated gap escalation reaches a child session while an explicit operator
       assert.equal(session?.role, role ?? 'escalation', result.reason);
       assert.match(readFileSync(session!.prompt_path!, 'utf8'), new RegExp('as role "' + (role ?? 'escalation') + '"'));
     } finally { store.close(); }
+  }
+});
+
+test('one completed prerequisite protects one checkpoint attempt across restarts',async t=>{
+  const dir=tempDir('symphony-setup-');
+  writeGoalsRepo(dir,{advisorEnabled:false,codeReviewCadence:'off',artPassCadence:'off',
+    extraConfig:'  progressProbe: node .symphony/check.cjs\n  calibration: {item: reference, focusGoals: [G01], checkpoint: {required: [reopen], maxStalledTasks: 1, setupBudget: 1}}'});
+  const paths=resolvePaths(dir),{config}=loadConfig(paths),store=openStore(paths);
+  t.after(()=>store.close());
+  writeFileSync(join(dir,'.symphony/check.cjs'),'console.log(JSON.stringify({verified:[]}))');
+  for(const i of [1,2]){
+    const key='setup-'+i;
+    writeFakeFixture(dir,'gap_'+i+'.gap_analysis.jsonl',JSON.stringify({
+      decision:'next_task',rationale:'Missing behavior',
+      goalStatuses:[{id:'G01',status:'partial',remaining:'reopen'},{id:'G02',status:'deferred'}],
+      gaps:[{key,goalIds:['G01'],summary:'Lost rows'}],
+      nextTask:{title:'Capture input '+i,gapKey:key,goalIds:['G01'],selectionRationale:'Recover input',
+        milestone:{checkpoint:'reference',outcome:'reopen',route:'prerequisite',impact:'Investigate lost rows',observable:'Fixture reproduces dropped row'},
+        alternativesDeferred:'Defer polish',disproof:'Reload all rows',
+        specMarkdown:'## Goal\nReproduce\n## Scope\nModule\n## Done when\nTest ran'},
+    }));
+    writeStandardTaskFixtures(dir,'D0'+i,{writePath:'src/input'+i+'.ts'});
+  }
+  for(const runId of ['first','again']){
+    store.createRun({id:runId,pid:process.pid,mode:'goals',status:'running'});
+    const result=await runGoalLoop({paths,config,store,runId,taskSet:'default',log:makeSilentLogger().log});
+    store.updateRun(runId,{status:result.status});
+    assert.equal(result.status,'paused',result.reason);
+    assert.match(result.reason??'',/stalled 1\/1 · attempts 2 · setup remaining 0/);
+    assert.equal(store.listGapAssessments().length,2);
+    assert.equal(store.getTask('D02')?.status,'done');
   }
 });
 

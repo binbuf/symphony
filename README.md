@@ -351,10 +351,20 @@ How it works:
    same Ralph + Advisor pipeline (`preReviewMode: auto` uses `advisor_only` when the planner is
    already the Author role, or `full` otherwise). Task verification is strictly **additive** over
    human-authored baseline commands and allowlisted `verify.profiles` — planner-generated tasks can
-   never weaken or inject arbitrary verification shell commands. Each intermediate subtask and
+   never weaken or inject arbitrary verification shell commands. By default each intermediate subtask and
    `continue` slice runs the baseline. Use `done` for a finished subtask even if siblings remain.
    The last subtask or unsplit task runs the baseline and all selected profiles before review.
    If a boundary promotes a continuation, Symphony runs the full plan before review there too.
+   In standard goals mode, operators may set `verify.intermediateCommand` to a faster
+   check for a finished child with another child pending. This requires an explicit
+   `verify.command` and no goals front-matter check. Continuations, blocked work,
+   unsplit tasks and the last child retain the usual verification. A failed check
+   stops advancement. A successful lightweight check permits a child checkpoint
+   (including a commit if configured) without issuing a verification receipt for
+   that child or its parent. The last child and parent still require the full
+   plan. Schedule independent assessment of stable candidate evidence
+   before optional qualification. Workers still run required project checks.
+   Controller checks never rely on worker claims.
    A repair counts toward the task session limit, uses `verify.repairTimeoutMin` and restarts
    all checks for that stage. Work without checks is
    `unverified`. Completed tasks' selected profiles remain required at stop for that goals revision.
@@ -520,6 +530,14 @@ A supporting component can be used in a check. Work on a separate deliverable
 must wait. The controller checks IDs. Reviewers still need to check that the
 proposed work actually serves the named outcome. If no authorized work
 remains, request direction with `blocked` and global scope.
+
+An optional `checkpoint.setupBudget` (default zero) allows a bounded number of
+completed `prerequisite` tasks without new outcomes to leave the stall count
+unchanged. For example, set it to 1 to allow one baseline assessment before
+charging subsequent setup work. Blocked and abandoned attempts receive no
+allowance. An actual gain resets stalls without spending setup allowance.
+The allowance is per checkpoint across restarts and steering, with no retroactive
+credit for older selections. Attempts, elapsed session time and global limits still apply.
 
 The budget counts selected parent tasks per checkpoint. Each new required
 outcome or eligible submission earns credit once. Repeated evidence, renamed

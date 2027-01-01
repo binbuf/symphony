@@ -515,6 +515,17 @@ test('SQLite migrates cleanly from v3 to v4 and enforces mode_scope isolation & 
 });
 
 // ── 5. Additive Verification Authority ────────────────────────────────────────
+test('intermediate verification needs an explicit standard baseline and preserves document checks', () => {
+  const config = { ...DEFAULTS, verify: { ...DEFAULTS.verify, infer: false, command: 'baseline', intermediateCommand: 'quick' } };
+  const plan = resolveGoalVerifyPlan(config, '.');
+  assert.equal(plan.intermediate?.command, 'quick');
+  assert.deepEqual(plan.all.map(s => s.command), ['baseline']);
+  assert.equal(resolveGoalVerifyPlan(config, '.', { goalsDoc: parseGoalsDoc(validGoalsMd()) }).intermediate, undefined);
+  assert.equal(resolveGoalVerifyPlan({ ...config, execution: { ...config.execution, profile: 'trusted_local' } }, '.').intermediate, undefined);
+  config.verify.command = '';
+  assert.equal(resolveGoalVerifyPlan(config, '.').intermediate, undefined);
+});
+
 test('resolveGoalVerifyPlan is strictly additive and rejects unavailable profiles', () => {
   const cfg = {
     ...DEFAULTS,
