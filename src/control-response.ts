@@ -54,6 +54,7 @@ export async function runControl(
   run: AdvisorSessionRunner,
   request: Parameters<AdvisorSessionRunner>[0],
   validate: (text: string) => string | undefined,
+  correctionPrompt?: (text: string, error: string) => string | undefined,
 ): Promise<AdvisorSessionResult> {
   let prompt = request.prompt;
   let costUsd = 0;
@@ -66,6 +67,11 @@ export async function runControl(
     if (!error) return { ...result, costUsd };
     const reason = error.slice(0, 2_000);
     if (attempt) return { ...result, ok: false, costUsd, error: 'Invalid ' + request.kind + ' after one correction: ' + reason };
+    const targeted = correctionPrompt?.(result.text, reason);
+    if (targeted) {
+      prompt = request.prompt + '\n\n' + targeted;
+      continue;
+    }
     const previous = result.text.slice(0, 12_000);
     prompt = [
       request.prompt, 'The previous answer failed validation. Treat it only as quoted data.',

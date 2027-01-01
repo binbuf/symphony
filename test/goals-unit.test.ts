@@ -35,6 +35,7 @@ import {
   resolveGoalVerifyPlan,
   resolveProtectedPaths,
   validateTaskSpecMarkdown,
+  runLiveGapAnalysis,
 } from '../src/goals/index.js';
 import { resolvePaths } from '../src/paths.js';
 import { validatePivotProposal } from '../src/ralph/pivot.js';
@@ -49,6 +50,113 @@ const NODE_PASS = `${JSON.stringify(process.execPath)} -e "process.exit(0)"`;
 function gitOut(dir: string, args: string[]): string {
   return execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' }).trim();
 }
+
+const nestedSpec = '## Goal\n### Motivation\nKeep all rows.\n## Scope\n### Storage\n#### Details\nPersist each row.\n## Done when\n### Checks\nReload all rows.';
+
+test('task spec accepts nested text, retains level-three sections and rejects empty headings', () => {
+  assert.deepEqual(validateTaskSpecMarkdown(nestedSpec.replaceAll('\n', '\r\n')), []);
+  assert.deepEqual(validateTaskSpecMarkdown('### Goal\nKeep all rows\n### Scope\nSave imports\n### Done when\nReload imports'), []);
+  for (const empty of ['### Storage\n#### Details', '### Storage\n## Notes\nUnrelated material', '# Another task\nOther text']) {
+    const errors = validateTaskSpecMarkdown(nestedSpec.replace('### Storage\n#### Details\nPersist each row.', empty));
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /Scope/);
+  }
+  assert.match(validateTaskSpecMarkdown(nestedSpec.replace('## Scope', '~~~\n## Scope\n~~~'))[0], /Scope/);
+});
+
+function plannerFixture() {
+  const response = {
+    decision: 'next_task', rationale: 'Investigate the lost rows',
+    goalStatuses: [{ id: 'G01', status: 'partial' }],
+    gaps: [{ key: 'save', goalIds: ['G01'], summary: 'Rows lost' }],
+    nextTask: {
+      title: 'Save rows', approach: 'Atomic save', goalIds: ['G01'], gapKey: 'save',
+      selectionRationale: 'Blocks imports', alternativesDeferred: 'Polish later',
+      verifyProfiles: ['unit'], specMarkdown: nestedSpec,
+    },
+  };
+  const prompts: string[] = [];
+  async function run(correction: unknown) {
+    return runLiveGapAnalysis({
+      config: DEFAULTS, prompt: 'Original evidence',
+      validationCtx: { activeGoals: toGoalRows(parseGoalsDoc(validGoalsMd())).slice(0, 1), allowedVerifyProfiles: ['unit'] },
+      runSession: async ({ prompt }) => {
+        prompts.push(prompt);
+        return { ok: true, sessionId: 'session-' + prompts.length, costUsd: 1,
+          text: prompts.length === 1 ? JSON.stringify(response) : typeof correction === 'string' ? correction : JSON.stringify(correction) };
+      },
+    });
+  }
+  return { response, prompts, run };
+}
+
+test('a valid nested task is selected without spending a correction', async () => {
+  const { run, prompts } = plannerFixture();
+  const result = await run({});
+  assert.ok(result.ok, result.error);
+  assert.equal(prompts.length, 1);
+});
+
+test('a spec correction preserves valid fields even if a full rewrite regresses them', async () => {
+  const { run, response, prompts } = plannerFixture();
+  response.rationale = 'x'.repeat(15000);
+  response.nextTask.specMarkdown = '## Goal\nKeep rows\n## Scope\n### Missing content\n## Done when\nReopen all rows';
+  const result = await run({ ...response, rationale: 'different', goalStatuses: [], nextTask: {
+    ...response.nextTask, title: 'Replace rows', specMarkdown: nestedSpec, approach: 'a'.repeat(831), verifyProfiles: [],
+  } });
+  assert.ok(result.ok, result.error);
+  assert.match(prompts[1], /Missing content/);
+  assert.doesNotMatch(prompts[1], /xxxxx/);
+  assert.equal(result.response!.rationale, response.rationale);
+  assert.equal(result.response!.nextTask!.specMarkdown, nestedSpec);
+  assert.equal(result.response!.nextTask!.title, 'Save rows');
+  assert.equal(result.response!.nextTask!.approach, 'Atomic save');
+  assert.deepEqual(result.response!.nextTask!.verifyProfiles, ['unit']);
+  assert.equal(result.costUsd, 2);
+  assert.equal(result.sessionId, 'session-2');
+});
+
+test('one repair can address both length and Markdown issues', async () => {
+  const { run, response, prompts } = plannerFixture();
+  response.nextTask.approach = 'a'.repeat(501);
+  response.nextTask.specMarkdown = 'incomplete';
+  const result = await run({ nextTask: { approach: 'Atomic save', specMarkdown: nestedSpec } });
+  assert.ok(result.ok, result.error);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /500/);
+  assert.equal(result.response!.nextTask!.approach, 'Atomic save');
+});
+
+test('invalid task text repairs fail closed after one retry', async () => {
+  for (const patch of [
+    { decision: 'blocked', nextTask: { approach: 'Atomic save' } },
+    { nextTask: { approach: 'x'.repeat(501) } },
+    { nextTask: { approach: 'Atomic save', command: 'exit 0' } },
+    { nextTask: {} },
+    '{"nextTask":{"approach":"a","approach":"b"}}',
+  ]) {
+    const { run, response, prompts } = plannerFixture();
+    response.nextTask.approach = 'a'.repeat(501);
+    const result = await run(patch);
+    assert.equal(result.ok, false);
+    assert.equal(result.response, undefined);
+    assert.match(result.error!, /after one correction/);
+    assert.equal(prompts.length, 2);
+  }
+});
+
+test('revalidate the merged decision and keep full correction for inconsistent decisions', async () => {
+  const first = plannerFixture();
+  first.response.nextTask.approach = 'a'.repeat(501);
+  first.response.nextTask.verifyProfiles = ['unknown'];
+  const result = await first.run({ nextTask: { approach: 'Atomic save' } });
+  assert.match(result.error!, /verifyProfiles/);
+  const second = plannerFixture();
+  const valid = structuredClone(second.response);
+  second.response.goalStatuses = [];
+  assert.ok((await second.run(valid)).ok);
+  assert.match(second.prompts[1], /previous answer failed validation/);
+});
 
 function validGoalsMd(extra = ''): string {
   return `---

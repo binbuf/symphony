@@ -346,7 +346,11 @@ How it works:
    design specs, SQLite memory, and open review findings. It emits a strict 1:1 assessment of every
    active goal and either synthesizes the single highest-leverage dynamic task (`D01`, `D02`, …,
    archived under gitignored `.symphony/runs/tasks/D01.md` and SQLite `tasks.spec_markdown`) or
-   proposes `GOALS_MET`.
+   proposes `GOALS_MET`. Nested subsections can supply the text for Goal, Scope and
+   Done when. Headings alone do not count. The planner gets one read-only correction.
+   For isolated errors in task text, Symphony retains the original decision, replaces
+   only the invalid fields and validates the whole result again. Invalid JSON and
+   inconsistent decisions still require a complete corrected response.
 3. **Shared Ralph + Advisor execution & additive verification**: Synthesized tasks run through the
    same Ralph + Advisor pipeline (`preReviewMode: auto` uses `advisor_only` when the planner is
    already the Author role, or `full` otherwise). Task verification is strictly **additive** over

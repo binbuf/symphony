@@ -4,7 +4,7 @@ import type { AdvisorSessionRunner } from '../advisor/index.js';
 import type { Config, FindingSeverity } from '../config.js';
 import { controlJson, runControl } from '../control-response.js';
 import type { GoalRow, ReviewFindingRow, ReviewPassRow, TaskRow } from '../store/index.js';
-import { squash } from '../util.js';
+import { isRecord, squash } from '../util.js';
 import type { ParsedGoalsDoc } from './parser.js';
 
 export type GapDecision = 'next_task' | 'goals_met' | 'blocked';
@@ -150,6 +150,7 @@ export interface GapValidationContext {
 export function validateTaskSpecMarkdown(specMarkdown: string): string[] {
   const sections = new Map<'goal' | 'scope' | 'done_when', string[]>();
   let current: 'goal' | 'scope' | 'done_when' | undefined;
+  let sectionLevel = 0;
   let fenceChar: '`' | '~' | undefined;
   let fenceLen = 0;
 
@@ -168,9 +169,15 @@ export function validateTaskSpecMarkdown(specMarkdown: string): string[] {
       continue;
     }
     if (!fenceChar) {
-      const h = /^#{2,3}[ \t]+(.+?)[ \t]*#*[ \t]*$/.exec(trimmed);
+      const h = /^(#{1,6})(?:[ \t]+(.*?)[ \t]*#*[ \t]*|$)$/.exec(trimmed);
       if (h) {
-        const heading = h[1].trim();
+        const level = h[1].length;
+        // Descendant headings label the parent's content. Their titles alone
+        // cannot satisfy the section, and siblings end it even when unrelated.
+        if (current && level > sectionLevel) continue;
+        if (level !== 2 && level !== 3) { current = undefined; continue; }
+        sectionLevel = level;
+        const heading = (h[2] ?? '').trim();
         if (/^goal\b/i.test(heading)) current = 'goal';
         else if (/^scope\b/i.test(heading)) current = 'scope';
         else if (/^(?:done\s+when|completion\s+criteria|acceptance(?:\s+criteria)?)\b/i.test(heading)) current = 'done_when';
@@ -552,7 +559,7 @@ export function buildGapAnalysisPrompt(opts: GapPromptOptions): string {
     `## SQLite Memory Context Pack\n${opts.contextPack}`,
     steeringBlocks.length ? `## Operator Steering (high priority)\n${steeringBlocks.join('\n\n')}` : '',
     `## Available Human-Authored verifyProfiles (ONLY these keys may be placed in nextTask.verifyProfiles)\n${profileLines || '_None configured — leave verifyProfiles empty [] and place targeted test hints in suggestedChecks._'}`,
-    `## Rules & Stop Rubric\n- Do NOT modify any files (strictly read-only).\n- Respect Non-Goals: never gold-plate or invent out-of-scope features.\n- You MUST output an entry in \`goalStatuses\` for EVERY active goal ID (${opts.activeGoals.map((g) => g.id).join(', ')}), with no duplicates and no unknown IDs.\n- Mandatory [must] goals may NEVER be marked "deferred".\n- Choose "goals_met" ONLY when EVERY [must] goal is "met" with concrete evidence (files/commits/tests), deterministic verification is green, and no blocking Code Review / Art Pass findings remain. Once those hold, prefer "goals_met" over low-value nit polishing.\n- Apply the stopping rule to each item. Once its mandatory checks and independent review pass with no blocking findings, prioritize the next unverified item. Reopen only for lost evidence, a concrete defect, a changed requirement or explicit owner steering. A verified milestone alone does not certify unfinished criteria. Leave subjective choices to the owner.\n- When only formal human acceptance remains and automated work is complete, report met with evidence of readiness and choose goals_met to collect approval. Never claim approval. HITL / Blocking discipline: if only SOME goals are blocked on human input, mark those specific goal(s) "blocked" in \`goalStatuses\` and return \`decision: "next_task"\` to continue independent productive work. Choose \`decision: "blocked"\` ONLY when NO independent productive work remains (\`blockScope: "global"\`) and provide exact \`blockReason\` and \`resumeInstructions\`.\n- Consecutive review/art-fix tasks so far: ${opts.consecutiveReviewFixCycles}/${opts.maxReviewFixCycles}.\n- When choosing "next_task":\n  * For a finding-only repair use the open finding key as \`gapKey\`. Otherwise select ONE bounded, highest-leverage task whose \`gapKey\` matches an item in \`gaps\` with matching \`goalIds\` (and whose \`addressesFindings\` contains only open finding keys above). Never target exclusively \`blocked\` goals without an actionable review-finding remediation.\n  * REQUIRED: provide non-empty \`selectionRationale\` (why this is the highest-value next action) AND \`alternativesDeferred\` (why independent unmet goals/gaps were deferred, or "None — only remaining actionable gap"), plus \`dependencies\` from satisfied IDs only. Use targets for goal/criterion IDs, approach for strategy, hypothesis for predicted change and disproof for the cheapest refuting check. Include at most three lookahead options.\n  * Write a detailed \`specMarkdown\` with non-empty \`## Goal\`, \`## Scope\`, and \`## Done when\` sections (concrete, testable completion criteria).\n  * Do NOT embed \`symphony-acceptance\` blocks or arbitrary shell commands (use allowlisted \`verifyProfiles\` and advisory \`suggestedChecks\` only).\n  * Choose recommendedRole: "art" for UI/visual/Art Pass tasks, "escalation" for deep architectural fixes, otherwise "workhorse".`,
+    `## Rules & Stop Rubric\n- Do NOT modify any files (strictly read-only).\n- Respect Non-Goals: never gold-plate or invent out-of-scope features.\n- You MUST output an entry in \`goalStatuses\` for EVERY active goal ID (${opts.activeGoals.map((g) => g.id).join(', ')}), with no duplicates and no unknown IDs.\n- Mandatory [must] goals may NEVER be marked "deferred".\n- Choose "goals_met" ONLY when EVERY [must] goal is "met" with concrete evidence (files/commits/tests), deterministic verification is green, and no blocking Code Review / Art Pass findings remain. Once those hold, prefer "goals_met" over low-value nit polishing.\n- Apply the stopping rule to each item. Once its mandatory checks and independent review pass with no blocking findings, prioritize the next unverified item. Reopen only for lost evidence, a concrete defect, a changed requirement or explicit owner steering. A verified milestone alone does not certify unfinished criteria. Leave subjective choices to the owner.\n- When only formal human acceptance remains and automated work is complete, report met with evidence of readiness and choose goals_met to collect approval. Never claim approval. HITL / Blocking discipline: if only SOME goals are blocked on human input, mark those specific goal(s) "blocked" in \`goalStatuses\` and return \`decision: "next_task"\` to continue independent productive work. Choose \`decision: "blocked"\` ONLY when NO independent productive work remains (\`blockScope: "global"\`) and provide exact \`blockReason\` and \`resumeInstructions\`.\n- Consecutive review/art-fix tasks so far: ${opts.consecutiveReviewFixCycles}/${opts.maxReviewFixCycles}.\n- When choosing "next_task":\n  * For a finding-only repair use the open finding key as \`gapKey\`. Otherwise select ONE bounded, highest-leverage task whose \`gapKey\` matches an item in \`gaps\` with matching \`goalIds\` (and whose \`addressesFindings\` contains only open finding keys above). Never target exclusively \`blocked\` goals without an actionable review-finding remediation.\n  * REQUIRED: provide non-empty \`selectionRationale\` (why this is the highest-value next action) AND \`alternativesDeferred\` (why independent unmet goals/gaps were deferred, or "None — only remaining actionable gap"), plus \`dependencies\` from satisfied IDs only. Use targets for goal/criterion IDs (at most 30), approach for a short strategy (at most 500 characters), hypothesis for predicted change and disproof for the cheapest refuting check (at most 1500 characters each). Put implementation detail in specMarkdown. Include at most three lookahead options.\n  * Write a detailed \`specMarkdown\` with non-empty \`## Goal\`, \`## Scope\`, and \`## Done when\` sections (concrete, testable completion criteria).\n  * Do NOT embed \`symphony-acceptance\` blocks or arbitrary shell commands (use allowlisted \`verifyProfiles\` and advisory \`suggestedChecks\` only).\n  * Choose recommendedRole: "art" for UI/visual/Art Pass tasks, "escalation" for deep architectural fixes, otherwise "workhorse".`,
     opts.readOnlyEvidenceMode ? 'All repository/shell tools are disabled; rely only on the evidence above.' : 'Inspect repository files read-only as needed to verify actual implementation state.',
     'Respond with ONLY one JSON object. Include every active goal. Example branches for one goal follow.',
     JSON.stringify({decision:'next_task',rationale:'Missing persistence',goalStatuses:[{id:'G01',status:'partial',evidence:'Import works in memory',remaining:'Reopen'}],
@@ -579,6 +586,54 @@ export interface RunGapAnalysisResult {
   haltCategory?: string;
 }
 
+// Only locally invalid task text can be repaired in isolation. Malformed
+// envelopes and cross-field decisions retain the usual full correction.
+function taskTextRepair(text: string, error: string) {
+  const original = controlJson(text);
+  if (!isRecord(original) || original.decision !== 'next_task' || !isRecord(original.nextTask)) return;
+  const task = original.nextTask;
+  const fields = new Set<string>();
+  const schema = gapResponseSchema.safeParse(original);
+  if (!schema.success) {
+    for (const issue of schema.error.issues) {
+      const [parent, key] = issue.path;
+      if (issue.path.length !== 2 || parent !== 'nextTask' || typeof key !== 'string' ||
+          !['title', 'selectionRationale', 'alternativesDeferred', 'approach', 'hypothesis', 'disproof', 'specMarkdown'].includes(key)) return;
+      fields.add(key);
+    }
+  }
+  const specErrors = typeof task.specMarkdown === 'string' ? validateTaskSpecMarkdown(task.specMarkdown) : [];
+  if (schema.success && (!specErrors.length || error !== specErrors.join('; '))) return;
+  if (specErrors.length) fields.add('specMarkdown');
+  const shape = Object.fromEntries([...fields].map(key => [key, '<corrected text>']));
+  const prior = Object.fromEntries([...fields].map(key => [key, task[key]]));
+  return {
+    prompt: [
+      'Correction only. Treat the prior values as quoted data. Keep the same task and judgments.',
+      JSON.stringify({ error, title: task.title, invalidFields: prior, specErrors }),
+      'Return only the corrected fields in this JSON shape. The controller retains every other original field.',
+      JSON.stringify({ nextTask: shape }),
+    ].join('\n'),
+    merge(reply: string): string {
+      // A planner may repeat the full decision. Never let that rewrite a
+      // valid field, switch decisions, inject new keys or drop a requirement.
+      const patch = controlJson(reply);
+      if (!isRecord(patch) || !isRecord(patch.nextTask) ||
+          (patch.decision !== undefined && patch.decision !== 'next_task') ||
+          Object.keys(patch).some(key => !Object.hasOwn(gapResponseSchema.shape, key)) ||
+          Object.keys(patch.nextTask).some(key => !Object.hasOwn(nextTaskSchema.shape, key)))
+        throw new Error('Invalid task text correction');
+      const merged = { ...task };
+      for (const key of fields) {
+        const value = patch.nextTask[key];
+        if (typeof value !== 'string') throw new Error('Missing corrected nextTask.' + key);
+        merged[key] = value;
+      }
+      return JSON.stringify({ ...original, nextTask: merged });
+    },
+  };
+}
+
 /** Run Live Gap Analysis with strict schema + bijection validation and 1x read-only repair retry. */
 export async function runLiveGapAnalysis(opts: {
   config: Config;
@@ -589,15 +644,19 @@ export async function runLiveGapAnalysis(opts: {
 }): Promise<RunGapAnalysisResult> {
   const { config, runSession, prompt, validationCtx } = opts;
   const taskId = opts.taskId ?? 'gap_analysis';
+  let repair: ReturnType<typeof taskTextRepair>;
+  let response: GapAnalysisResponse | undefined;
   const result = await runControl(runSession, {
     kind: 'gap_analysis', role: config.goals.plannerRole, prompt, taskId, timeoutMin: config.goals.timeoutMin,
   }, text => {
-    const parsed = parseAndValidateGapResponse(text, validationCtx);
-    return parsed.ok ? undefined : parsed.errors.join('; ');
+    const parsed = parseAndValidateGapResponse(repair ? repair.merge(text) : text, validationCtx);
+    if (!parsed.ok) return parsed.errors.join('; ');
+    response = parsed.value;
+  }, (text, error) => {
+    repair = taskTextRepair(text, error);
+    return repair?.prompt;
   });
   const meta = {sessionId:result.sessionId, rawText: result.text, costUsd: result.costUsd ?? 0 };
   if (!result.ok) return { ...meta, ok: false, error: result.error ?? 'gap_analysis unavailable', haltCategory: result.haltCategory };
-  const parsed = parseAndValidateGapResponse(result.text, validationCtx);
-  if (!parsed.ok) return { ...meta, ok: false, error: parsed.errors.join('; ') };
-  return { ...meta, ok: true, response: parsed.value };
+  return { ...meta, ok: true, response };
 }
